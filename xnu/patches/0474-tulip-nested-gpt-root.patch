@@ -1,0 +1,163 @@
+TULIP 0474: root in a nested GPT (emmcroot=OUTER/INNER)
+
+On a phone where userdata belongs to Android and the main GPT has no free entry
+(tulip: 64 of 64), the HFS+ root can live in a partition of the GPT that a
+partition carries itself, e.g. pmOS's own table inside the "pmos" partition.
+
+emmcroot=pmos/iosroot finds "pmos" in the main GPT as before, then reads the GPT
+at its start (512-byte sectors, LBAs relative to the partition, as sgdisk
+writes on a partition device), checks the header and entry CRC32s, requires
+exactly one entry named "iosroot" lying inside "pmos", and narrows
+se.first_block / se.nblocks to it. The range can only shrink, so the existing
+write fences stay inside the nested partition. The persistent log on "system"
+is turned off for a nested root. A plain emmcroot=NAME works as before.
+
+diff --git a/bsd/dev/tulip_sdhci.c b/bsd/dev/tulip_sdhci.c
+index 843bf96..2346e7f 100644
+--- a/bsd/dev/tulip_sdhci.c
++++ b/bsd/dev/tulip_sdhci.c
+@@ -6948,6 +6948,117 @@ tulip_sdhci_find_partition(const char *want)
+ 	return 0;
+ }
+ 
++/*
++ * TULIP 0474: root inside a partition's own GPT.
++ *
++ * On a phone where userdata belongs to Android and the GPT has no free entry,
++ * the HFS+ root can live in a partition of a nested GPT: emmcroot=OUTER/INNER
++ * (for example pmos/iosroot). tulip_sdhci_find_partition() has already set
++ * se.first_block / se.nblocks to OUTER; this reads the GPT at the start of
++ * OUTER (512-byte sectors, LBAs relative to OUTER, as sgdisk writes it on a
++ * partition device), checks both CRC32s, and narrows the root to INNER. INNER
++ * must lie inside OUTER, and the narrowing can only shrink the range, so every
++ * write fence that uses se.first_block / se.nblocks stays inside INNER.
++ * The persistent log on "system" is switched off for such a root.
++ */
++static int
++tulip_sdhci_find_nested(const char *want)
++{
++	const uint8_t *b = (const uint8_t *)(se.dma + DMA_BOUNCE);
++	struct tulip_gpt_header hdr;
++	uint8_t hdr_raw[SDHCI_BLOCK];
++	uint64_t base = se.first_block, count = se.nblocks;
++	uint64_t entry_lba, in_first = 0, in_count = 0;
++	uint32_t nent, esz, entry_bytes, entry_blocks;
++	int error, hits = 0;
++
++	if (count < 64) {
++		return ENXIO;
++	}
++	error = tulip_sdhci_read_blocks(base + 1, 1, (void *)b);
++	if (error) {
++		return error;
++	}
++	if (memcmp(b, "EFI PART", 8) != 0) {
++		printf("TULIP SDHCI: \"%s\" has no nested GPT\n", se.part);
++		return ENXIO;
++	}
++	memcpy(&hdr, b, sizeof(hdr));
++	if (hdr.header_size < sizeof(hdr) || hdr.header_size > SDHCI_BLOCK) {
++		printf("TULIP SDHCI: bad nested GPT header size %u\n", hdr.header_size);
++		return EINVAL;
++	}
++	memcpy(hdr_raw, b, SDHCI_BLOCK);
++	memset(hdr_raw + 16, 0, 4);
++	if (tulip_crc32(hdr_raw, hdr.header_size) != hdr.header_crc32) {
++		printf("TULIP SDHCI: nested GPT header CRC32 mismatch\n");
++		return EBADMSG;
++	}
++	esz = hdr.sizeof_partition_entry;
++	nent = hdr.num_partition_entries;
++	if (esz != 128 || nent == 0 || nent > BOUNCE_SIZE / esz) {
++		printf("TULIP SDHCI: unsupported nested GPT entries %u x %u\n", nent, esz);
++		return ENXIO;
++	}
++	entry_lba = hdr.partition_entry_lba;
++	entry_bytes = nent * esz;
++	entry_blocks = (entry_bytes + SDHCI_BLOCK - 1) / SDHCI_BLOCK;
++	if (entry_lba < 2 || entry_lba + entry_blocks > count) {
++		printf("TULIP SDHCI: nested GPT entries outside the partition\n");
++		return ENXIO;
++	}
++	error = tulip_sdhci_read_blocks(base + entry_lba, entry_blocks, (void *)b);
++	if (error) {
++		return error;
++	}
++	if (tulip_crc32(b, entry_bytes) != hdr.partition_entry_array_crc32) {
++		printf("TULIP SDHCI: nested GPT entry array CRC32 mismatch\n");
++		return EBADMSG;
++	}
++	for (uint32_t i = 0; i < nent; i++) {
++		const uint8_t *e = b + (uint64_t)i * esz;
++		char name[37];
++		uint64_t first, last;
++		unsigned c;
++
++		for (c = 0; c < 36; c++) {
++			uint16_t ch = (uint16_t)(e[56 + 2 * c] | e[57 + 2 * c] << 8);
++			if (ch == 0 || ch > 0x7f) {
++				break;
++			}
++			name[c] = (char)ch;
++		}
++		name[c] = 0;
++		if (c == 0 || strcmp(name, want) != 0) {
++			continue;
++		}
++		memcpy(&first, e + 32, 8);
++		memcpy(&last, e + 40, 8);
++		if (last < first || first < 2 || last >= count) {
++			printf("TULIP SDHCI: nested \"%s\" 0x%llx..0x%llx is outside "
++			    "\"%s\" (%llu sectors)\n", name, (unsigned long long)first,
++			    (unsigned long long)last, se.part, (unsigned long long)count);
++			return ENXIO;
++		}
++		in_first = first;
++		in_count = last - first + 1;
++		hits++;
++	}
++	if (hits != 1) {
++		printf("TULIP SDHCI: nested GPT of \"%s\" has %d partitions named \"%s\"\n",
++		    se.part, hits, want);
++		return ENOENT;
++	}
++	se.first_block = base + in_first;
++	se.nblocks = in_count;
++	se.sys_first_block = 0;
++	se.sys_nblocks = 0;
++	se.log_ok = false;
++	printf("TULIP SDHCI: root is nested \"%s\" at 0x%llx, %llu sectors\n", want,
++	    (unsigned long long)se.first_block, (unsigned long long)se.nblocks);
++	return 0;
++}
++
+ /*
+  * Raw sector writes for the persistent console log flusher
+  * (xnu/patches/0143). This is the only write path that does not require
+@@ -7514,7 +7625,25 @@ tulip_sdhci_init(void)
+ 		stage = "GPT partition";
+ 		printf("TULIP SDHCI: init: ### before find_partition \"%s\"\n",
+ 		    se.part);
+-		error = tulip_sdhci_find_partition(se.part);
++		/* TULIP 0474: emmcroot=OUTER/INNER selects INNER in OUTER's own GPT */
++		{
++			char outer[sizeof(se.part)];
++			const char *inner = NULL;
++			size_t c;
++
++			for (c = 0; c + 1 < sizeof(outer) && se.part[c]; c++) {
++				outer[c] = se.part[c];
++				if (outer[c] == '/' && inner == NULL) {
++					outer[c] = 0;
++					inner = &se.part[c + 1];
++				}
++			}
++			outer[c] = 0;
++			error = tulip_sdhci_find_partition(outer);
++			if (!error && inner != NULL) {
++				error = *inner ? tulip_sdhci_find_nested(inner) : EINVAL;
++			}
++		}
+ 		printf("TULIP SDHCI: init: ### find_partition returned %d "
+ 		    "(first 0x%llx, %u blocks)\n", error,
+ 		    (unsigned long long)se.first_block, se.nblocks);
