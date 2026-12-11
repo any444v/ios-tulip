@@ -1,0 +1,274 @@
+TULIP 0473: FocalTech FT8719 touch (BOE panel variant)
+
+tulip comes with two panels. 0280-0459 drive the Novatek NT36672A of the
+Tianma/Huaxing one; the BOE one (Android: mdss_dsi_ft8719_e7t_boe_fhdplus_video)
+has a FocalTech FT8719 at I2C 0x38 on the same bit-banged bus, reset GPIO 66,
+irq GPIO 67. On that phone the NVT probe finds nobody and touch stays dead.
+
+touchprobe=3 now notes an ACK at 0x38 during the bus scan. If 0x38 answers and
+0x01/0x62 do not, the probe thread skips the NVT commands, reads the FTS chip id
+(A3/9F, 87 19 for FT8719) and sets tt_fts. The poll reads the FTS point buffer
+(register 0x00, 3 + 6 * touchfingers bytes) and feeds sweet_hid_touch() in panel
+pixels, with the same down/move/up rules as the NVT branch. All-0xff in-cell
+recovery frames and bad point counts keep the previous state.
+
+touchfts=1 forces the FTS path, touchfts=0 disables it. ftsreset=1 pulses the
+reset line before the id read; off by default because the TDDI reset may touch
+the display side that ABL brought up.
+
+diff --git a/bsd/dev/tulip_sdhci.c b/bsd/dev/tulip_sdhci.c
+index 884ca4c..843bf96 100644
+--- a/bsd/dev/tulip_sdhci.c
++++ b/bsd/dev/tulip_sdhci.c
+@@ -569,6 +569,32 @@ static const uint32_t tt_nvt_pages[] = {
+ void tulip_touch_poll(void);
+ static void tulip_touch_poll_inner(void);
+ 
++/*
++ * TULIP 0473: FocalTech FT8719 (BOE "e7t" panel variant of tulip).
++ *
++ * tulip ships with two panels. The Tianma/Huaxing one has the Novatek NT36672A
++ * that 0280-0459 drive; the BOE one (Android cmdline
++ * mdss_dsi_ft8719_e7t_boe_fhdplus_video) has a FocalTech FT8719 TDDI at 0x38 on
++ * the same bit-banged bus (SDA GPIO 2, SCL GPIO 3, reset 66, irq 67), see the
++ * stock dts sdm636-i2c_e7t.dtsi (focaltech@38, display-coords 0 0 1080 2280).
++ *
++ * The probe thread of touchprobe=3 now records an ACK at 0x38 (tulip_nvt[14]
++ * bit 2). If 0x38 answers and neither NVT address does, the FTS path is used:
++ * no NVT commands, tt_fts = 1, and the poll reads the FTS point buffer
++ * instead of an NVT event page. touchfts=1 forces it, touchfts=0 never uses it.
++ *
++ * Point buffer (stock focaltech_core.c fts_read_touchdata): read from register
++ * 0x00, b[2] & 0x0f = points, then 6 bytes a point from b[3]:
++ *   b[3] = event << 6 | x[11:8], b[4] = x[7:0],
++ *   b[5] = id << 4 | y[11:8],    b[6] = y[7:0], b[7] weight, b[8] area.
++ * event 0 = down, 2 = contact, 1 = up; id 0x0f ends the list. The coordinates
++ * are panel pixels, 1080x2280, like the NVT ones sweet_hid_touch() expects.
++ */
++#define TT_FTS_ADDR     0x38
++static int tt_fts;              /* 1: FocalTech FT8719 at 0x38 */
++static volatile int tt_touching;
++static uint64_t tulip_touch_fts_poll(uint64_t ns);
++
+ /*
+  * TULIP 0357: tulip_touch_poll() was only ever called from the eMMC read path,
+  * so the touch panel was sampled while the disk was busy (boot) and never once
+@@ -591,7 +617,6 @@ tulip_touch_poll(void)
+ 
+ /* TULIP 0450: read time of one poll (us) and whether a finger is down, for the poll thread */
+ static uint32_t tt_rd_sum_us, tt_rd_max_us, tt_rd_n;
+-static volatile int tt_touching;
+ 
+ static void
+ tulip_touch_poll_inner(void)
+@@ -644,6 +669,11 @@ tulip_touch_poll_inner(void)
+ 			over50 = 0;
+ 		}
+ 	}
++	if (tt_fts) {
++		/* TULIP 0473: FocalTech FT8719, see tulip_touch_fts_poll(); it returns the period */
++		next_ns = ns + tulip_touch_fts_poll(ns);
++		return;
++	}
+ 	if (tt_ev_page) {
+ 		uint32_t mask = 0;
+ 		int x[10] = {0}, y[10] = {0};
+@@ -823,6 +853,166 @@ tulip_touch_poll_inner(void)
+ 	}
+ }
+ 
++/*
++ * TULIP 0473: one FT8719 poll. Same contract as the NVT branch above: a finger
++ * that is down and moved, or newly down, is reported; a finger that was down
++ * and is no longer listed as down or contact is reported up at its last place.
++ * Lifts are taken from the mask difference, not from the "up" event, so a lift
++ * in a slot beyond tt_nfing is not lost either. Returns the poll period in ns.
++ */
++static uint64_t
++tulip_touch_fts_poll(uint64_t ns)
++{
++	static uint64_t poll_ns;
++	static uint32_t down_mask;
++	static int px[10], py[10];
++	uint8_t b[3 + 6 * 10];
++	uint32_t mask = 0;
++	int x[10] = {0}, y[10] = {0};
++	int k, n, rc, muted;
++
++	if (poll_ns == 0) {
++		uint32_t us = 1000;
++
++		PE_parse_boot_argn("touchpoll", &us, sizeof(us));
++		if (us < 1000) {
++			us = 1000;
++		}
++		if (us > 20000) {
++			us = 20000;
++		}
++		poll_ns = (uint64_t)us * 1000ULL;
++	}
++	tulip_nvt[8]++;
++	tulip_nvt[15] = (uint32_t)tt_get(67);
++
++	n = 3 + 6 * (int)tt_nfing;
++	memset(b, 0xff, sizeof(b));
++	uint64_t rd_t0 = mach_absolute_time(), rd_ns;
++	rc = tt_read(TT_FTS_ADDR, 0x00, b, n);
++	absolutetime_to_nanoseconds(mach_absolute_time() - rd_t0, &rd_ns);
++	{
++		uint32_t rd_us = (uint32_t)(rd_ns / 1000ULL);
++
++		tt_rd_sum_us += rd_us;
++		tt_rd_n++;
++		if (rd_us > tt_rd_max_us) {
++			tt_rd_max_us = rd_us;
++		}
++	}
++	if (rc != 0) {
++		tulip_nvt[9]++;
++		return poll_ns;
++	}
++	/*
++	 * In-cell parts return all 0xff while the controller restarts (stock
++	 * "touch buff is 0xff, need recovery state"), and more than 10 points is
++	 * garbage. Keep the previous state: a poll that cannot be trusted must not
++	 * lift a finger.
++	 */
++	if ((b[2] & 0x0f) > 10 || (b[2] == 0xff && b[3] == 0xff && b[4] == 0xff &&
++	    b[5] == 0xff && b[6] == 0xff)) {
++		tulip_nvt[9]++;
++		return poll_ns;
++	}
++	for (k = 0; k < (int)tt_nfing; k++) {
++		const uint8_t *p = &b[3 + 6 * k];
++		int id = p[2] >> 4, ev = p[0] >> 6;
++
++		if (id >= 0x0f) {
++			break;
++		}
++		if (id >= 10 || (ev != 0 && ev != 2)) {
++			continue;
++		}
++		x[id] = ((p[0] & 0x0f) << 8) | p[1];
++		y[id] = ((p[2] & 0x0f) << 8) | p[3];
++		mask |= 1u << id;
++	}
++	if ((b[2] & 0x0f) == 0) {
++		mask = 0;       /* no points: every finger is up, whatever the slots say */
++	}
++	for (k = 0; k < 10; k++) {
++		if (mask & (1u << k)) {
++			if (!(down_mask & (1u << k)) || x[k] != px[k] || y[k] != py[k]) {
++				sweet_hid_touch(k, 1, x[k], y[k]);
++				tulip_nvt[10]++;
++				tulip_nvt[11] = (uint32_t)x[k];
++				tulip_nvt[12] = (uint32_t)y[k];
++				if (tt_nvt_lines++ < tt_nvt_limit()) {
++					muted = sweet_console_muted;
++					printf("TULIP FTS: finger %d down x %d y %d t=%llu\n", k, x[k], y[k],
++					    (unsigned long long)(ns / 1000000ULL));
++					sweet_console_muted = muted;
++				}
++			}
++			px[k] = x[k];
++			py[k] = y[k];
++		} else if (down_mask & (1u << k)) {
++			sweet_hid_touch(k, 0, px[k], py[k]);
++			if (tt_nvt_lines++ < tt_nvt_limit()) {
++				muted = sweet_console_muted;
++				printf("TULIP FTS: finger %d up t=%llu\n", k,
++				    (unsigned long long)(ns / 1000000ULL));
++				sweet_console_muted = muted;
++			}
++		}
++	}
++	down_mask = mask;
++	tt_touching = (mask != 0);
++	return poll_ns;
++}
++
++/*
++ * TULIP 0473: FT8719 setup, called from the probe thread once the bus scan has
++ * shown 0x38. ABL leaves the in-cell controller running (the panel is up for
++ * the splash), so by default nothing is written: a reset pulse on GPIO 66 can
++ * also disturb the display side of a TDDI. ftsreset=1 does the stock reset
++ * (low 5 ms, then 200 ms to boot) for a controller that does not answer.
++ */
++static int
++tulip_touch_fts_setup(void)
++{
++	uint8_t id[2] = { 0, 0 }, fw = 0, vid = 0;
++	uint32_t rst = 0;
++	int rc, n;
++
++	if (PE_parse_boot_argn("ftsreset", &rst, sizeof(rst)) && rst) {
++		tt_set(66, 1, 0, 0);
++		tulip_udelay(5000);
++		tt_set(66, 1, 1, 0);
++		tulip_udelay(200000);
++		tt_sda(1); tt_scl(1);
++	}
++	/* stock fts_get_ic_information(): A3 = 0x87, 9F = 0x19 for FT8719; retry while it boots */
++	for (n = 0; n < 20; n++) {
++		rc = tt_read(TT_FTS_ADDR, 0xa3, &id[0], 1);
++		if (rc == 0) {
++			rc = tt_read(TT_FTS_ADDR, 0x9f, &id[1], 1);
++		}
++		if (rc == 0 && id[0] != 0x00 && id[0] != 0xff) {
++			break;
++		}
++		tulip_udelay(10000);
++	}
++	(void)tt_read(TT_FTS_ADDR, 0xa6, &fw, 1);
++	(void)tt_read(TT_FTS_ADDR, 0xa8, &vid, 1);
++	printf("TULIP FTS: chip id %02x %02x fw %02x vendor %02x rc %d (FT8719 is 87 19)\n",
++	    id[0], id[1], fw, vid, rc);
++	tulip_nvt[1] = ((uint32_t)id[0] << 8) | id[1];
++	tulip_nvt[2] = (uint32_t)rc;
++	tulip_nvt[6] = 1080;
++	tulip_nvt[7] = 2280;
++	tulip_nvt[13] = 5;
++	if (rc != 0) {
++		return 0;
++	}
++	if (id[0] != 0x87 || id[1] != 0x19) {
++		printf("TULIP FTS: not an FT8719; reading its point buffer anyway\n");
++	}
++	return 1;
++}
++
+ static void
+ tulip_touch_nvt_thread(void *arg, wait_result_t w)
+ {
+@@ -883,6 +1073,31 @@ tulip_touch_nvt_thread(void *arg, wait_result_t w)
+ 			if (a == 0x62) {
+ 				tulip_nvt[14] |= 2;
+ 			}
++			if (a == TT_FTS_ADDR) {
++				tulip_nvt[14] |= 4;     /* TULIP 0473: FocalTech */
++			}
++		}
++	}
++	/*
++	 * TULIP 0473: BOE panel with a FocalTech FT8719. Use it when 0x38 answers and
++	 * no NVT address does (touchfts=1 forces it, touchfts=0 turns it off), and do
++	 * not send the NVT reset/idle commands to a bus that has no NVT on it.
++	 */
++	{
++		int fts = -1;
++
++		PE_parse_boot_argn("touchfts", &fts, sizeof(fts));
++		if (fts != 0 && (fts == 1 || ((tulip_nvt[14] & 4) && !(tulip_nvt[14] & 3)))) {
++			tulip_nvt[0] = (uint32_t)found;
++			if (tulip_touch_fts_setup()) {
++				tt_fts = 1;
++				printf("TULIP FTS: using FocalTech touch at 0x%02x\n", TT_FTS_ADDR);
++			} else {
++				printf("TULIP FTS: no answer from the chip, touch is off\n");
++			}
++			sweet_console_muted = muted;
++			tt_ready = tt_fts;
++			return;
+ 		}
+ 	}
+ 	/* stock probe: boot reset, then idle + 0x35 + read the trim id at 0x1f64e */
