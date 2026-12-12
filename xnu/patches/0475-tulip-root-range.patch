@@ -1,0 +1,85 @@
+diff --git a/bsd/dev/tulip_sdhci.c b/bsd/dev/tulip_sdhci.c
+--- a/bsd/dev/tulip_sdhci.c
++++ b/bsd/dev/tulip_sdhci.c
+@@ -7060,6 +7060,50 @@
+ }
+ 
+ /*
++ * TULIP 0475: emmcroot=OUTER@START+COUNT selects COUNT 512-byte sectors at
++ * sector START of partition OUTER (decimal), for a root that has no GPT entry
++ * of its own: postmarketOS only accepts exactly two entries in its nested GPT.
++ * The range must lie inside OUTER. Called with se.first_block/se.nblocks set
++ * to OUTER by tulip_sdhci_find_partition(); the console log stays off.
++ */
++static int
++tulip_sdhci_find_offset(const char *spec)
++{
++	uint64_t v[2] = { 0, 0 };
++	int i = 0, digits = 0;
++	const char *c;
++
++	for (c = spec; *c; c++) {
++		if (*c >= '0' && *c <= '9') {
++			if (v[i] > (UINT64_MAX - 9) / 10) {
++				return EINVAL;
++			}
++			v[i] = v[i] * 10 + (uint64_t)(*c - '0');
++			digits++;
++		} else if (*c == '+' && i == 0 && digits) {
++			i = 1;
++			digits = 0;
++		} else {
++			return EINVAL;
++		}
++	}
++	if (i != 1 || !digits || v[1] == 0 || v[0] >= se.nblocks ||
++	    v[1] > se.nblocks - v[0]) {
++		printf("TULIP SDHCI: bad root range \"%s\" in a partition of %llu sectors\n",
++		    spec, (unsigned long long)se.nblocks);
++		return EINVAL;
++	}
++	se.first_block += v[0];
++	se.nblocks = v[1];
++	se.sys_first_block = 0;
++	se.sys_nblocks = 0;
++	se.log_ok = false;
++	printf("TULIP SDHCI: root is a range at 0x%llx, %llu sectors\n",
++	    (unsigned long long)se.first_block, (unsigned long long)se.nblocks);
++	return 0;
++}
++
++/*
+  * Raw sector writes for the persistent console log flusher
+  * (xnu/patches/0143). This is the only write path that does not require
+  * boot-arg emmcrw=1 and it is fenced hard to the SYSTEM partition log area:
+@@ -7629,11 +7673,14 @@
+ 		{
+ 			char outer[sizeof(se.part)];
+ 			const char *inner = NULL;
++			char sep = 0;
+ 			size_t c;
+ 
++			/* TULIP 0475: OUTER@START+COUNT is a sector range in OUTER */
+ 			for (c = 0; c + 1 < sizeof(outer) && se.part[c]; c++) {
+ 				outer[c] = se.part[c];
+-				if (outer[c] == '/' && inner == NULL) {
++				if ((outer[c] == '/' || outer[c] == '@') && inner == NULL) {
++					sep = outer[c];
+ 					outer[c] = 0;
+ 					inner = &se.part[c + 1];
+ 				}
+@@ -7641,7 +7688,13 @@
+ 			outer[c] = 0;
+ 			error = tulip_sdhci_find_partition(outer);
+ 			if (!error && inner != NULL) {
+-				error = *inner ? tulip_sdhci_find_nested(inner) : EINVAL;
++				if (!*inner) {
++					error = EINVAL;
++				} else if (sep == '@') {
++					error = tulip_sdhci_find_offset(inner);
++				} else {
++					error = tulip_sdhci_find_nested(inner);
++				}
+ 			}
+ 		}
+ 		printf("TULIP SDHCI: init: ### find_partition returned %d "
