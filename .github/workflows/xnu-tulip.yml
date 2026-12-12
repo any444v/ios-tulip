@@ -37,7 +37,7 @@ jobs:
   build:
     # macos-14 ships Xcode 15.x whose iig matches the xnu-8796 IORPC ABI
     runs-on: macos-15-intel
-    timeout-minutes: 120
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v5
 

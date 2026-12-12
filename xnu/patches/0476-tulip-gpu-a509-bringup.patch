@@ -1,0 +1,731 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index d5e01b6..a5d9b85 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -128,6 +128,7 @@ bsd/dev/vince_wlan_net.c		standard
+ bsd/dev/vince_wlan_assoc.c		standard
+ bsd/dev/vince_wlan_crypto.c		standard
+ bsd/dev/vince_adreno.c			standard
++bsd/dev/tulip_gpu.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/tulip_gpu.c b/bsd/dev/tulip_gpu.c
+new file mode 100644
+index 0000000..fd80f65
+--- /dev/null
++++ b/bsd/dev/tulip_gpu.c
+@@ -0,0 +1,565 @@
++/*
++ * TULIP 0476: Adreno 509 (SDM636) bring-up, step by step, after ios-lavender's Adreno 512 (SDM660) path
++ * (zaken9090/ios-lavender patches 1009, 1011, 1012). Both GPUs are a5xx behind the same GPUCC/GCC/SMMU
++ * blocks (gpucc-sdm660.c serves both SoCs), so the register map is lavender's; what differs is the GPU id.
++ *
++ * Off unless tulipgpu=N. Runs in its own thread tulipgpu_delay seconds after the input driver starts
++ * (default 3), so the console shows every line. Each level includes the ones below it:
++ *   1  read GCC / GPUCC state (no GPU register access)
++ *   2  GPLL0 to the GPU, GCC branch clocks, GPUCC CXO
++ *   3  CX GDSC on
++ *   4  gfx3d RCG from GPLL0 / 2 = 300 MHz, root held on
++ *   5  GX rail: RPM vote PM660L S3 (smpb 3 swen=1 vlvl=0x80), GFX LDO head switch (BHS), GX BCR + AON
++ *      reset, GX GDSC
++ *   6  GX unclamp, gfx3d + rbbmtimer branches, wait for GX PWR_ON
++ *   7  GPU register sanity: RBBM_STATUS, always-on counter, CP scratch read/write
++ *   8  zap shader through TrustZone PAS 13 (firmware from the payload, mkpayload_tulip.py --fw)
++ *   9  SMMU read-only dump (non-secure stream-match groups and context banks only)
++ *  10  SMMU pass-through: CB0 stage 1 with M off, S2CR0 -> CB0, SMR0 = SID 0 exactly, GFSR clear, TLB sync
++ * Other boot-args: tulipgpu_rpm=0 skips the RPM vote, tulipgpu_bhs=0 skips the BHS, tulipgpu_force=1
++ * unclamps GX even when the vote was not acknowledged (lavender: that stops display and touch),
++ * tulipgpu_nozap=1 skips level 8, tulipgpu_zone=PA moves the zap memory (default 0x95000000, free RAM
++ * inside the ADT hole, not given to XNU).
++ *
++ * Every SMMU access is one plain 32-bit ldr/str with a single base register: the global space is
++ * emulated by the hypervisor, which decodes only such accesses (compiler ldp / writeback / wzr hang).
++ */
++
++#if defined(ARM64_BOARD_CONFIG_VINCE)
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <arm/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <mach/vm_param.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++
++struct tulip_rpm_req {
++	uint32_t type, id, k1, v1, k2, v2;
++};
++extern int tulip_rpm_vote(const struct tulip_rpm_req *reqs, int nreq);
++
++void tulip_gpu_start(void);
++
++#define TG_GCC_PA       0x00100000u
++#define TG_GCC_SIZE     0x80000u
++#define TG_GPUCC_PA     0x05065000u
++#define TG_GPUCC_SIZE   0x2000u
++#define TG_GPU_PA       0x05000000u
++#define TG_GPU_SIZE     0x40000u
++#define TG_SMMU_PA      0x05040000u
++#define TG_SMMU_SIZE    0x10000u
++#define TG_LDO_PA       0x0506e000u
++
++/* GCC */
++#define GCC_GPU_CFG_AHB         0x71004u
++#define GCC_GPU_BIMC_GFX        0x71010u
++#define GCC_BIMC_GFX            0x7106cu
++#define GCC_GPLL0_GPU_EN        0x5200cu
++/* GPUCC */
++#define GPUCC_CLAMP             0x0130u
++#define GPUCC_CX_GDSCR          0x1004u
++#define GPUCC_CXO_CBCR          0x1020u
++#define GPUCC_GFX3D_CMD         0x1070u
++#define GPUCC_GFX3D_CFG         0x1074u
++#define GPUCC_GX_BCR            0x1090u
++#define GPUCC_GX_GDSCR          0x1094u
++#define GPUCC_GFX3D_CBCR        0x1098u
++#define GPUCC_RBBMTIMER_CBCR    0x10d0u
++/* GPU (dword register numbers from a5xx.xml, times 4) */
++#define A5_RBBM_PERFCTR_CNTL    (0x464u * 4)
++#define A5_RBBM_ALWAYSON_LO     (0x4d2u * 4)
++#define A5_RBBM_STATUS          (0x4f5u * 4)
++#define A5_RBBM_STATUS3         (0x530u * 4)
++#define A5_CP_SCRATCH0          (0xb78u * 4)
++#define A5_CP_HW_FAULT          (0xb1au * 4)
++
++static vm_offset_t tg_gcc, tg_gpucc, tg_gpu, tg_smmu;
++static uint32_t tg_level;
++
++static uint32_t
++tg_r(vm_offset_t b, uint32_t off)
++{
++	return *(volatile uint32_t *)(b + off);
++}
++
++static void
++tg_w(vm_offset_t b, uint32_t off, uint32_t v)
++{
++	__asm__ volatile ("dsb sy" ::: "memory");
++	*(volatile uint32_t *)(b + off) = v;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++/* branch clock: bit 0 enable, bit 31 CLK_OFF */
++static bool
++tg_branch(vm_offset_t b, uint32_t off, const char *name)
++{
++	tg_w(b, off, tg_r(b, off) | 1u);
++	for (int i = 0; i < 200; i++) {
++		if (!(tg_r(b, off) & 0x80000000u)) {
++			return true;
++		}
++		delay(10);
++	}
++	printf("TGPU %s: still off (%#x)\n", name, tg_r(b, off));
++	return false;
++}
++
++/* GDSC: clear SW_COLLAPSE, wait for PWR_ON */
++static bool
++tg_gdsc_on(uint32_t off, const char *name)
++{
++	uint32_t before = tg_r(tg_gpucc, off);
++
++	tg_w(tg_gpucc, off, before & ~1u);
++	for (int i = 0; i < 100000; i++) {
++		if (tg_r(tg_gpucc, off) & 0x80000000u) {
++			printf("TGPU %s GDSC on after %d us (%#x -> %#x)\n", name, i * 10, before, tg_r(tg_gpucc, off));
++			return true;
++		}
++		delay(10);
++	}
++	printf("TGPU %s GDSC NOT on (%#x -> %#x)\n", name, before, tg_r(tg_gpucc, off));
++	return false;
++}
++
++static bool
++tg_power(void)
++{
++	uint32_t v = 0;
++
++	printf("TGPU before: gcc ahb %#x bimc_gfx %#x %#x gpll0 %#x | cx %#x gx %#x clamp %#x gfx3d cmd %#x cfg %#x cbcr %#x\n",
++	    tg_r(tg_gcc, GCC_GPU_CFG_AHB), tg_r(tg_gcc, GCC_GPU_BIMC_GFX), tg_r(tg_gcc, GCC_BIMC_GFX),
++	    tg_r(tg_gcc, GCC_GPLL0_GPU_EN), tg_r(tg_gpucc, GPUCC_CX_GDSCR), tg_r(tg_gpucc, GPUCC_GX_GDSCR),
++	    tg_r(tg_gpucc, GPUCC_CLAMP), tg_r(tg_gpucc, GPUCC_GFX3D_CMD), tg_r(tg_gpucc, GPUCC_GFX3D_CFG),
++	    tg_r(tg_gpucc, GPUCC_GFX3D_CBCR));
++	if (tg_level < 2) {
++		return false;
++	}
++
++	tg_w(tg_gcc, GCC_GPLL0_GPU_EN, tg_r(tg_gcc, GCC_GPLL0_GPU_EN) | (1u << 4) | (1u << 3));
++	bool ok = tg_branch(tg_gcc, GCC_GPU_CFG_AHB, "gpu_cfg_ahb");
++	ok &= tg_branch(tg_gcc, GCC_GPU_BIMC_GFX, "gpu_bimc_gfx");
++	ok &= tg_branch(tg_gcc, GCC_BIMC_GFX, "bimc_gfx");
++	ok &= tg_branch(tg_gpucc, GPUCC_CXO_CBCR, "gpucc_cxo");
++	printf("TGPU level 2 (GCC branches) %s\n", ok ? "ok" : "INCOMPLETE");
++	if (tg_level < 3) {
++		return false;
++	}
++
++	ok &= tg_gdsc_on(GPUCC_CX_GDSCR, "CX");
++	if (tg_level < 4) {
++		return false;
++	}
++
++	/* gfx3d: source 5 = GPLL0 (600 MHz), divider field 3 = /2 -> 300 MHz */
++	tg_w(tg_gpucc, GPUCC_GFX3D_CFG, (5u << 8) | 3u);
++	tg_w(tg_gpucc, GPUCC_GFX3D_CMD, tg_r(tg_gpucc, GPUCC_GFX3D_CMD) | 1u);
++	for (int i = 0; i < 200 && (tg_r(tg_gpucc, GPUCC_GFX3D_CMD) & 1u); i++) {
++		delay(10);
++	}
++	/* DT force-enable-root-clk: ROOT_EN (bit 1) until GX is up; bit 31 = ROOT_OFF */
++	tg_w(tg_gpucc, GPUCC_GFX3D_CMD, tg_r(tg_gpucc, GPUCC_GFX3D_CMD) | 2u);
++	for (int i = 0; i < 200 && (tg_r(tg_gpucc, GPUCC_GFX3D_CMD) & 0x80000000u); i++) {
++		delay(10);
++	}
++	printf("TGPU gfx3d rcg cmd %#x cfg %#x\n", tg_r(tg_gpucc, GPUCC_GFX3D_CMD), tg_r(tg_gpucc, GPUCC_GFX3D_CFG));
++	if (tg_level < 5) {
++		return false;
++	}
++
++	/*
++	 * GX rail = PM660L S3, owned by the RPM (resource "smpb" 3, keys "swen" / "vlvl"); 300 MHz is gfx
++	 * corner SVS = level 0x80. Without the vote lavender's GX GDSC never reported PWR_ON and the unclamp
++	 * stopped display and touch, so level 6 is refused when the RPM did not answer both requests.
++	 */
++	bool voted = false;
++	uint32_t rpm = 1, lvl = 0x80;
++	PE_parse_boot_argn("tulipgpu_rpm", &rpm, sizeof(rpm));
++	PE_parse_boot_argn("tulipgpu_lvl", &lvl, sizeof(lvl));
++	if (rpm) {
++		const struct tulip_rpm_req req[1] = {
++			{ 0x62706d73u /* smpb */, 3, 0x6e657773u /* swen */, 1, 0x6c766c76u /* vlvl */, lvl },
++		};
++		int replies = tulip_rpm_vote(req, 1);
++		voted = replies >= 1;
++		printf("TGPU GX rail smpb3 swen=1 vlvl=%#x: %d replies -> %s\n", lvl, replies, voted ? "acked" : "NOT ACKED");
++		delay(2000);
++	}
++
++	/* GFX LDO block: BHS (head switch from the rail) at PWRSWITCH_CTRL 0x1c, msm gfx_ldo.c order */
++	uint32_t bhs = 1;
++	PE_parse_boot_argn("tulipgpu_bhs", &bhs, sizeof(bhs));
++	vm_offset_t ldo = ml_io_map(TG_LDO_PA, 0x1000);
++	if (ldo) {
++		printf("TGPU gfx ldo: 0x1c %#x 0x20 %#x 0x24 %#x\n", tg_r(ldo, 0x1c), tg_r(ldo, 0x20), tg_r(ldo, 0x24));
++		if (bhs) {
++			uint32_t c = tg_r(ldo, 0x1c);
++			c |= 1u << 1;  tg_w(ldo, 0x1c, c); delay(1);
++			c |= 1u << 2;  tg_w(ldo, 0x1c, c); delay(5);
++			c |= 1u << 3;  tg_w(ldo, 0x1c, c); delay(5);
++			c &= ~(1u << 31); tg_w(ldo, 0x1c, c); delay(5);
++			printf("TGPU gfx BHS on: ctrl %#x status %#x %#x\n", tg_r(ldo, 0x1c), tg_r(ldo, 0x20), tg_r(ldo, 0x24));
++		}
++	}
++
++	/* GX in msm gdsc.c order: BCR pulse, AON reset pulse (clamp register bit 4), clear SW_COLLAPSE */
++	tg_w(tg_gpucc, GPUCC_GX_BCR, 1);
++	delay(10);
++	tg_w(tg_gpucc, GPUCC_GX_BCR, 0);
++	tg_w(tg_gpucc, GPUCC_CLAMP, tg_r(tg_gpucc, GPUCC_CLAMP) | (1u << 4));
++	delay(1);
++	tg_w(tg_gpucc, GPUCC_CLAMP, tg_r(tg_gpucc, GPUCC_CLAMP) & ~(1u << 4));
++	(void)tg_gdsc_on(GPUCC_GX_GDSCR, "GX");      /* lavender: PWR_ON shows only after the unclamp */
++	printf("TGPU level 5 done: gx %#x clamp %#x\n", tg_r(tg_gpucc, GPUCC_GX_GDSCR), tg_r(tg_gpucc, GPUCC_CLAMP));
++	if (tg_level < 6) {
++		return false;
++	}
++	PE_parse_boot_argn("tulipgpu_force", &v, sizeof(v));
++	if (!voted && !v) {
++		printf("TGPU GX rail not voted: no unclamp (tulipgpu_force=1 overrides)\n");
++		return false;
++	}
++
++	delay(1);
++	tg_w(tg_gpucc, GPUCC_CLAMP, tg_r(tg_gpucc, GPUCC_CLAMP) & ~1u);
++	ok &= tg_branch(tg_gpucc, GPUCC_GFX3D_CBCR, "gfx3d");
++	(void)tg_branch(tg_gpucc, GPUCC_RBBMTIMER_CBCR, "rbbmtimer");
++	for (int i = 0; i < 1000 && !(tg_r(tg_gpucc, GPUCC_GX_GDSCR) & 0x80000000u); i++) {
++		delay(10);
++	}
++	ok &= (tg_r(tg_gpucc, GPUCC_GX_GDSCR) & 0x80000000u) != 0;
++	printf("TGPU power %s: cx %#x gx %#x clamp %#x gfx3d %#x\n", ok ? "ok" : "INCOMPLETE",
++	    tg_r(tg_gpucc, GPUCC_CX_GDSCR), tg_r(tg_gpucc, GPUCC_GX_GDSCR), tg_r(tg_gpucc, GPUCC_CLAMP),
++	    tg_r(tg_gpucc, GPUCC_GFX3D_CBCR));
++	if (!ok || tg_level < 7) {
++		return false;
++	}
++
++	tg_gpu = ml_io_map(TG_GPU_PA, TG_GPU_SIZE);
++	if (!tg_gpu) {
++		printf("TGPU GPU map failed\n");
++		return false;
++	}
++	tg_w(tg_gpu, A5_RBBM_PERFCTR_CNTL, 1);
++	uint32_t t0 = tg_r(tg_gpu, A5_RBBM_ALWAYSON_LO);
++	delay(1000);
++	uint32_t t1 = tg_r(tg_gpu, A5_RBBM_ALWAYSON_LO);
++	tg_w(tg_gpu, A5_CP_SCRATCH0, 0x1a5a5a5au);
++	uint32_t scratch = tg_r(tg_gpu, A5_CP_SCRATCH0);
++	printf("TGPU regs: RBBM_STATUS %#x STATUS3 %#x alwayson %u -> %u (+%u in 1 ms) scratch %#x HW_FAULT %#x\n",
++	    tg_r(tg_gpu, A5_RBBM_STATUS), tg_r(tg_gpu, A5_RBBM_STATUS3), t0, t1, t1 - t0, scratch,
++	    tg_r(tg_gpu, A5_CP_HW_FAULT));
++	return scratch == 0x1a5a5a5au;
++}
++
++/* ---- firmware archive (mkpayload_tulip.py --fw): ADT /chosen/memory-map "TulipFW" = {pa, size} ----
++ *   0x00 char[8] "TULIPFW1", u32 count, u32 zone_off, u32 zone_size, u32 0
++ *   0x18 count x { char name[24]; u32 off; u32 size }
++ */
++struct tg_fw_ent {
++	char name[24];
++	uint32_t off, size;
++};
++
++static const uint8_t *tg_fw;
++static uint32_t tg_fw_size;
++
++static bool
++tg_fw_open(void)
++{
++	DTEntry mm;
++	const void *prop;
++	unsigned int size;
++
++	if (tg_fw) {
++		return true;
++	}
++	if (SecureDTLookupEntry(NULL, "/chosen/memory-map", &mm) != kSuccess ||
++	    SecureDTGetProperty(mm, "TulipFW", &prop, &size) != kSuccess || size < 16) {
++		printf("TGPU no firmware archive (mkpayload_tulip.py --fw)\n");
++		return false;
++	}
++	uint64_t pa = ((const uint64_t *)prop)[0], len = ((const uint64_t *)prop)[1];
++	const uint8_t *va = (const uint8_t *)ml_static_ptovirt((vm_offset_t)pa);
++	if (va == NULL || memcmp(va, "TULIPFW1", 8) != 0) {
++		printf("TGPU bad firmware archive at %#llx\n", pa);
++		return false;
++	}
++	tg_fw = va;
++	tg_fw_size = (uint32_t)len;
++	printf("TGPU firmware archive at %#llx, %u bytes, %u files\n", pa, tg_fw_size, *(const uint32_t *)(va + 8));
++	return true;
++}
++
++static const uint8_t *
++tg_fw_find(const char *name, uint32_t *size)
++{
++	uint32_t count = *(const uint32_t *)(tg_fw + 8);
++
++	for (uint32_t i = 0; i < count && i < 64; i++) {
++		const struct tg_fw_ent *e = (const struct tg_fw_ent *)(tg_fw + 0x18 + 32 * i);
++		if (strncmp(e->name, name, 24) == 0 && e->off + e->size <= tg_fw_size) {
++			*size = e->size;
++			return tg_fw + e->off;
++		}
++	}
++	return NULL;
++}
++
++/* ---- level 8: zap shader, PAS 13 (lavender 1011) ---- */
++static uint64_t
++tg_smc(uint64_t a[8])
++{
++	register uint64_t x0 __asm__("x0") = a[0], x1 __asm__("x1") = a[1], x2 __asm__("x2") = a[2],
++	    x3 __asm__("x3") = a[3], x4 __asm__("x4") = a[4], x5 __asm__("x5") = a[5], x6 __asm__("x6") = a[6],
++	    x7 __asm__("x7") = a[7];
++	__asm__ volatile ("smc #0"
++	    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
++	    :
++	    : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++	a[0] = x0; a[1] = x1; a[2] = x2; a[3] = x3; a[4] = x4; a[5] = x5; a[6] = x6; a[7] = x7;
++	return x0;
++}
++
++static uint64_t
++tg_scm(uint32_t cmd, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t *res1)
++{
++	uint32_t fn = 0x42000000u | (0x02u << 8) | cmd;        /* SMC64, SiP, svc PIL */
++	uint64_t args[8] = { fn, arginfo, a, b, c, 0, 0, 0 };
++
++	tg_smc(args);
++	for (int n = 0; args[0] == 1 && n < 100000; n++) {     /* interrupted: resume with the session in x6 */
++		uint64_t again[8] = { 1, arginfo, a, b, c, 0, args[6], 0 };
++		memcpy(args, again, sizeof(args));
++		tg_smc(args);
++	}
++	*res1 = args[1];
++	return args[0];
++}
++
++static uint32_t
++tg_le32(const uint8_t *p)
++{
++	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static bool
++tg_zap(void)
++{
++	if (!tg_fw_open()) {
++		return false;
++	}
++	uint32_t zone_size = *(const uint32_t *)(tg_fw + 16);
++	uint32_t mdt_size = 0;
++	const uint8_t *mdt = tg_fw_find("zap.mdt", &mdt_size);
++	if (mdt == NULL || mdt_size < 52) {
++		printf("TGPU zap.mdt missing\n");
++		return false;
++	}
++	uint32_t phoff = tg_le32(mdt + 28), phnum = mdt[44] | (mdt[45] << 8);
++	uint32_t min_a = 0xffffffffu, max_a = 0;
++	for (uint32_t i = 0; i < phnum && phoff + 32 * (i + 1) <= mdt_size; i++) {
++		const uint8_t *ph = mdt + phoff + 32 * i;
++		uint32_t paddr = tg_le32(ph + 12), memsz = tg_le32(ph + 20), flags = tg_le32(ph + 24);
++		if (tg_le32(ph) == 1 && memsz != 0 && ((flags >> 24) & 7) != 2) {
++			min_a = paddr < min_a ? paddr : min_a;
++			uint32_t end = (paddr + memsz + 0xfff) & ~0xfffu;
++			max_a = end > max_a ? end : max_a;
++		}
++	}
++	if (max_a <= min_a || max_a - min_a > 0x100000u) {
++		printf("TGPU zap layout unexpected: %#x..%#x\n", min_a, max_a);
++		return false;
++	}
++	/*
++	 * TrustZone gets memory nothing in iOS maps (lavender: a zone inside the kernel's static memory loaded
++	 * the zap but hung backboardd). 0x95000000 is free RAM inside the ADT hole 0x85600000..0xa0400000.
++	 * Metadata at +0, the image at +1 MiB.
++	 */
++	uint64_t low = 0x95000000ull;
++	PE_parse_boot_argn("tulipgpu_zone", &low, sizeof(low));
++	volatile uint8_t *lowva = (volatile uint8_t *)ml_io_map((vm_offset_t)low, 0x200000);
++	if (lowva == NULL) {
++		printf("TGPU map of %#llx failed\n", low);
++		return false;
++	}
++	for (uint32_t i = 0; i < 0x200000; i += 4) {
++		*(volatile uint32_t *)(lowva + i) = 0;
++	}
++	for (uint32_t i = 0; i < mdt_size; i++) {
++		lowva[i] = mdt[i];
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	uint64_t mdt_pa = low, zone_pa = low + 0x100000, res = 0, st;
++	printf("TGPU zap: mdt %u bytes at %#llx, image at %#llx, span %#x (archive zone %#x unused)\n",
++	    mdt_size, mdt_pa, zone_pa, max_a - min_a, zone_size);
++
++	st = tg_scm(0x06, 1, 13, 0, 0, &res);                   /* PIL_SHUTDOWN: harmless if not loaded */
++	printf("TGPU zap shutdown: %#llx/%#llx\n", st, res);
++	st = tg_scm(0x01, 2 | (2u << 6), 13, mdt_pa, 0, &res);   /* PIL_INIT_IMAGE (x3 = buffer, RW) */
++	printf("TGPU zap init_image: %#llx/%#llx\n", st, res);
++	if (st != 0 || res != 0) {
++		return false;
++	}
++	st = tg_scm(0x02, 3, 13, zone_pa, max_a - min_a, &res);  /* PIL_MEM_SETUP */
++	printf("TGPU zap mem_setup: %#llx/%#llx\n", st, res);
++	if (st != 0 || res != 0) {
++		return false;
++	}
++	volatile uint8_t *zone = lowva + 0x100000;
++	for (uint32_t i = 0; i < phnum && phoff + 32 * (i + 1) <= mdt_size; i++) {
++		const uint8_t *ph = mdt + phoff + 32 * i;
++		uint32_t paddr = tg_le32(ph + 12), filesz = tg_le32(ph + 16);
++		uint32_t memsz = tg_le32(ph + 20), flags = tg_le32(ph + 24);
++		if (tg_le32(ph) != 1 || memsz == 0 || ((flags >> 24) & 7) == 2 || filesz == 0) {
++			continue;
++		}
++		char name[24];
++		snprintf(name, sizeof(name), "zap.b%02u", i);
++		uint32_t seg_size = 0;
++		const uint8_t *seg = tg_fw_find(name, &seg_size);
++		if (seg == NULL || seg_size < filesz) {
++			printf("TGPU %s missing (%u < %u)\n", name, seg_size, filesz);
++			return false;
++		}
++		uint32_t at = paddr - min_a;
++		for (uint32_t j = 0; j < filesz; j++) {
++			zone[at + j] = seg[j];
++		}
++		printf("TGPU %s: %u bytes at image + %#x\n", name, filesz, at);
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	st = tg_scm(0x05, 1, 13, 0, 0, &res);                   /* PIL_AUTH_RESET */
++	printf("TGPU zap auth_and_reset: %#llx/%#llx -> %s\n", st, res, (st == 0 && res == 0) ? "ZAP LOADED" : "failed");
++	return st == 0 && res == 0;
++}
++
++/* ---- levels 9/10: SMMU (lavender 1012) ---- */
++static uint32_t
++sr(uint32_t off)
++{
++	uint32_t v;
++	volatile uint8_t *a = (volatile uint8_t *)(tg_smmu + off);
++
++	__asm__ volatile ("dsb sy\n\tldr %w0, [%1]" : "=r"(v) : "r"(a) : "memory");
++	return v;
++}
++
++static void
++sw(uint32_t off, uint32_t v)
++{
++	volatile uint8_t *a = (volatile uint8_t *)(tg_smmu + off);
++
++	__asm__ volatile ("dsb sy\n\tstr %w0, [%1]\n\tdsb sy" :: "r"(v), "r"(a) : "memory");
++}
++
++static void
++tg_smmu_dump(const char *when)
++{
++	printf("TGPU SMMU %s: sCR0 %#x IDR0 %#x IDR1 %#x IDR2 %#x GFSR %#x | CB0 SCTLR %#x FSR %#x TCR %#x\n",
++	    when, sr(0x0), sr(0x20), sr(0x24), sr(0x28), sr(0x48), sr(0x8000), sr(0x8058), sr(0x8030));
++	/* only the non-secure groups: lavender hung reading entries past NUMSMRG */
++	uint32_t nsmr = sr(0x20) & 0xff, ncb = sr(0x24) & 0xff;
++	for (uint32_t i = 0; i < nsmr && i < 8; i++) {
++		printf("TGPU SMMU %s: [%u] SMR %#x S2CR %#x CBAR %#x CBA2R %#x\n", when, i,
++		    sr(0x800 + 4 * i), sr(0xc00 + 4 * i), i < ncb ? sr(0x1000 + 4 * i) : 0, i < ncb ? sr(0x1800 + 4 * i) : 0);
++	}
++}
++
++static bool
++tg_smmu_setup(void)
++{
++	tg_smmu = ml_io_map(TG_SMMU_PA, TG_SMMU_SIZE);
++	if (!tg_smmu) {
++		printf("TGPU SMMU map failed\n");
++		return false;
++	}
++	tg_smmu_dump("before");
++	if (tg_level < 10) {
++		return false;
++	}
++	if ((sr(0x20) & 0xff) == 0) {
++		printf("TGPU SMMU: no stream-match groups, nothing to program\n");
++		return false;
++	}
++	/* every step is logged before it runs, so a hang names its register */
++	printf("TGPU SMMU CB0 SCTLR off, FSR clear\n");
++	sw(0x8000, 0);
++	sw(0x8058, 0xffffffffu);
++	printf("TGPU SMMU CBA2R0 / CBAR0\n");
++	sw(0x1800, 1);                     /* CBA2R0: AArch64 */
++	sw(0x1000, 0x0001f000);            /* CBAR0: S1 translate, S2 bypass */
++	printf("TGPU SMMU CB0 SCTLR 0xe0 (M off)\n");
++	sw(0x8000, 0xe0);                  /* M off: GPU addresses are physical */
++	if (!(sr(0x800) & 0x80000000u)) {
++		printf("TGPU SMMU S2CR0 = translate CB0\n");
++		sw(0xc00, 0);
++		printf("TGPU SMMU SMR0 = valid, SID 0, mask 0\n");
++		sw(0x800, 1u << 31);
++		printf("TGPU SMMU SMR0 written\n");
++	}
++	printf("TGPU SMMU GFSR clear, TLB\n");
++	sw(0x48, sr(0x48));
++	sw(0x8618, 0);                     /* CB0 TLBIALL */
++	sw(0x87f0, 0);                     /* CB0 TLBSYNC */
++	for (int i = 0; i < 1000 && (sr(0x87f4) & 1); i++) {
++		delay(1);
++	}
++	delay(1000);
++	tg_smmu_dump("after");
++	return (sr(0x48) == 0);
++}
++
++static void
++tg_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	uint32_t wait_s = 3, nozap = 0;
++
++	PE_parse_boot_argn("tulipgpu_delay", &wait_s, sizeof(wait_s));
++	PE_parse_boot_argn("tulipgpu_nozap", &nozap, sizeof(nozap));
++	delay((uint64_t)wait_s * 1000000ull);
++	printf("TGPU: Adreno 509 bring-up, level %u\n", tg_level);
++	tg_gcc = ml_io_map(TG_GCC_PA, TG_GCC_SIZE);
++	tg_gpucc = ml_io_map(TG_GPUCC_PA, TG_GPUCC_SIZE);
++	if (!tg_gcc || !tg_gpucc) {
++		printf("TGPU map failed\n");
++		goto out;
++	}
++	if (!tg_power() || tg_level < 8) {
++		goto out;
++	}
++	if (!nozap && !tg_zap()) {
++		goto out;
++	}
++	if (tg_level >= 9) {
++		bool ok = tg_smmu_setup();
++		printf("TGPU SMMU %s\n", ok ? "GFSR 0" : "not programmed / fault");
++	}
++out:
++	printf("TGPU: done (level %u)\n", tg_level);
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++void
++tulip_gpu_start(void)
++{
++	thread_t th;
++
++	if (!PE_parse_boot_argn("tulipgpu", &tg_level, sizeof(tg_level)) || tg_level == 0) {
++		return;
++	}
++	if (kernel_thread_start(tg_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	} else {
++		printf("TGPU: no thread\n");
++	}
++}
++
++#endif /* ARM64_BOARD_CONFIG_VINCE */
+diff --git a/bsd/dev/tulip_usbd.c b/bsd/dev/tulip_usbd.c
+index 9df4268..6428992 100644
+--- a/bsd/dev/tulip_usbd.c
++++ b/bsd/dev/tulip_usbd.c
+@@ -1503,34 +1503,50 @@ rv_cmd(uint32_t cmd, uint32_t p1, uint32_t p2)
+ 	rv_send(w, 8);
+ }
+ 
++/*
++ * TULIP 0476: one RPM request = resource type + id and two key/value pairs. The GLINK session below
++ * is generic; the USB vote (ldob 7 uv/swen) and the GPU GX rail vote (smpb 3 swen/vlvl) use it.
++ * Returns the number of replies the RPM sent (= requests acknowledged), -1 if the session failed.
++ */
++struct tulip_rpm_req {
++	uint32_t type, id, k1, v1, k2, v2;
++};
++
++int tulip_rpm_vote(const struct tulip_rpm_req *reqs, int nreq);
++
+ static void
+ ud_rpm_glink_vote(uint32_t mask)
+ {
+-	uint32_t toc, count, i, e;
+-	int got_ver = 0, got_open = 0, sent_open = 0, opened = 0, sent_req = 0, replies = 0, done = 0, nreq = 0;
++	int nreq = 0;
+ 	/* TULIP 0468: mask bit 3 (tulipusbrpm=12) also switches PM660L L1 (PHY core supply) on, before L7 */
+-	struct { uint32_t id, uv; } reqs[2];
++	struct tulip_rpm_req reqs[2];
+ 
+ 	if (mask & 8u) {
+-		reqs[nreq].id = 1;
+-		reqs[nreq].uv = 925000;
++		reqs[nreq] = (struct tulip_rpm_req){ 0x626f646cu, 1, 0x00007675u, 925000, 0x6e657773u, 1 };
+ 		nreq++;
+ 	}
+-	reqs[nreq].id = 7;
+-	reqs[nreq].uv = 3100000;
++	reqs[nreq] = (struct tulip_rpm_req){ 0x626f646cu, 7, 0x00007675u, 3100000, 0x6e657773u, 1 };
+ 	nreq++;
++	(void)tulip_rpm_vote(reqs, nreq);
++}
++
++int
++tulip_rpm_vote(const struct tulip_rpm_req *reqs, int nreq)
++{
++	uint32_t toc, count, i, e;
++	int got_ver = 0, got_open = 0, sent_open = 0, opened = 0, sent_req = 0, replies = 0, done = 0;
+ 	uint32_t rxs = 0, txs = 0, n;
+ 
+ 	rv_ram = ml_io_map(RG_RAM_PA, RG_RAM_SIZE);
+ 	rv_apcs = ml_io_map(RV_APCS_PA, 0x1000);
+ 	if (!rv_ram || !rv_apcs) {
+ 		printf("TULIP RPM: vote: mapping failed\n");
+-		return;
++		return -1;
+ 	}
+ 	toc = RG_RAM_SIZE - RG_TOC_SIZE;
+ 	if (rp_r32(rv_ram, toc) != 0x67727430u) {
+ 		printf("TULIP RPM: vote: no TOC\n");
+-		return;
++		return -1;
+ 	}
+ 	count = rp_r32(rv_ram, toc + 4);
+ 	for (i = 0; i < count && i < 20; i++) {
+@@ -1545,7 +1561,7 @@ ud_rpm_glink_vote(uint32_t mask)
+ 	}
+ 	if (!rv_txo || !rv_rxo || txs != 0x6f8u || rxs != 0x6f8u) {
+ 		printf("TULIP RPM: vote: fifos tx 0x%x/0x%x rx 0x%x/0x%x not as expected\n", rv_txo, txs, rv_rxo, rxs);
+-		return;
++		return -1;
+ 	}
+ 	printf("TULIP RPM: vote: start, tx tail %u head %u, rx tail %u head %u, apcs ipc reg 0x%08x\n",
+ 	    rp_r32(rv_ram, rv_txo), rp_r32(rv_ram, rv_txo + 4), rp_r32(rv_ram, rv_rxo), rp_r32(rv_ram, rv_rxo + 4),
+@@ -1567,7 +1583,7 @@ ud_rpm_glink_vote(uint32_t mask)
+ 			(void)dummy;
+ 			if (rv_rxtail + 8 > RV_FIFO_MAX) {
+ 				printf("TULIP RPM: rx would wrap, stop\n");
+-				return;
++				return -1;
+ 			}
+ 			w0 = rp_r32(rv_ram, rv_rxo + 8 + rv_rxtail);
+ 			p2 = rp_r32(rv_ram, rv_rxo + 12 + rv_rxtail);
+@@ -1609,7 +1625,7 @@ ud_rpm_glink_vote(uint32_t mask)
+ 			}
+ 			if (len < 8 || rv_rxtail + len > RV_FIFO_MAX) {
+ 				printf("TULIP RPM: bad length, stop\n");
+-				return;
++				return -1;
+ 			}
+ 			rv_rxtail += len;
+ 			rv_w32(rv_rxo, rv_rxtail);
+@@ -1625,16 +1641,22 @@ ud_rpm_glink_vote(uint32_t mask)
+ 			uint32_t w[18] = {
+ 				9u | (1u << 16), 0u, 52u, 0u,
+ 				0x00716572u, 44u,
+-				0u, 0u, 0x626f646cu, 0u, 24u,
+-				0x00007675u, 4u, 0u,
+-				0x6e657773u, 4u, 1u, 0u
++				0u, 0u, 0u, 0u, 24u,
++				0u, 4u, 0u,
++				0u, 4u, 0u, 0u
+ 			};
++			const struct tulip_rpm_req *q = &reqs[sent_req];
+ 
+ 			w[6] = (uint32_t)sent_req + 1u;
+-			w[9] = reqs[sent_req].id;
+-			w[13] = reqs[sent_req].uv;
++			w[8] = q->type;
++			w[9] = q->id;
++			w[11] = q->k1;
++			w[13] = q->v1;
++			w[14] = q->k2;
++			w[16] = q->v2;
+ 			rv_send(w, 68);
+-			printf("TULIP RPM: vote: sent ldob %u uv=%u swen=1 (after %u ms)\n", reqs[sent_req].id, reqs[sent_req].uv, n);
++			printf("TULIP RPM: vote: sent %.4s %u %.4s=%u %.4s=%u (after %u ms)\n", (const char *)&q->type, q->id,
++			    (const char *)&q->k1, q->v1, (const char *)&q->k2, q->v2, n);
+ 			sent_req++;
+ 		}
+ 		delay(1000);
+@@ -1642,6 +1664,7 @@ ud_rpm_glink_vote(uint32_t mask)
+ 	printf("TULIP RPM: vote: end after %u ms, ver %d open %d opened %d req %d reply %d; tx head %u, rx tail %u head %u\n",
+ 	    n, got_ver, got_open, opened, sent_req, replies, rv_txhead, rv_rxtail, rp_r32(rv_ram, rv_rxo + 4));
+ 	delay(20000);
++	return replies;
+ }
+ 
+ static void
+diff --git a/bsd/dev/vince_input.c b/bsd/dev/vince_input.c
+index 597cbf9..94a7cc6 100644
+--- a/bsd/dev/vince_input.c
++++ b/bsd/dev/vince_input.c
+@@ -36,6 +36,7 @@ extern void sweet_hid_key(int key, int down);
+ extern void sweet_hid_touch(int finger, int down, int x, int y);
+ void vince_input_start(void);
+ extern void vince_adreno_init(void);
++extern void tulip_gpu_start(void);
+ 
+ #define SPMI_CORE_PA    0x0200f000u
+ #define SPMI_CNFG_PA    0x0200a000u
+@@ -512,6 +513,7 @@ vince_input_start(void)
+ 	}
+ 	input_started = true;
+ 	vince_adreno_init();
++	tulip_gpu_start();
+ 	(void)PE_parse_boot_argn("vincekeys", &keys, sizeof(keys));
+ 	(void)PE_parse_boot_argn("vincetouch", &touch, sizeof(touch));
+ 	tlmm = ml_io_map(TLMM_PA, TLMM_SIZE);

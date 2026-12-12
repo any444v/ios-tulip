@@ -137,6 +137,46 @@ def add_trustcache_to_adt(adt_blob, phys, size):
     return adt.serialize(root)
 
 
+def add_fw_to_adt(adt_blob, phys, size):
+    """TULIP 0476: the GPU firmware archive, found by bsd/dev/tulip_gpu.c as /chosen/memory-map/TulipFW
+    {paddr, length}. Not named RAMDisk, so XNU does not make an md device of it."""
+    root, _ = adt.parse(adt_blob)
+    chosen = next(c for c in root.children if c.name == 'chosen')
+    mmap = next((c for c in chosen.children if c.name == 'memory-map'), None)
+    if mmap is None:
+        mmap = adt.Node()
+        mmap.props = [('name', 0, b'memory-map\0')]
+        chosen.children.append(mmap)
+    assert mmap.prop('TulipFW') is None, 'ADT already has TulipFW'
+    mmap.props.append(('TulipFW', 0, struct.pack('<2Q', phys, size)))
+    return adt.serialize(root)
+
+
+def fw_archive(folder):
+    """GPU firmware from the phone (proprietary: never committed, never in the CI kernel).
+
+      0x00 char[8] "TULIPFW1", u32 count, u32 zone_off (0), u32 zone_size (0), u32 0
+      0x18 count x { char name[24]; u32 off; u32 size }
+    Files start on 4 KB boundaries. Names as the kernel asks for them: zap.mdt, zap.bNN, a530_pm4.fw,
+    a530_pfp.fw (rename the phone's a5xx zap files to zap.* when packing).
+    """
+    names = sorted(n for n in os.listdir(folder) if os.path.isfile(os.path.join(folder, n)))
+    if not names or len(names) > 64:
+        raise SystemExit(f'--fw: {len(names)} files in {folder}')
+    off, table, blobs = PAGE, b'', b''
+    for name in names:
+        if len(name.encode()) > 23:
+            raise SystemExit(f'--fw: name too long: {name}')
+        data = open(os.path.join(folder, name), 'rb').read()
+        table += struct.pack('<24sII', name.encode(), off, len(data))
+        blob = data + b'\0' * (-len(data) % PAGE)
+        blobs += blob
+        off += len(blob)
+    head = struct.pack('<8sIIII', b'TULIPFW1', len(names), 0, 0, 0) + table
+    assert len(head) <= PAGE
+    return head.ljust(PAGE, b'\0') + blobs, names
+
+
 def adt_dram(adt_blob):
     root, _ = adt.parse(adt_blob)
     chosen = next(c for c in root.children if c.name == 'chosen')
@@ -144,7 +184,7 @@ def adt_dram(adt_blob):
             struct.unpack('<Q', chosen.prop('dram-size'))[0])
 
 
-def build(kernel_path, adt_path, cmdline, ramdisk_path=None, trustcache_path=None):
+def build(kernel_path, adt_path, cmdline, ramdisk_path=None, trustcache_path=None, fw_dir=None):
     buf = bytearray(open(kernel_path, 'rb').read())
     m = parse_macho(buf)
     nfix = apply_chained_fixups(buf, m)
@@ -175,6 +215,17 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None, trustcache_path=Non
         pieces.append((rd_va, rd_size, image))
         adt_blob = add_ramdisk_to_adt(adt_blob, rd_pa, rd_size)
         ramdisk = (hex(rd_pa), hex(rd_size))
+
+    fw = None
+    if fw_dir:
+        blob, names = fw_archive(fw_dir)
+        fw_size = len(blob)
+        fw_va = kernel_end
+        kernel_end = fw_va + fw_size
+        fw_pa = fw_va - virt_base + phys_base
+        pieces.append((fw_va, fw_size, blob))
+        adt_blob = add_fw_to_adt(adt_blob, fw_pa, fw_size)
+        fw = (hex(fw_pa), hex(fw_size), names)
 
     if trustcache_path:
         tc = open(trustcache_path, 'rb').read()
@@ -211,7 +262,7 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None, trustcache_path=Non
 
     info = dict(cputype=hex(m['cputype']), cpusub=m['cpusub'], fixups=nfix, virt_base=hex(virt_base),
                 entry=hex(m['entry']), kernel_end=hex(kernel_end), phys_base=hex(phys_base),
-                mem_size=hex(mem_size), ramdisk=ramdisk, trustcache=trustcache, size=len(out),
+                mem_size=hex(mem_size), ramdisk=ramdisk, trustcache=trustcache, fw=fw, size=len(out),
                 segs=[(s['name'], hex(s['vmaddr']), hex(s['vmsize'])) for s in segs])
     return bytes(out), info
 
@@ -224,8 +275,10 @@ if __name__ == '__main__':
     ap.add_argument('--cmdline', default='serial=3 cpumask=0xff keepsyms=1 -enable_kprintf_spam -noprogress wdt=-1 wdt_test=no_user_check sweettouch=0 sweetkeys=0')
     ap.add_argument('--ramdisk', help='Optional root image for md0')
     ap.add_argument('--trustcache', help='Optional static trust cache (installed behind the kernel and announced in /chosen/memory-map/TrustCache)')
+    ap.add_argument('--fw', help='Folder of GPU firmware from the phone (TULIP 0476: tulipgpu=8 and up); '
+                    'installed behind the kernel and announced in /chosen/memory-map/TulipFW')
     a = ap.parse_args()
-    blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk, a.trustcache)
+    blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk, a.trustcache, a.fw)
     open(a.out, 'wb').write(blob)
     print(f"[+] Vince XNU Payload written to {a.out} ({len(blob):,} bytes)")
     for k, v in info.items():
