@@ -12,10 +12,10 @@ index d5e01b6..a5d9b85 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/tulip_gpu.c b/bsd/dev/tulip_gpu.c
 new file mode 100644
-index 0000000..253e04d
+index 0000000..155f0d2
 --- /dev/null
 +++ b/bsd/dev/tulip_gpu.c
-@@ -0,0 +1,832 @@
+@@ -0,0 +1,835 @@
 +/*
 + * TULIP 0476: Adreno 509 (SDM636) bring-up, step by step, after ios-lavender's Adreno 512 (SDM660) path
 + * (zaken9090/ios-lavender patches 1009, 1011, 1012). Both GPUs are a5xx behind the same GPUCC/GCC/SMMU
@@ -53,10 +53,13 @@ index 0000000..253e04d
 +#include <sys/systm.h>
 +#include <kern/clock.h>
 +#include <kern/thread.h>
++#include <kern/sched_prim.h>
 +#include <arm/machine_routines.h>
 +#include <pexpert/pexpert.h>
 +#include <pexpert/device_tree.h>
 +#include <mach/vm_param.h>
++
++extern kern_return_t thread_terminate(thread_t);
 +
 +extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 +
