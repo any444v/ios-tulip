@@ -5,6 +5,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import adt
 
 RAM = [(0x40000000, 0x855fffff), (0x88f00000, 0x8abfffff), (0x94b00000, 0xfeabffff)]
+# 4 GB part, from its /proc/iomem (LineageOS, 2026-12-12)
+RAM4G = [(0x80000000, 0x856fffff), (0x88f00000, 0x8abfffff), (0x94b00000, 0x9fffffff), (0xa0400000, 0x17e4bffff)]
 FB = (0x9d400000, 0x9d400000 + 36 * 1024 * 1024 - 1)
 RAMOOPS = (0xa0000000, 0xa03fffff)
 
@@ -23,6 +25,7 @@ def main(path):
     ch = P(kids['chosen'])
     base, size = struct.unpack('<Q', ch['dram-base'])[0], struct.unpack('<Q', ch['dram-size'])[0]
     end = base + size - 1
+    ram = RAM4G if base >= 0x80000000 and 'tulip-ram-holes' in ch else RAM
     if 'tulip-ram-holes' in ch:
         # wide layout: the span may cross banks, but everything outside the listed holes must be RAM
         hv = struct.unpack('<%dQ' % (len(ch['tulip-ram-holes']) // 8), ch['tulip-ram-holes'])
@@ -34,7 +37,7 @@ def main(path):
             cur = max(cur, he)
         if cur <= end:
             segs.append((cur, end))
-        check(all(any(a <= x and y <= b for a, b in RAM) for x, y in segs),
+        check(all(any(a <= x and y <= b for a, b in ram) for x, y in segs),
               'wide: every DRAM piece outside the holes is inside one RAM bank: ' + ', '.join('0x%x-0x%x' % t for t in segs))
         check(all(hs <= FB[0] and FB[1] < he for hs, he in holes if hs <= FB[0] < he) and any(hs <= FB[0] and FB[1] < he for hs, he in holes),
               'wide: splash framebuffer is inside a hole')

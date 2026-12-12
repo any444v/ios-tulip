@@ -32,6 +32,10 @@ PANIC_LOG_SIZE = 0x100000  # 1 MB panic log buffer
 WIDE = False
 WIDE_BASE = 0x40000000
 WIDE_HOLES = [(0x85600000, 0xa0400000)]
+# 4 GB tulip (DRAM 0x80000000-0xffffffff + 0x100000000-0x17e4bffff, nothing at 0x40000000): --ram4g starts the
+# wide span at 0x80000000. The carve-outs, splash framebuffer and ramoops sit at the same addresses as on the 3 GB
+# part, so the holes are the same.
+RAM4G_BASE = 0x80000000
 
 # TULIP: the scale UIKit sees. It has to match the size AppleCLCD presents
 # (boot-arg tulipfb_scale): 3 = 1125x2436 @3x (iPhone X), 2 = 750x1624 @2x.
@@ -361,6 +365,8 @@ def main():
     parser.add_argument("--dump", action="store_true", help="Print human readable tree")
     parser.add_argument("--wide", action="store_true",
                         help="TULIP 0412: manage 0x40000000..0xfc3fffff (about 2.4 GB usable) instead of 1.44 GiB; needs the 0412 kernel")
+    parser.add_argument("--ram4g", action="store_true",
+                        help="4 GB tulip: wide layout from 0x80000000 (no DRAM at 0x40000000); implies --wide")
     parser.add_argument("--scale", type=int, default=3,
                         help="UIKit display scale; must match boot-arg tulipfb_scale (2 or 3)")
     parser.add_argument("--xr", action="store_true",
@@ -371,8 +377,10 @@ def main():
                         help="TULIP 0428: 750x1334 @2x (iPhone 6/7/8, no notch); implies --scale 2; use with tulipfb_w=750 tulipfb_h=1334")
     args = parser.parse_args()
 
-    global DISPLAY_SCALE, WIDE, XR, SMALL_SCREEN
-    WIDE = args.wide
+    global DISPLAY_SCALE, WIDE, XR, SMALL_SCREEN, WIDE_BASE
+    WIDE = args.wide or args.ram4g
+    if args.ram4g:
+        WIDE_BASE = RAM4G_BASE
     XR = args.xr
     if args.xr:
         XR = True

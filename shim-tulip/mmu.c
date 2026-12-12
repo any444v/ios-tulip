@@ -92,8 +92,12 @@ int mmu_enable(struct mmu_info *info)
 
 	/* GiB 0: MMIO */
 	fill((uint64_t *)(pool + 1 * PG_SIZE), 0x00000000UL, 0, NENT, DEV_FLAGS);
-	/* GiB 1: RAM */
+	/* GiB 1: RAM (the 4 GB part has no DRAM here: map it Device so nothing speculates into it) */
+#ifdef TULIP_RAM4G
+	fill((uint64_t *)(pool + 2 * PG_SIZE), 0x40000000UL, 0, NENT, DEV_FLAGS);
+#else
 	fill((uint64_t *)(pool + 2 * PG_SIZE), 0x40000000UL, 0, NENT, WB_FLAGS);
+#endif
 	/* GiB 2: 0x80000000 + j * 2 MiB */
 	{
 		uint64_t *l2 = (uint64_t *)(pool + 3 * PG_SIZE);
