@@ -7,8 +7,8 @@
 #
 # ROOT    root range, NAME@START+COUNT in 512-byte sectors (default: the pmOS gap)
 # EXTRA   more boot-args
-# KA, RA  bootloader load addresses of the shim and the payload: above the kernel's copy target
-#         (0x80000000..), in RAM the 4 GB part has (default 0xb8000000 / 0xbc000000)
+# KA, RA  bootloader load addresses of the shim and the payload (default: the stock header values;
+#         0xb8000000 did not boot)
 set -euo pipefail
 
 OUT=${1:?usage: $0 OUT.img}
@@ -39,7 +39,7 @@ python3 -I "$HERE/tools/mkpayload_tulip.py" "$KERNEL" "$W/tulip-mixed-ram4g.adt"
 psz=$(stat -c %s "$W/payload.bin")
 [ "$psz" -le $((0x2200000)) ] || { echo "payload is $psz bytes, at most $((0x2200000)) fit below the carve-outs" >&2; exit 1; }
 cp -r "$HERE/shim-tulip" "$W/shim"
-TULIP_SHIM_DEFS="-DTULIP_RAM4G" TULIP_KA=${KA:-0xb8000000} TULIP_RA=${RA:-0xbc000000} \
+TULIP_SHIM_DEFS="-DTULIP_RAM4G" TULIP_KA=${KA:-0x8000} TULIP_RA=${RA:-0x1000000} \
 	python3 -I "$W/shim/build.py" "$STOCK" "$W/shim/tools" "$W/payload.bin" > "$W/build.log" 2>&1 \
 	|| { tail -20 "$W/build.log" >&2; exit 1; }
 cp "$W/shim/out/tulip-boot-16k.img" "$OUT"
