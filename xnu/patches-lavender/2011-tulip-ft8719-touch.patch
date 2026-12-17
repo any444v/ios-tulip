@@ -1,0 +1,148 @@
+tulip: FocalTech FT8719 touch for the BOE panel variant (sweet_touch)
+
+tulip ships with a Tianma/Huaxing panel (Novatek NT36672A, which sweet_touch
+drives) or a BOE one with a FocalTech FT8719 TDDI at I2C 0x38 on the same
+bit-banged bus. When the NT36672A does not answer, probe 0x38 (chip id
+registers A3/9F) and poll the FTS point buffer into sweet_hid_touch(), 12 ms
+idle and 4 ms with a finger down. touchfts=1 forces it, touchfts=0 never uses
+it. Ported from the 4K tree's 0473.
+
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 2476bb1..fe5cd7a 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -375,14 +375,123 @@ touch_irq(void)
+ 	}
+ }
+ 
++/*
++ * tulip: FocalTech FT8719 (BOE "e7t" panel variant). tulip ships with a Tianma/Huaxing panel (Novatek
++ * NT36672A, the path above) or a BOE one whose FT8719 TDDI answers at 0x38 on the same bit-banged bus
++ * (SDA GPIO 2, SCL GPIO 3, event GPIO 67; stock sdm636-i2c_e7t.dtsi focaltech@38, 1080 x 2280).
++ * Used when the NT36672A does not answer and 0x38 does; boot-arg touchfts=1 forces it, touchfts=0 never.
++ * Nothing is written to the chip but the register pointer: ABL leaves the in-cell controller running.
++ *
++ * Point buffer (stock focaltech_core.c fts_read_touchdata), from register 0x00: b[2] & 0x0f = points,
++ * then 6 bytes a point from b[3]: event << 6 | x[11:8], x[7:0], id << 4 | y[11:8], y[7:0], weight, area.
++ * event 0 = down, 2 = contact, 1 = up; id 0x0f ends the list.
++ */
++#define FTS_ADDR        0x38
++#define FTS_POINTS      5u
++
++static bool
++fts_probe(void)
++{
++	uint8_t id[2] = { 0, 0 }, fw = 0;
++	int error = EIO;
++
++	for (int n = 0; n < 20; n++) {
++		i2c_recover();
++		error = i2c_read(FTS_ADDR, 0xa3, &id[0], 1);
++		if (!error) {
++			error = i2c_read(FTS_ADDR, 0x9f, &id[1], 1);
++		}
++		if (!error && id[0] != 0x00 && id[0] != 0xff) {
++			break;
++		}
++		touch_sleep_ms(10);
++	}
++	if (error) {
++		printf("SWEET TOUCH: FocalTech does not answer at 0x%02x either (%d)\n", FTS_ADDR, error);
++		return false;
++	}
++	(void)i2c_read(FTS_ADDR, 0xa6, &fw, 1);
++	printf("SWEET TOUCH: FocalTech chip id %02x %02x fw %02x (FT8719 is 87 19)\n", id[0], id[1], fw);
++	return true;
++}
++
++static void
++fts_loop(void)
++{
++	uint8_t b[3 + 6 * FTS_POINTS];
++	uint32_t idle_ms = 12, down_ms = 4;
++
++	PE_parse_boot_argn("sweettouch_idle_ms", &idle_ms, sizeof(idle_ms));
++	PE_parse_boot_argn("sweettouch_down_ms", &down_ms, sizeof(down_ms));
++	if (idle_ms < 4 || idle_ms > 100) {
++		idle_ms = 12;
++	}
++	if (down_ms == 0 || down_ms > 20) {
++		down_ms = 4;
++	}
++	printf("SWEET TOUCH: FocalTech polling, %u ms idle, %u ms with a finger down\n", idle_ms, down_ms);
++	for (;;) {
++		bool any_down = false;
++		__builtin_memset(b, 0xff, sizeof(b));
++		if (i2c_read(FTS_ADDR, 0x00, b, sizeof(b)) != 0) {
++			if (++lt.errors <= 10) {
++				printf("SWEET TOUCH: FocalTech read failed\n");
++			}
++			i2c_recover();
++		} else if ((b[2] & 0x0f) <= 10 && !(b[2] == 0xff && b[3] == 0xff && b[4] == 0xff && b[5] == 0xff)) {
++			/* (all 0xff: the in-cell controller restarting; a poll that cannot be trusted lifts nothing) */
++			bool now[NVT_FINGERS] = { false };
++			int nx[NVT_FINGERS], ny[NVT_FINGERS];
++			lt.reports++;
++			if ((int64_t)lt.reports <= lt.diag || (lt.diag && lt.reports % 200 == 0)) {
++				printf("SWEET TOUCH: fts report %llu: %02x %02x %02x | %02x %02x %02x %02x %02x %02x\n",
++				    lt.reports, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8]);
++			}
++			for (unsigned k = 0; (b[2] & 0x0f) != 0 && k < FTS_POINTS; k++) {
++				const uint8_t *p = &b[3 + 6 * k];
++				unsigned id = p[2] >> 4, ev = p[0] >> 6;
++				if (id >= 0x0f) {
++					break;
++				}
++				int x = ((p[0] & 0x0f) << 8) | p[1], y = ((p[2] & 0x0f) << 8) | p[3];
++				if (id >= NVT_FINGERS || (ev != 0 && ev != 2) || x >= 1080 || y >= 2280) {
++					continue;
++				}
++				now[id] = true;
++				nx[id] = x;
++				ny[id] = y;
++			}
++			for (unsigned f = 0; f < NVT_FINGERS; f++) {
++				if (now[f]) {
++					if (!lt.down[f] || lt.x[f] != nx[f] || lt.y[f] != ny[f]) {
++						sweet_hid_touch((int)f, 1, nx[f], ny[f]);
++					}
++					lt.down[f] = true;
++					lt.x[f] = nx[f];
++					lt.y[f] = ny[f];
++				} else if (lt.down[f]) {
++					lt.down[f] = false;
++					sweet_hid_touch((int)f, 0, lt.x[f], lt.y[f]);
++				}
++			}
++		}
++		for (unsigned f = 0; f < NVT_FINGERS; f++) {
++			any_down |= lt.down[f];
++		}
++		touch_sleep_ms(any_down ? down_ms : idle_ms);
++	}
++}
++
+ static void
+ touch_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+ 	uint8_t r[NVT_REPORT_LEN];
+ 	uint8_t info[2];
+ 	int error = EIO;
++	int fts = -1;
+ 
+-	for (int tries = 0; tries < 5 && error; tries++) {
++	PE_parse_boot_argn("touchfts", &fts, sizeof(fts));
++	for (int tries = 0; fts != 1 && tries < 5 && error; tries++) {
+ 		i2c_recover();
+ 		error = nvt_set_window(NVT_EVENT_BUF);
+ 		if (!error) {
+@@ -395,6 +504,9 @@ touch_thread(void *arg __unused, wait_result_t wr __unused)
+ 	if (error) {
+ 		printf("SWEET TOUCH: NT36672A does not answer at 0x%02x (%d), SDA %u SCL %u\n",
+ 		    NVT_ADDR, error, line_high(lt.sda), line_high(lt.scl));
++		if (fts != 0 && fts_probe()) {
++			fts_loop();
++		}
+ 		return;
+ 	}
+ 	printf("SWEET TOUCH: NT36672A firmware 0x%02x (check 0x%02x %s), event line %s\n",
