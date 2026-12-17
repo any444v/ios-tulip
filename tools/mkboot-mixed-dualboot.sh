@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Build a tulip-16k-mixed boot image for the 4 GB dual-boot tulip (Android on userdata, pmOS, iOS root
+# in an unlisted sector range of the pmos partition). Boot it with `fastboot boot`, never flash it.
+#
+#   KERNEL=.../kernel.development.sweet UDIR=.../topaz-userland FWDIR=.../vendor-fw \
+#   STOCK=.../boot.img tools/mkboot-mixed-dualboot.sh OUT.img
+#
+# ROOT    root range, NAME@START+COUNT in 512-byte sectors (default: the pmOS gap)
+# EXTRA   more boot-args
+# KA, RA  bootloader load addresses of the shim and the payload: above the kernel's copy target
+#         (0x80000000..), in RAM the 4 GB part has (default 0xb8000000 / 0xbc000000)
+set -euo pipefail
+
+OUT=${1:?usage: $0 OUT.img}
+HERE=$(cd "$(dirname "$0")/.." && pwd)
+: "${KERNEL:?set KERNEL=kernel.development.sweet}"
+: "${UDIR:?set UDIR=topaz-userland folder}"
+: "${FWDIR:?set FWDIR=vendor firmware folder (a512_zap.*, a530_pm4.fw, a530_pfp.fw)}"
+: "${STOCK:?set STOCK=stock boot.img}"
+ROOT=${ROOT:-pmos@999424+29360128}
+W=$(mktemp -d)
+trap 'rm -rf "$W"' EXIT
+
+CMDLINE="debug=0xc serial=3 keepsyms=1 ufsroot=$ROOT rd=ufsroot0 ufsrw=1 rootrw=1 lv_hfs_grow=0 \
+unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1 \
+sweetfb_hz=60 cpus=8 lv_silver_lmax=96 lv_silver_dvfs=1 lv_mix_e=1 lv_mix_auto=1 lv_mix_slots=65536 \
+sweetkeys=1 sweetbl=1 modem=1 wifi=1 adsp=1 audio=1 audio_ios=1 lv_stall=8 gpu=1 lv_gpu_dvfs=1 lv_gpu_hi=430 \
+lv_gpu_dvfs_up=35 lv_isp=0 lv_ave=0${EXTRA:+ $EXTRA}"
+n=$(printf %s "$CMDLINE" | wc -c)
+[ "$n" -le 484 ] || { echo "cmdline is $n bytes, the limit is 484" >&2; exit 1; }
+
+python3 -I "$HERE/tools/mkadt_tulip.py" --wide --xr "$W/tulip.adt" >/dev/null
+python3 -I "$HERE/tools/mkadt_tulip_mixed.py" --ram4g "$W/tulip.adt" "$W/tulip-mixed-ram4g.adt"
+python3 -I "$HERE/tools/mkpayload_tulip.py" "$KERNEL" "$W/tulip-mixed-ram4g.adt" "$W/payload.bin" \
+	--fw "$FWDIR" --userland "$UDIR" --cmdline "$CMDLINE"
+cp -r "$HERE/shim-tulip" "$W/shim"
+TULIP_SHIM_DEFS="-DTULIP_RAM4G" TULIP_KA=${KA:-0xb8000000} TULIP_RA=${RA:-0xbc000000} \
+	python3 -I "$W/shim/build.py" "$STOCK" "$W/shim/tools" "$W/payload.bin" > "$W/build.log" 2>&1 \
+	|| { tail -20 "$W/build.log" >&2; exit 1; }
+cp "$W/shim/out/tulip-boot-16k.img" "$OUT"
+echo "$OUT ($n-byte cmdline): $(sha256sum "$OUT" | cut -c1-16)"
