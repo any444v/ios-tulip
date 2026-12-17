@@ -33,6 +33,11 @@ python3 -I "$HERE/tools/mkadt_tulip.py" --wide --xr "$W/tulip.adt" >/dev/null
 python3 -I "$HERE/tools/mkadt_tulip_mixed.py" --ram4g "$W/tulip.adt" "$W/tulip-mixed-ram4g.adt"
 python3 -I "$HERE/tools/mkpayload_tulip.py" "$KERNEL" "$W/tulip-mixed-ram4g.adt" "$W/payload.bin" \
 	--fw "$FWDIR" --userland "$UDIR" --cmdline "$CMDLINE"
+# The bootloader puts the payload at about 0x83400000 whatever the header says; past 0x85600000 (the
+# carve-outs) it hangs on the Redmi logo without starting the shim. libOSMesa (17 MB) does not fit: install
+# it on the root instead and leave it out of UDIR.
+psz=$(stat -c %s "$W/payload.bin")
+[ "$psz" -le $((0x2200000)) ] || { echo "payload is $psz bytes, at most $((0x2200000)) fit below the carve-outs" >&2; exit 1; }
 cp -r "$HERE/shim-tulip" "$W/shim"
 TULIP_SHIM_DEFS="-DTULIP_RAM4G" TULIP_KA=${KA:-0xb8000000} TULIP_RA=${RA:-0xbc000000} \
 	python3 -I "$W/shim/build.py" "$STOCK" "$W/shim/tools" "$W/payload.bin" > "$W/build.log" 2>&1 \
