@@ -35,7 +35,7 @@ def build_shim(bpp, ping=False, boot=False, mixed16k=False):
     objs = []
     for s in SRCS:
         o = os.path.join(d, os.path.splitext(s)[0] + ".o")
-        run(["clang"] + CFLAGS + [f"-DFB_BPP={bpp}"] + (["-DPING=1"] if ping else []) + (["-DBOOT_XNU=1"] if boot else []) + (["-DTULIP_16K=1"] if mixed16k else []) + ["-c", os.path.join(HERE, s), "-o", o])
+        run(["clang"] + CFLAGS + os.environ.get("TULIP_SHIM_DEFS", "").split() + [f"-DFB_BPP={bpp}"] + (["-DPING=1"] if ping else []) + (["-DBOOT_XNU=1"] if boot else []) + (["-DTULIP_16K=1"] if mixed16k else []) + ["-c", os.path.join(HERE, s), "-o", o])
         objs.append(o)
     elf = os.path.join(d, "shim.elf")
     run(["ld.lld", "-T", os.path.join(HERE, "shim.ld"), "--build-id=none", "-N", "-o", elf] + objs)

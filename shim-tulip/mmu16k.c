@@ -64,6 +64,11 @@ int mmu_enable_16k(struct mmu_info *info)
 
 		if (pa < 0x40000000UL) {
 			flags = DEV_FLAGS;
+#ifdef TULIP_RAM4G
+		} else if (pa < 0x80000000UL) {
+			/* the 4 GB part has no DRAM at 0x40000000..0x7fffffff */
+			flags = DEV_FLAGS;
+#endif
 		} else if (pa >= 0x84000000UL && pa < 0x96000000UL) {
 			/* Carveouts (0x85600000..0x94bfffff) rounded safely to 32M blocks */
 			flags = DEV_FLAGS;

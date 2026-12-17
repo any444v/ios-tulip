@@ -1,0 +1,115 @@
+tulip dual boot: root in a sector range of a GPT partition (ufsroot=NAME@START+COUNT)
+
+For a phone that keeps Android on userdata, the iOS HFS+ root lives in an unlisted range
+inside another partition (here a gap in pmOS's partition). ufsroot=pmos@999424+29360128 finds
+"pmos" in the GPT and narrows the BSD disk to those 512-byte sectors: reads, writes (which are
+checked against su.first_block/su.nblocks) and the reported size stay inside the range. The
+console log ring is off then: the volume fills the range to its last sector.
+
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index b5a6c93..d64dccd 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1016,6 +1016,70 @@ lv_emmc_chain_check(void)
+ 	}
+ }
+ 
++
++/*
++ * tulip dual boot: ufsroot=NAME@START+COUNT narrows the root device to COUNT 512-byte sectors starting
++ * START sectors into GPT partition NAME (an unlisted range inside a partition another OS uses).
++ * Reads, writes and the size the BSD disk reports stay inside that range. Both numbers are decimal and
++ * must be multiples of 8 (4 KiB blocks). Returns true when a range was given; *bad on a malformed one.
++ */
++static uint64_t tulip_root_start, tulip_root_count;
++
++static bool
++tulip_root_range_parse(char *want, bool *bad)
++{
++	char *at = NULL;
++	*bad = false;
++	for (char *c = want; *c; c++) {
++		if (*c == '@') {
++			at = c;
++			break;
++		}
++	}
++	if (at == NULL) {
++		return false;
++	}
++	*at = 0;
++	uint64_t v[2] = { 0, 0 };
++	int k = 0, digits = 0;
++	for (char *c = at + 1; ; c++) {
++		if (*c >= '0' && *c <= '9') {
++			v[k] = v[k] * 10 + (uint64_t)(*c - '0');
++			digits++;
++		} else if (*c == '+' && k == 0 && digits) {
++			k = 1;
++			digits = 0;
++		} else if (*c == 0 && k == 1 && digits) {
++			break;
++		} else {
++			*bad = true;
++			return true;
++		}
++	}
++	tulip_root_start = v[0];
++	tulip_root_count = v[1];
++	if (tulip_root_count == 0 || (tulip_root_start % SECTORS_PER_BLOCK) || (tulip_root_count % SECTORS_PER_BLOCK)) {
++		*bad = true;
++	}
++	return true;
++}
++
++static int
++tulip_root_range_apply(const char *want)
++{
++	uint64_t sb = tulip_root_start / SECTORS_PER_BLOCK, nb = tulip_root_count / SECTORS_PER_BLOCK;
++	if (sb >= su.nblocks || nb > su.nblocks - sb) {
++		printf("SWEET EMMC: range %llu+%llu does not fit in \"%s\" (%llu sectors)\n", tulip_root_start,
++		    tulip_root_count, want, su.nblocks * SECTORS_PER_BLOCK);
++		return ERANGE;
++	}
++	printf("SWEET EMMC: \"%s\" narrowed to sectors %llu+%llu (blocks 0x%llx+0x%llx of 0x%llx)\n", want,
++	    tulip_root_start, tulip_root_count, sb, nb, su.nblocks);
++	su.first_block += sb;
++	su.nblocks = nb;
++	return 0;
++}
++
+ static int
+ sweet_ufs_init(void)
+ {
+@@ -1032,6 +1096,11 @@ sweet_ufs_init(void)
+ 		return ENXIO;
+ 	}
+ 	PE_parse_boot_argn("ufsroot", want, sizeof(want));
++	bool range_bad = false, range = tulip_root_range_parse(want, &range_bad);
++	if (range_bad) {
++		printf("SWEET UFS: ufsroot=%s: want NAME@START+COUNT in 512-byte sectors, multiples of 8\n", want);
++		return EINVAL;
++	}
+ 	uint32_t rw = 0;
+ 	PE_parse_boot_argn("ufsrw", &rw, sizeof(rw));
+ 	uint32_t cache = 0, wait = 0;
+@@ -1072,6 +1141,9 @@ sweet_ufs_init(void)
+ 	if (!error) {
+ 		error = ufs_find_partition(want);
+ 	}
++	if (!error && range) {
++		error = tulip_root_range_apply(want);
++	}
+ 	if (!error) {
+ 		lv_emmc_chain_check();          /* lavender: mk_emmcadma.py */
+ 	}
+@@ -1246,6 +1318,9 @@ sweet_log_start(void)
+ 	thread_t thread;
+ 
+ 	PE_parse_boot_argn("sweetlog", &on, sizeof(on));
++	if (tulip_root_count != 0) {
++		on = 0;         /* tulip dual boot: the range is exactly the HFS volume, no room for the ring */
++	}
+ 	if (!on || !su.writable || su.nblocks < 2 * SWEET_LOG_BLOCKS) {
+ 		return;
+ 	}

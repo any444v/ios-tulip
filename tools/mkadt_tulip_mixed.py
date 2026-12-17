@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Convert tulip.adt into a TOPAZ_MIXED / SWEET-compatible ADT for lavender-16k-mixed.
 
-Usage: python3 tools/mkadt_tulip_mixed.py IN.adt OUT.adt
+Usage: python3 tools/mkadt_tulip_mixed.py [--ram4g] IN.adt OUT.adt
+
+--ram4g: the 4 GB tulip has DRAM at 0x80000000-0xffffffff and 0x100000000+, nothing at 0x40000000.
+The wide span then starts at 0x80000000 and ends where the 3 GB layout ends (0xfeac0000); the carve-outs,
+splash framebuffer, ramoops and GPU pool sit at the same addresses, so the hole is the same.
 """
 import struct
 import sys
@@ -36,8 +40,11 @@ def child(node, name):
 
 
 def main():
+    ram4g = "--ram4g" in sys.argv[1:]
+    if ram4g:
+        sys.argv.remove("--ram4g")
     if len(sys.argv) != 3:
-        print(f"Usage: {sys.argv[0]} IN.adt OUT.adt", file=sys.stderr)
+        print(f"Usage: {sys.argv[0]} [--ram4g] IN.adt OUT.adt", file=sys.stderr)
         sys.exit(1)
 
     root, _ = adt.parse(open(sys.argv[1], "rb").read())
@@ -55,8 +62,9 @@ def main():
 
     # 2. /chosen: wide-RAM (0x40000000..0xfeac0000) with single reserved hole + asmb SIP node
     chosen = child(root, "chosen")
-    put(chosen, "dram-base", u64(0x40000000))
-    put(chosen, "dram-size", u64(0xbeac0000))
+    dram_base = 0x80000000 if ram4g else 0x40000000
+    put(chosen, "dram-base", u64(dram_base))
+    put(chosen, "dram-size", u64(0xfeac0000 - dram_base))
     put(chosen, "tulip-ram-holes", u64(0x85600000, 0xb1000000))
     if child(chosen, "asmb") is None:
         asmb = adt.Node()
