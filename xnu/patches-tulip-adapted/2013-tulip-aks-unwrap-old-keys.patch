@@ -1,0 +1,72 @@
+diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore.cpp
+index 73d9267..608feaa 100644
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -119,6 +119,25 @@ sweet_aks_struct_out(IOExternalMethodArguments *args, const void *buf, uint32_t
+ 	return kIOReturnSuccess;
+ }
+ 
++/* Copy the caller's input structure (inband or descriptor) into buf; returns its length or 0. */
++static uint32_t
++sweet_aks_struct_in(IOExternalMethodArguments *args, void *buf, uint32_t max)
++{
++	if (args->structureInputDescriptor != NULL) {
++		uint32_t n = (uint32_t)args->structureInputDescriptor->getLength();
++		if (n == 0 || n > max) {
++			return 0;
++		}
++		args->structureInputDescriptor->readBytes(0, buf, n);
++		return n;
++	}
++	if (args->structureInput == NULL || args->structureInputSize == 0 || args->structureInputSize > max) {
++		return 0;
++	}
++	memcpy(buf, args->structureInput, args->structureInputSize);
++	return args->structureInputSize;
++}
++
+ /* Append SEQUENCE { UTF8String key, INTEGER value } (short forms only). */
+ static uint32_t
+ sweet_aks_der_pair(uint8_t *p, const char *key, uint8_t value)
+@@ -255,19 +274,32 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 		break;
+ 	}
+ 	case kAKSUnwrapKey: {
+-		uint8_t key[64];
+-		const uint8_t *w = (const uint8_t *)args->structureInput;
+-		size_t len = args->structureInputSize;
+-		if (w == NULL || len <= 8 || len > 8 + sizeof(key) || memcmp(w, "HKwr", 4) != 0) {
++		uint8_t w[8 + 96], key[96];
++		uint32_t len = sweet_aks_struct_in(args, w, sizeof(w));
++		uint32_t n = 0;
++		if (len > 8 && memcmp(w, "HKwr", 4) == 0 && len - 8 <= 64) {
++			n = len - 8;
++			for (uint32_t i = 0; i < n; i++) {
++				key[i] = w[8 + i] ^ (uint8_t)(0x5a + 37 * i);
++			}
++		} else if (len > 8 && memcmp(w + len - 8, "VINCEAKS", 8) == 0) {
++			/* Keys wrapped by the older ios-tulip kernel: masked key, tag at the end. */
++			n = len - 8;
++			for (uint32_t i = 0; i < n; i++) {
++				key[i] = w[i] ^ (uint8_t)(0x5a ^ (i * 29u) ^ (i >> 3));
++			}
++		}
++		if (n == 0) {
++			if (len >= 8) {
++				IOLog("SWEET AKS: unwrap: unknown blob of %u bytes: %02x%02x%02x%02x%02x%02x%02x%02x .. %02x%02x%02x%02x%02x%02x%02x%02x\n",
++				    len, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[len - 8], w[len - 7], w[len - 6],
++				    w[len - 5], w[len - 4], w[len - 3], w[len - 2], w[len - 1]);
++			}
+ 			ret = kIOReturnBadArgument;
+ 			break;
+ 		}
+-		memcpy(key, w + 8, len - 8);
+-		for (size_t i = 0; i < len - 8; i++) {
+-			key[i] ^= (uint8_t)(0x5a + 37 * i);
+-		}
+ 		args->scalarOutputCount = 0;
+-		ret = sweet_aks_struct_out(args, key, (uint32_t)(len - 8));
++		ret = sweet_aks_struct_out(args, key, n);
+ 		break;
+ 	}
+ 	default:
