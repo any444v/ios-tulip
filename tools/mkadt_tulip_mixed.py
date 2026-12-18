@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Convert tulip.adt into a TOPAZ_MIXED / SWEET-compatible ADT for lavender-16k-mixed.
 
-Usage: python3 tools/mkadt_tulip_mixed.py [--ram4g] IN.adt OUT.adt
+Usage: python3 tools/mkadt_tulip_mixed.py [--ram4g] [--ramtop HEX] IN.adt OUT.adt
 
 --ram4g: the 4 GB tulip has DRAM at 0x80000000-0xffffffff and 0x100000000+, nothing at 0x40000000.
-The wide span then starts at 0x80000000 and ends where the 3 GB layout ends (0xfeac0000); the carve-outs,
-splash framebuffer, ramoops and GPU pool sit at the same addresses, so the hole is the same.
+The wide span then starts at 0x80000000; the carve-outs, splash framebuffer, ramoops and GPU pool sit at the
+same addresses, so the hole is the same.
+--ramtop: where the span ends (default 0xfeac0000, the end of the 3 GB layout). The 4 GB tulip's Linux sees
+System RAM up to 0x17e4bffff (/proc/iomem: a0400000-17e4bffff), so --ramtop 0x17e4c0000 gives iOS the RAM
+above 4 GB too. The drivers' DMA buffers that need 32-bit addresses ask for them (physical mask 0xfffff000);
+the GPU, eMMC and USB take 36/64-bit addresses.
 """
 import struct
 import sys
@@ -43,8 +47,13 @@ def main():
     ram4g = "--ram4g" in sys.argv[1:]
     if ram4g:
         sys.argv.remove("--ram4g")
+    ram_top = 0xfeac0000
+    if "--ramtop" in sys.argv[1:]:
+        i = sys.argv.index("--ramtop")
+        ram_top = int(sys.argv[i + 1], 0)
+        del sys.argv[i:i + 2]
     if len(sys.argv) != 3:
-        print(f"Usage: {sys.argv[0]} [--ram4g] IN.adt OUT.adt", file=sys.stderr)
+        print(f"Usage: {sys.argv[0]} [--ram4g] [--ramtop HEX] IN.adt OUT.adt", file=sys.stderr)
         sys.exit(1)
 
     root, _ = adt.parse(open(sys.argv[1], "rb").read())
@@ -64,7 +73,9 @@ def main():
     chosen = child(root, "chosen")
     dram_base = 0x80000000 if ram4g else 0x40000000
     put(chosen, "dram-base", u64(dram_base))
-    put(chosen, "dram-size", u64(0xfeac0000 - dram_base))
+    if ram_top & 0x3fff or ram_top <= 0xb1000000:
+        raise SystemExit(f"--ramtop {ram_top:#x}: must be 16 KiB aligned and above the hole")
+    put(chosen, "dram-size", u64(ram_top - dram_base))
     put(chosen, "tulip-ram-holes", u64(0x85600000, 0xb1000000))
     if child(chosen, "asmb") is None:
         asmb = adt.Node()

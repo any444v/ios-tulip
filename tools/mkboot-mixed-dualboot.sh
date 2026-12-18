@@ -7,6 +7,7 @@
 #
 # ROOT    root range, NAME@START+COUNT in 512-byte sectors (default: the pmOS gap)
 # EXTRA   more boot-args
+# RAMTOP  end of iOS's RAM (default 0x17e4c0000: all 4 GB; 0xfeac0000: the old layout below 4 GB)
 # CAMERA  1: leave the camera (ISP) on; it reads the sensor tables from the vendor partition
 # KA, RA  bootloader load addresses of the shim and the payload (default: the stock header values;
 #         0xb8000000 did not boot)
@@ -32,7 +33,7 @@ n=$(printf %s "$CMDLINE" | wc -c)
 [ "$n" -le 484 ] || { echo "cmdline is $n bytes, the limit is 484" >&2; exit 1; }
 
 python3 -I "$HERE/tools/mkadt_tulip.py" --wide --xr "$W/tulip.adt" >/dev/null
-python3 -I "$HERE/tools/mkadt_tulip_mixed.py" --ram4g "$W/tulip.adt" "$W/tulip-mixed-ram4g.adt"
+python3 -I "$HERE/tools/mkadt_tulip_mixed.py" --ram4g --ramtop "${RAMTOP:-0x17e4c0000}" "$W/tulip.adt" "$W/tulip-mixed-ram4g.adt"
 python3 -I "$HERE/tools/mkpayload_tulip.py" "$KERNEL" "$W/tulip-mixed-ram4g.adt" "$W/payload.bin" \
 	--fw "$FWDIR" --userland "$UDIR" --cmdline "$CMDLINE"
 # The bootloader puts the payload at about 0x83400000 whatever the header says; past 0x85600000 (the
