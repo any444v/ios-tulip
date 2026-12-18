@@ -57,7 +57,6 @@ jobs:
           python3 userland/lavender-gpu/patch_damage.py work/gpu/eagl.c
           python3 userland/lavender-gpu/patch_scanout.py work/gpu/eagl.c
           python3 userland/lavender-gpu/patch_flushwho.py work/gpu/eagl.c
-          python3 userland/lavender-gpu/patch_scanonce.py work/gpu/eagl.c
           python3 userland/lavender-gpu/patch_canvas.py work/gpu/eagl.c
           python3 userland/lavender-gpu/patch_sumfast.py work/gpu/eagl.c
           python3 userland/lavender-gpu/patch_sharewhy.py work/gpu/eagl.c
@@ -88,6 +87,7 @@ jobs:
           python3 userland/lavender-gpu/patch_sideunder.py work/gpu/eagl.c
           python3 userland/lavender-gpu/patch_hwastc.py work/gpu/eagl.c
           python3 userland/lavender-gpu/patch_tcflush.py work/gpu/eagl.c
+          python3 userland/lavender-gpu/patch_scanonce.py work/gpu/eagl.c
           python3 userland/lavender-gpu/patch_bbdnano.py work/gpu/bbd_wrap.c
           # Mesa patches of this repo (threaded context for OSMesa + a5xx fixes), applied with the base's by mk-mesa-mac.sh
           cp userland/lavender-mesa/*.patch work/mesa/
