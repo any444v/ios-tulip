@@ -7,6 +7,7 @@
 #
 # ROOT    root range, NAME@START+COUNT in 512-byte sectors (default: the pmOS gap)
 # EXTRA   more boot-args
+# CAMERA  1: leave the camera (ISP) on; it reads the sensor tables from the vendor partition
 # KA, RA  bootloader load addresses of the shim and the payload (default: the stock header values;
 #         0xb8000000 did not boot)
 set -euo pipefail
@@ -25,7 +26,8 @@ CMDLINE="debug=0xc serial=3 keepsyms=1 ufsroot=$ROOT rd=ufsroot0 ufsrw=1 rootrw=
 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1 \
 sweetfb_hz=60 cpus=8 lv_silver_lmax=96 lv_silver_dvfs=1 lv_mix_e=1 lv_mix_auto=1 lv_mix_slots=65536 \
 sweetkeys=1 sweetbl=1 modem=1 wifi=1 adsp=1 audio=1 audio_ios=1 lv_stall=8 gpu=1 lv_gpu_dvfs=1 lv_gpu_hi=430 \
-lv_gpu_dvfs_up=35 lv_isp=0 lv_ave=0${EXTRA:+ $EXTRA}"
+lv_gpu_dvfs_up=35 lv_ave=0${EXTRA:+ $EXTRA}"
+[ "${CAMERA:-0}" = 1 ] || CMDLINE="$CMDLINE lv_isp=0"
 n=$(printf %s "$CMDLINE" | wc -c)
 [ "$n" -le 484 ] || { echo "cmdline is $n bytes, the limit is 484" >&2; exit 1; }
 
