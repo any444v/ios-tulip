@@ -1,0 +1,106 @@
+From 9b81124bc42783b91f8a50df34d65eb25a97b30d Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Thu, 17 Dec 2026 07:25:22 +0000
+Subject: [PATCH] lavender: lv_rmlog, who deletes a file
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ bsd/vfs/kpi_vfs.c | 41 +++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 41 insertions(+)
+
+diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
+index 90cd9fc..7304d47 100644
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -4201,12 +4201,43 @@ struct vnop_remove_args {
+ 	vfs_context_t a_context;
+ };
+ #endif /* 0*/
++/* lavender (mk_rmlog.py) */
++static TUNABLE_STR(lv_rmlog, 40, "lv_rmlog", "");
++static uint32_t lv_rmlog_n;
++
++static void
++lv_rm_note(const char *what, vnode_t dvp, const struct componentname *cnp)
++{
++	if (__probable(lv_rmlog[0] == 0) || lv_rmlog_n >= 300 || dvp == NULLVP || cnp == NULL) {
++		return;
++	}
++	char *path = zalloc(ZV_NAMEI);
++	int len = MAXPATHLEN;
++	if (vn_getpath(dvp, path, &len) == 0) {
++		size_t n = strlen(path), c = cnp->cn_namelen > 0 ? (size_t)cnp->cn_namelen : 0;
++		if (n + c + 2 <= MAXPATHLEN) {
++			path[n] = '/';
++			memcpy(path + n + 1, cnp->cn_nameptr, c);
++			path[n + 1 + c] = 0;
++		}
++		if (strnstr(path, lv_rmlog, MAXPATHLEN) != NULL) {
++			char name[33];
++			proc_selfname(name, sizeof(name));
++			lv_rmlog_n++;
++			printf("LV RM: %s[%d] %s %s\n", name, proc_selfpid(), what, path);
++		}
++	}
++	zfree(ZV_NAMEI, path);
++}
++
+ errno_t
+ VNOP_REMOVE(vnode_t dvp, vnode_t vp, struct componentname * cnp, int flags, vfs_context_t ctx)
+ {
+ 	int _err;
+ 	struct vnop_remove_args a;
+ 
++	lv_rm_note("unlink", dvp, cnp);
++
+ 	a.a_desc = &vnop_remove_desc;
+ 	a.a_dvp = dvp;
+ 	a.a_vp = vp;
+@@ -4242,6 +4273,8 @@ VNOP_COMPOUND_REMOVE(vnode_t dvp, vnode_t *vpp, struct nameidata *ndp, int32_t f
+ 	struct vnop_compound_remove_args a;
+ 	int no_vp = (*vpp == NULLVP);
+ 
++	lv_rm_note("unlink", dvp, &ndp->ni_cnd);
++
+ 	a.a_desc = &vnop_compound_remove_desc;
+ 	a.a_dvp = dvp;
+ 	a.a_vpp = vpp;
+@@ -4660,6 +4693,8 @@ VNOP_RENAME(struct vnode *fdvp, struct vnode *fvp, struct componentname *fcnp,
+ 	int _err = 0;
+ 	struct vnop_rename_args a;
+ 
++	lv_rm_note("rename", fdvp, fcnp);
++
+ 	a.a_desc = &vnop_rename_desc;
+ 	a.a_fdvp = fdvp;
+ 	a.a_fvp = fvp;
+@@ -4743,6 +4778,8 @@ VNOP_RENAMEX(struct vnode *fdvp, struct vnode *fvp, struct componentname *fcnp,
+ 	int _err = 0;
+ 	struct vnop_renamex_args a;
+ 
++	lv_rm_note("rename", fdvp, fcnp);
++
+ 	a.a_desc = &vnop_renamex_desc;
+ 	a.a_fdvp = fdvp;
+ 	a.a_fvp = fvp;
+@@ -5001,6 +5038,8 @@ VNOP_RMDIR(struct vnode *dvp, struct vnode *vp, struct componentname *cnp, vfs_c
+ 	int _err;
+ 	struct vnop_rmdir_args a;
+ 
++	lv_rm_note("rmdir", dvp, cnp);
++
+ 	a.a_desc = &vnop_rmdir_desc;
+ 	a.a_dvp = dvp;
+ 	a.a_vp = vp;
+@@ -5037,6 +5076,8 @@ VNOP_COMPOUND_RMDIR(struct vnode *dvp, struct vnode **vpp, struct nameidata *ndp
+ 	struct vnop_compound_rmdir_args a;
+ 	int no_vp;
+ 
++	lv_rm_note("rmdir", dvp, &ndp->ni_cnd);
++
+ 	a.a_desc = &vnop_mkdir_desc;
+ 	a.a_dvp = dvp;
+ 	a.a_vpp = vpp;
+-- 
+2.53.0
+

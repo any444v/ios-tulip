@@ -1,0 +1,112 @@
+From: tulip <tulip@localhost>
+Subject: [PATCH] tulip: AK7374 AF, rear GBRG + front GRBG (scalar+NEON), isp_platform=0xc0
+
+---
+diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
+--- a/bsd/dev/sweet_cam.c
++++ b/bsd/dev/sweet_cam.c
+@@ -1030,16 +1030,15 @@
+  */
+ static struct {
+-	unsigned addr, bits, reg, ninit;
++	unsigned addr, bits, reg, shift, ninit;
+ 	uint16_t init[16][2];
+ 	uint32_t initdelay[16];
+ 	bool ok;
+ } cam_act;
+ static volatile uint32_t cam_live_want_af = 0xffffffffu, cam_live_af = 0xffffffffu;
+ 
+ static bool
+ cam_act_load(void)
+ {
+-	static const char *names[] = { "libactuator_lavender_s5kgm1_ofilm_i_dw9800.so",
++	static const char *names[] = { "libactuator_tulip_s5k2l7_ofilm_i_ak7374.so",
+-		                       "libactuator_lavender_s5kgm1_sunny_ii_dw9800.so",
++	                               "libactuator_tulip_s5k2l7_qtech_ii_ak7374.so" };
+-		                       "libactuator_lavender_s5kgm1_ofilm_iii_dw9800.so" };
+ 	uint8_t *lib = NULL;
+@@ -1078,14 +1078,15 @@
+ 	cam_act.addr = le32(d + 0x90) >> 1;
+ 	cam_act.bits = le16(d + 0xa4);
+-	cam_act.reg = le16(d + 0xb4);
++	cam_act.reg = le16(d + 0xb4);
++	cam_act.shift = le32(d + 0xb8) & 15u;
+ 	cam_act.ninit = le32(d + 0x16c);
+ 	for (unsigned i = 0; i < cam_act.ninit; i++) {
+ 		const uint8_t *e = d + 0x170 + 24 * i;
+ 		cam_act.init[i][0] = le16(e);
+ 		cam_act.init[i][1] = le16(e + 8);
+ 		cam_act.initdelay[i] = le32(e + 20);
+ 	}
+ 	cam_act.ok = true;
+-	printf("LV CAM: actuator: %.40s: address 0x%02x, %u-bit codes to register 0x%02x, %u power-up writes\n", d + 0x4a,
++	printf("LV CAM: actuator: %.40s: address 0x%02x, %u-bit codes to register 0x%02x (shift %u), %u power-up writes\n", d + 0x4a,
+-	    cam_act.addr, cam_act.bits, cam_act.reg, cam_act.ninit);
++	    cam_act.addr, cam_act.bits, cam_act.reg, cam_act.shift, cam_act.ninit);
+ 	goto out;
+@@ -1100,8 +1100,9 @@
+ static int
+ cam_act_move(uint32_t code)
+ {
+-	uint8_t b[3] = { (uint8_t)cam_act.reg, (uint8_t)(code >> 8), (uint8_t)code };   /* MSB, then LSB (next register) */
++	uint32_t v = code << cam_act.shift;
++	uint8_t b[3] = { (uint8_t)cam_act.reg, (uint8_t)(v >> 8), (uint8_t)v };
+ 	int r = cci_write(1, cam_act.addr, b, 3);
+ 	if (r == 0) {
+ 		cam_live_af = code;
+ 	}
+@@ -1250,4 +1250,4 @@
+ 	}
+ 	IOSleep(4);
+-	uint8_t b[2] = { (uint8_t)cam_act.init[0][0], (uint8_t)cam_act.init[0][1] };
++	uint8_t b[2] = { (uint8_t)cam_act.init[0][0], cam_act.reg == 0x00 ? (uint8_t)0x40 : (uint8_t)cam_act.init[0][1] };
+ 	(void)cci_write(1, cam_act.addr, b, 2);
+diff --git a/iokit/Kernel/arm/LavenderIsp.cpp b/iokit/Kernel/arm/LavenderIsp.cpp
+--- a/iokit/Kernel/arm/LavenderIsp.cpp
++++ b/iokit/Kernel/arm/LavenderIsp.cpp
+@@ -30,7 +30,7 @@
+ 	return (unsigned)(ns / 1000000);
+ }
+ 
+-static uint32_t s_isp_platform = 0xa0;  /* lavender (mk_camdefault.py): H10ISP platform with a motion manager */
++static uint32_t s_isp_platform = 0xc0;	/* tulip: H10ISP platform */
+ 
+ class AppleH10CamIn : public IOService {
+ 	OSDeclareDefaultStructors(AppleH10CamIn);
+@@ -720,7 +720,7 @@
+ 			int p10 = r1[b] << 2 | ((r1[l] >> (2 * kk)) & 3), p11 = r1[b + 1] << 2 | ((r1[l] >> (2 * kk + 2)) & 3);
+ 			int R, G, B;
+ 			if (front) {
+-				B = p00; G = (p01 + p10) >> 1; R = p11;
++				G = (p00 + p11) >> 1; R = p01; B = p10;
+ 			} else {
+-				G = (p00 + p11) >> 1; R = p01; B = p10;
++				G = (p00 + p11) >> 1; B = p01; R = p10;
+ 			}
+diff --git a/iokit/Kernel/arm/LavenderIspNeon.h b/iokit/Kernel/arm/LavenderIspNeon.h
+--- a/iokit/Kernel/arm/LavenderIspNeon.h
++++ b/iokit/Kernel/arm/LavenderIspNeon.h
+@@ -331,6 +331,6 @@
+ 		int R, G, B;
+ 		if (j->front) {
+-			B = p00; G = (p01 + p10) >> 1; R = p11;
++			G = (p00 + p11) >> 1; R = p01; B = p10;
+ 		} else {
+-			G = (p00 + p11) >> 1; R = p01; B = p10;
++			G = (p00 + p11) >> 1; B = p01; R = p10;
+ 		}
+@@ -359,5 +359,5 @@
+ 	const uint32_t k = (uint32_t)r % 3;
+ 	if (t->ur[k] != (uint32_t)r) {
+-		const bool odd = (r & 1) != 0, gfirst = j->front ? odd : !odd, stat = (r & 3) == 0;
++		const bool odd = (r & 1) != 0, gfirst = !odd, stat = (r & 3) == 0;
+-		ispn_code(j, t->u[k] + ISPN_PAD, j->raw + (uint64_t)(uint32_t)r * j->rs, gfirst, gfirst ? 0 : 2, stat ? &st->gsum : NULL);
++		ispn_code(j, t->u[k] + ISPN_PAD, j->raw + (uint64_t)(uint32_t)r * j->rs, gfirst, (j->front ? gfirst : !gfirst) ? 0 : 2, stat ? &st->gsum : NULL);
+ 		st->gn += stat ? j->rw / 2 : 0;
+@@ -395,5 +395,5 @@
+ 	const bool odd = (r & 1) != 0;
+ 	/* main GRBG: even G R, odd B G; front BGGR: even B G, odd G R */
+-	ispn_row(j, u0, u1, u2, j->front ? odd : !odd, j->front ? odd : !odd, y, needc ? cb : NULL, cr);
++	ispn_row(j, u0, u1, u2, !odd, j->front ? !odd : odd, y, needc ? cb : NULL, cr);
+ 	if (needy) {
+ 		if ((r & 15) == 0 && r + 1 < j->rh) {

@@ -1,0 +1,124 @@
+From 31b3a2f32843e0701aac5d059c12222feeda954c Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Thu, 17 Dec 2026 20:31:49 +0000
+Subject: [PATCH] lavender: lv:vmmap lists the surfaces the process holds
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bsd/dev/sweet_usb.c               |  2 ++
+ iokit/Kernel/arm/SweetSurface.cpp | 60 +++++++++++++++++++++++++++++++
+ 2 files changed, 62 insertions(+)
+
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index b9bc848..9ed31c4 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -93,6 +93,7 @@ lv_kill_one(proc_t p, void *arg)
+ 
+ /* lavender (mk_lvvmmap.py): lv:vmmap NAME - the IOKit mappings of every process of that name */
+ extern void lv_vmmap_iokit(vm_map_t map, const char *name);
++extern void lv_surf_refs(task_t t, const char *name);  /* SweetSurface.cpp (mk_lvsurfrefs.py) */
+ extern vm_map_t get_task_map(task_t);
+ static int
+ lv_vmmap_one(proc_t p, void *arg)
+@@ -103,6 +104,7 @@ lv_vmmap_one(proc_t p, void *arg)
+ 	proc_name(proc_pid(p), comm, sizeof(comm));
+ 	if (proc_pid(p) > 1 && strncmp(comm, name, MAXCOMLEN) == 0 && proc_task(p) != NULL) {
+ 		lv_vmmap_iokit(get_task_map(proc_task(p)), comm);
++		lv_surf_refs(proc_task(p), comm);
+ 	}
+ 	return PROC_RETURNED;
+ }
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index a90fb38..8ca91b4 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -1076,6 +1076,9 @@ public:
+ 
+ OSDefineMetaClassAndStructors(IOCoreSurfaceRoot, IOService);
+ 
++/* lavender (mk_lvsurfrefs.py) */
++static IOService *lv_surf_root;
++
+ bool
+ IOCoreSurfaceRoot::start(IOService *provider)
+ {
+@@ -1087,11 +1090,13 @@ IOCoreSurfaceRoot::start(IOService *provider)
+ 	setProperty(kIOUserClientClassKey, "IOSurfaceRootUserClient");
+ 	registerService();
+ 	IOLog("SWEET SURF: IOCoreSurfaceRoot registered\n");
++	lv_surf_root = this;                    /* lavender (mk_lvsurfrefs.py) */
+ 	return true;
+ }
+ 
+ class IOSurfaceRootUserClient : public IOUserClient {
+ 	OSDeclareDefaultStructors(IOSurfaceRootUserClient);
++	friend void lv_surf_refs_one(IOSurfaceRootUserClient *uc, task_t t, const char *name);
+ 
+ 	task_t   fTask;
+ 	IOLock  *fLock;
+@@ -2333,6 +2338,61 @@ IOSurfaceRootUserClient::trapUnlock(void *id, void *options, void *seedOut,
+  * Without this, a lookup racing a release got -1 ("cached") and then lost its
+  * state page under it (backboardd: IOSurfaceClientGetSeed on unmapped memory).
+  */
++/* lavender (mk_lvsurfrefs.py): the views a client of task t holds (lv:vmmap) */
++void lv_surf_refs_one(IOSurfaceRootUserClient *uc, task_t t, const char *name);
++void
++lv_surf_refs_one(IOSurfaceRootUserClient *uc, task_t t, const char *name)
++{
++	if (uc->fTask != t || uc->fLock == NULL) {
++		return;
++	}
++	uint32_t small = 0, big = 0;
++	uint64_t bigb = 0;
++	IOLockLock(uc->fLock);
++	for (unsigned i = 0; uc->fRefs != NULL && i < uc->fRefs->getCount(); i++) {
++		SweetSurfaceRef *r = OSDynamicCast(SweetSurfaceRef, uc->fRefs->getObject(i));
++		SweetSurface *s = r != NULL ? r->surface : NULL;
++		if (s == NULL) {
++			continue;
++		}
++		if (s->allocSize < 256 * 1024) {
++			small++;
++			continue;
++		}
++		big++;
++		bigb += s->allocSize;
++		const uint32_t f = s->pixelFormat;
++		IOLog("LV SURFREFS %s: surface %u %ux%u '%c%c%c%c' %u KB by %s: view count %u use %u %u, retains %d%s%s\n", name, s->id,
++		    s->width, s->height, (char)(f >> 24), (char)(f >> 16), (char)(f >> 8), (char)f, s->allocSize >> 10,
++		    s->creator[0] ? s->creator : "?", r->count, r->use[0], r->use[1], s->getRetainCount(),
++		    r->detached ? " detached" : "", s->gpuPool ? " pool" : "");
++	}
++	IOLog("LV SURFREFS %s: %u views from 256 KB (%llu KB), %u smaller, %u zombies\n", name, big, bigb >> 10, small,
++	    uc->fZombies != NULL ? uc->fZombies->getCount() : 0);
++	IOLockUnlock(uc->fLock);
++}
++
++extern "C" void lv_surf_refs(task_t t, const char *name);
++void
++lv_surf_refs(task_t t, const char *name)
++{
++	if (lv_surf_root == NULL) {
++		return;
++	}
++	OSIterator *it = lv_surf_root->getClientIterator();
++	if (it == NULL) {
++		return;
++	}
++	OSObject *o;
++	while ((o = it->getNextObject()) != NULL) {
++		IOSurfaceRootUserClient *uc = OSDynamicCast(IOSurfaceRootUserClient, o);
++		if (uc != NULL) {
++			lv_surf_refs_one(uc, t, name);
++		}
++	}
++	it->release();
++}
++
+ IOReturn
+ IOSurfaceRootUserClient::trapDetach(void *id, void *, void *, void *, void *, void *)
+ {
+-- 
+2.53.0
+

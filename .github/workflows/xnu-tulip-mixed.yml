@@ -39,7 +39,7 @@ jobs:
 
           git clone --depth 1 "$TOPAZ_REPO" topaz
           cp topaz/xnu/patches/*.patch topaz/xnu/patches/*.sh dxb/patches/ || true
-          python3 tools/adapt_lavender_for_tulip.py
+          # python3 tools/adapt_lavender_for_tulip.py  # keep committed 1455..1476 + 2004-tulip-camera.patch
           cp xnu/patches-tulip-adapted/*.patch dxb/patches/ || true
 
           python3 -c 'p="dxb/build.sh"; t=open(p).read(); o="        cd \"${WORK_DIR}\""; assert t.count(o)>=1; open(p,"w").write(t.replace(o, "        python3 \"${GITHUB_WORKSPACE}/tools/tulip_diag_inject.py\" || exit 1\n" + o, 1))'

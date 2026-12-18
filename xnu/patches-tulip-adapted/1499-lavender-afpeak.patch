@@ -1,0 +1,116 @@
+From 4e1c0d0661c7c4e452b8974b8fab5c2f88c2e39a Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Thu, 17 Dec 2026 20:31:49 +0000
+Subject: [PATCH] lavender: the AF finds the peak from three positions
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ iokit/Kernel/arm/LavenderIsp.cpp | 63 ++++++++++++++++++++++++++++++++
+ 1 file changed, 63 insertions(+)
+
+diff --git a/iokit/Kernel/arm/LavenderIsp.cpp b/iokit/Kernel/arm/LavenderIsp.cpp
+index 3e764fc..d464ea5 100644
+--- a/iokit/Kernel/arm/LavenderIsp.cpp
++++ b/iokit/Kernel/arm/LavenderIsp.cpp
+@@ -307,7 +307,9 @@ static struct {
+ 	uint32_t oneshot, hold, manual, cont, focustag, mantag, mode, lastpos, lastscore, winnew;
+ 	uint16_t win[16][4];
+ 	uint32_t setbox[4], lockw, rebase, zoomwait;    /* (mk_afzoom.py) the last window set's box; its width at the lock */
++	uint32_t pc[12], pv[12], pn;                    /* (mk_afpeak.py) the climb's positions and their sharpness */
+ } s_afs;
++static uint32_t s_af_peak = 1;                  /* (mk_afpeak.py) lv_af_peak */
+ static uint32_t s_af_zoomkeep = 1;      /* lavender (mk_afzoom.py): lv_af_zoomkeep */
+ 
+ /* lavender (mk_afzoom.py): the box around iOS's focus windows, x, y, w, h of 1000; false: no windows */
+@@ -418,6 +420,13 @@ isp_af_climb(uint32_t v, uint32_t mean, unsigned bits)
+ 	uint32_t top = s_afs.hi < (1u << bits) - 1 ? s_afs.hi : (1u << bits) - 1;
+ 	s_afs.positions++;
+ 	bool first = s_afs.positions == 1;
++	if (first) {
++		s_afs.pn = 0;
++	}
++	if (s_afs.pn < 12) {                    /* (mk_afpeak.py) */
++		s_afs.pc[s_afs.pn] = s_afs.code;
++		s_afs.pv[s_afs.pn++] = v;
++	}
+ 	if (first || v * 100 > s_afs.bestv * 104) {
+ 		s_afs.bestv = v;
+ 		s_afs.best = s_afs.code;
+@@ -457,6 +466,43 @@ isp_af_climb(uint32_t v, uint32_t mean, unsigned bits)
+ 			isp_af_scan("climb found little", mean);
+ 			return true;
+ 		}
++		/* (mk_afpeak.py) the best and both neighbours a step away measured: the parabola's vertex, locked */
++		int64_t vm = -1, vp = -1, vb = -1;
++		for (uint32_t i = 0; i < s_afs.pn; i++) {
++			if (s_afs.pc[i] == s_afs.best) {
++				vb = s_afs.pv[i] > vb ? s_afs.pv[i] : vb;
++			} else if (s_afs.pc[i] + s_afs.step == s_afs.best) {
++				vm = s_afs.pv[i];
++			} else if (s_afs.pc[i] == s_afs.best + s_afs.step) {
++				vp = s_afs.pv[i];
++			}
++		}
++		const int64_t den = vm - 2 * vb + vp;
++		if (s_af_peak != 0 && vm >= 0 && vp >= 0 && vb >= 0 && den < 0) {
++			int64_t off = (int64_t)s_afs.step * (vm - vp) / (2 * den);
++			const int64_t h = s_afs.step / 2;
++			off = off < -h ? -h : off > h ? h : off;
++			int64_t at = (int64_t)s_afs.best + off;
++			at = at < 0 ? 0 : at > (int64_t)top ? top : at;
++			s_afs.best = (uint32_t)at;
++			s_afs.phase = 0;
++			s_afs.lockv = s_afs.bestv;
++			{
++				uint32_t b[4];
++				s_afs.lockw = isp_af_box(b) ? b[2] : 0;
++			}
++			s_afs.lockmean = mean;
++			s_afs.drift = 0;
++			s_afs.oneshot = 0;
++			s_afs.lastpos = isp_af_pos(s_afs.best);
++			s_afs.lastscore = s_afs.bestv;
++			lv_cam_live_af(s_afs.best);
++			uint64_t ns = 0;
++			absolutetime_to_nanoseconds(mach_absolute_time() - s_afs.t0, &ns);
++			LOG("AF locked at code %u (sharpness %u, %u positions, %llu ms, peak %+lld)", s_afs.best, s_afs.bestv,
++			    s_afs.positions, ns / 1000000, off);
++			return false;
++		}
+ 		/* the fine pass around the best: +-half the step in quarters of it */
+ 		uint32_t st = s_afs.step;
+ 		s_afs.phase = 2;
+@@ -553,6 +599,22 @@ isp_af_frame(uint32_t mean)
+ 	}
+ 	uint32_t next = s_afs.code + s_afs.step;
+ 	if (next > s_afs.hi || next > (1u << bits) - 1 || s_afs.falls >= 3) {
++		if (s_afs.phase == 1 && s_afs.step >= 16 && s_af_peak != 0) {
++			/* (mk_afpeak.py) a climb at half the step from the best */
++			s_afs.phase = 3;
++			s_afs.step /= 2;
++			s_afs.lo = s_af_lo;
++			s_afs.hi = s_af_hi;
++			s_afs.code = s_afs.best;
++			s_afs.bestv = 0;
++			s_afs.falls = 0;
++			s_afs.positions = 0;
++			s_afs.dir = 1;
++			s_afs.turned = 0;
++			s_afs.wait = s_af_settle + 1;
++			lv_cam_live_af(s_afs.code);
++			return;
++		}
+ 		if (s_afs.phase == 1 && s_afs.step >= 8) {
+ 			/* around the best in a quarter of the step */
+ 			s_afs.phase = 2;
+@@ -2435,6 +2497,7 @@ lv_isp_start(void)
+ 	PE_parse_boot_argn("lv_af_hi", &s_af_hi, sizeof(s_af_hi));
+ 	PE_parse_boot_argn("lv_af_step", &s_af_step, sizeof(s_af_step));
+ 	PE_parse_boot_argn("lv_af_settle", &s_af_settle, sizeof(s_af_settle));
++	PE_parse_boot_argn("lv_af_peak", &s_af_peak, sizeof(s_af_peak));       /* (mk_afpeak.py) */
+ 	PE_parse_boot_argn("lv_af_code", &s_af_code, sizeof(s_af_code));
+ 	PE_parse_boot_argn("lv_af_log", &s_af_log, sizeof(s_af_log));
+ 	PE_parse_boot_argn("lv_cam_front_rot", &s_front_rot, sizeof(s_front_rot));      /* (mk_frontrot.py) */
+-- 
+2.53.0
+

@@ -1,0 +1,16 @@
+--- a/iokit/Kernel/arm/TopazRpm.cpp
++++ b/iokit/Kernel/arm/TopazRpm.cpp
+@@ -1260,4 +1260,13 @@
+ 		LOG("LVGPU gfx3d %u MHz: rcg cmd %#x cfg %#x", (uint32_t)lv_gpu_now_mhz, lv_r(lv_gpucc, 0x1070), lv_r(lv_gpucc, 0x1074));
+ 	}
+ 
++	uint32_t ma = 0;
++	if (PE_parse_boot_argn("lv_gpu_memacc", &ma, sizeof(ma)) && ma) {
++		volatile uint32_t *m = (volatile uint32_t *)ml_io_map(0x01fcf000, 0x1000);
++		if (m) {
++			uint32_t v0 = m[1];
++			if (lv_gpu_hi_mhz > 430) m[1] = v0 & ~1u;
++			LOG("LVGPU mem_acc 0x1fcf004: %#x -> %#x", v0, m[1]);
++		}
++	}
+ 	/* GFX LDO block (DT msm_gfx_ldo 0x506e000, BHS mode: all corners have allow-ldo-mode 0): read only */

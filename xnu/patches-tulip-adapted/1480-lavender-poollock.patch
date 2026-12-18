@@ -1,0 +1,112 @@
+From 5a96da7704140c1f0e32ccfcfe40508261cf334f Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Thu, 17 Dec 2026 01:40:41 +0000
+Subject: [PATCH] lavender: a lock for the GPU pool free list
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ iokit/Kernel/arm/TopazAdreno.cpp | 33 ++++++++++++++++++++++++++------
+ 1 file changed, 27 insertions(+), 6 deletions(-)
+
+diff --git a/iokit/Kernel/arm/TopazAdreno.cpp b/iokit/Kernel/arm/TopazAdreno.cpp
+index 458e3ed..1e3aea7 100644
+--- a/iokit/Kernel/arm/TopazAdreno.cpp
++++ b/iokit/Kernel/arm/TopazAdreno.cpp
+@@ -24,6 +24,7 @@ extern "C" void thread_set_thread_name(struct thread *th, const char *name);   /
+ #include <IOKit/IOLocks.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/thread.h>
++#include <kern/locks.h>                 /* lavender (mk_poollock.py) */
+ #include <mach/mach_time.h>
+ 
+ extern "C" {
+@@ -211,6 +212,8 @@ gpu_pool_size(void)
+ }
+ static uint8_t *gpu_chunk_va[GPU_POOL_CHUNKS];
+ static IOMemoryDescriptor *gpu_chunk_md[GPU_POOL_CHUNKS];  /* lavender: a chunk's descriptor, kept for good */
++LCK_GRP_DECLARE(gpu_pool_grp, "lavender_gpu_pool");      /* lavender (mk_poollock.py): pool_free, pool_used */
++LCK_MTX_DECLARE(gpu_pool_lock, &gpu_pool_grp);
+ static bool gpu_pool_ready;
+ static struct { uint64_t start, size; } pool_free[2048];
+ static unsigned pool_free_count;
+@@ -349,7 +352,11 @@ topaz_gpu_pool_cached(uint64_t pa)
+ 			OSSafeReleaseNULL(md);
+ 			return NULL;
+ 		}
+-		gpu_chunk_cva[c] = (uint8_t *)map->getVirtualAddress();     /* (kept for good, with md) */
++		if (!OSCompareAndSwapPtr(NULL, (void *)map->getVirtualAddress(), (void * volatile *)&gpu_chunk_cva[c])) {
++			OSSafeReleaseNULL(map);         /* lavender (mk_poollock.py): another thread was first */
++			OSSafeReleaseNULL(md);
++			return gpu_chunk_cva[c] + (pa - GPU_POOL_BASE - c * GPU_POOL_CHUNK);
++		}
+ 		IOLog("LVGPU pool chunk %u: a cacheable view at %p for CPU reads\n", c, gpu_chunk_cva[c]);
+ 	}
+ 	return gpu_chunk_cva[c] + (pa - GPU_POOL_BASE - c * GPU_POOL_CHUNK);
+@@ -365,6 +372,7 @@ topaz_gpu_pool_alloc(uint64_t size, void **va)
+ 	if (size > GPU_POOL_CHUNK - GPU_POOL_UNIT) {
+ 		return 0;
+ 	}
++	lck_mtx_lock(&gpu_pool_lock);           /* lavender (mk_poollock.py) */
+ 	if (!gpu_pool_ready) {
+ 		/* one range per chunk, a unit short so that neighbours never merge: no buffer crosses a chunk */
+ 		for (uint64_t c = 0; c < GPU_POOL_SIZE / GPU_POOL_CHUNK; c++) {
+@@ -373,6 +381,7 @@ topaz_gpu_pool_alloc(uint64_t size, void **va)
+ 		gpu_pool_ready = true;
+ 	}
+ 	pa = range_alloc(pool_free, &pool_free_count, size);
++	lck_mtx_unlock(&gpu_pool_lock);
+ 	if (pa == 0) {
+ 		return 0;
+ 	}
+@@ -390,22 +399,32 @@ topaz_gpu_pool_alloc(uint64_t size, void **va)
+ 		/* in the kernel map, not the small IO submap ml_io_map uses (64 MB there failed) */
+ 		IOMemoryDescriptor *md = gpu_phys_md(GPU_POOL_BASE + c * GPU_POOL_CHUNK, GPU_POOL_CHUNK);
+ 		IOMemoryMap *map = md != NULL ? md->map(kIOMapWriteCombineCache) : NULL;
+-		if (map != NULL) {
+-			gpu_chunk_va[c] = (uint8_t *)map->getVirtualAddress();     /* (kept for good, with md) */
++		lck_mtx_lock(&gpu_pool_lock);   /* lavender (mk_poollock.py): the first mapping of the chunk stays */
++		if (gpu_chunk_va[c] == NULL && map != NULL && map->getVirtualAddress() != 0) {
+ 			gpu_chunk_md[c] = md;
++			OSMemoryBarrier();
++			gpu_chunk_va[c] = (uint8_t *)map->getVirtualAddress();     /* (kept for good, with md) */
++			map = NULL;
++			md = NULL;
+ 		}
+-		if (gpu_chunk_va[c] == NULL) {
+-			OSSafeReleaseNULL(map);
+-			OSSafeReleaseNULL(md);
++		const bool none = gpu_chunk_va[c] == NULL;
++		if (none) {
+ 			range_free(pool_free, &pool_free_count, 2048, pa, size);
++		}
++		lck_mtx_unlock(&gpu_pool_lock);
++		OSSafeReleaseNULL(map);
++		OSSafeReleaseNULL(md);
++		if (none) {
+ 			return 0;
+ 		}
+ 	}
+ 	if (va != NULL) {
+ 		*va = gpu_chunk_va[c] + (pa - GPU_POOL_BASE - c * GPU_POOL_CHUNK);
+ 	}
++	lck_mtx_lock(&gpu_pool_lock);
+ 	pool_used += size;                              /* lavender: mk_gpupoolstat.py */
+ 	pool_peak = pool_used > pool_peak ? pool_used : pool_peak;
++	lck_mtx_unlock(&gpu_pool_lock);
+ 	return pa;
+ }
+ 
+@@ -422,8 +441,10 @@ pool_give_back(uint64_t pa, uint64_t size)
+ {
+ 	size = (size + GPU_POOL_UNIT - 1) & ~(GPU_POOL_UNIT - 1);
+ 	if (pa >= GPU_POOL_BASE && pa + size <= GPU_POOL_BASE + GPU_POOL_SIZE) {
++		lck_mtx_lock(&gpu_pool_lock);   /* lavender (mk_poollock.py) */
+ 		range_free(pool_free, &pool_free_count, 2048, pa, size);
+ 		pool_used = pool_used >= size ? pool_used - size : 0;      /* lavender: mk_gpupoolstat.py */
++		lck_mtx_unlock(&gpu_pool_lock);
+ 	}
+ }
+ /*
+-- 
+2.53.0
+

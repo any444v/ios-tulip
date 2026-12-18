@@ -1,0 +1,252 @@
+From b964daf549c5058430b17975aa8c4b85e8580981 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Thu, 17 Dec 2026 20:31:48 +0000
+Subject: [PATCH] lavender: a video alone on the screen by the display; scaled
+ pictures keep their colour tags
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ iokit/Kernel/arm/LavenderM2Scaler.cpp | 15 +++++-
+ iokit/Kernel/arm/SweetFramebuffer.cpp | 73 +++++++++++++++++++++++----
+ iokit/Kernel/arm/SweetSurface.cpp     | 26 +++++++++-
+ iokit/Kernel/arm/SweetSurface.h       |  2 +
+ 4 files changed, 105 insertions(+), 11 deletions(-)
+
+diff --git a/iokit/Kernel/arm/LavenderM2Scaler.cpp b/iokit/Kernel/arm/LavenderM2Scaler.cpp
+index b5e8350..6945175 100644
+--- a/iokit/Kernel/arm/LavenderM2Scaler.cpp
++++ b/iokit/Kernel/arm/LavenderM2Scaler.cpp
+@@ -665,6 +665,16 @@ m2s_move420(const struct m2pic *s, const struct m2pic *d, int rot, uint32_t tf,
+ 			}
+ 			continue;
+ 		}
++		if (tf == 0) {                                  /* (mk_vidsolo.py) not turned: whole rows */
++			const uint32_t n = pl ? 2 * w : w;
++			for (uint32_t j = 0; j < h; j++) {
++				memcpy(dst + (uint64_t)j * dbpr, src + (uint64_t)j * sbpr, n);
++				if (d->full && !s->full) {
++					lv_neon_full(dst + (uint64_t)j * dbpr, dbpr, n, 1, pl != 0);
++				}
++			}
++			continue;
++		}
+ 		for (uint32_t tj = 0; tj < h; tj += 32) {
+ 			for (uint32_t ti = 0; ti < w; ti += 32) {
+ 				for (uint32_t j = tj; j < h && j < tj + 32; j++) {
+@@ -820,7 +830,7 @@ m2s_transfer(const uint8_t *rq, const char *who, uint32_t n)
+ 		uint64_t t1 = mach_absolute_time();
+ 		/* the same size, same format, whole surfaces (the camera's rotation): bytes moved, no filter */
+ 		bool plain = s.kind == M2_YUV420 && d.kind == M2_YUV420 &&
+-		    (s.full == d.full || (d.full && s_m2s_neon != 0 && (rot & 1) != 0)) &&      /* (mk_m2sfull.py) */
++		    (s.full == d.full || (d.full && s_m2s_neon != 0 && ((rot & 1) != 0 || tf == 0))) &&      /* (mk_m2sfull.py, mk_vidsolo.py) */
+ 		    (x0 & 0x1ffff) == 0 && (y0 & 0x1ffff) == 0 &&
+ 		    w16 == (uint64_t)uw << 16 && h16 == (uint64_t)uh << 16 && (x0 >> 16) + uw <= s.w && (y0 >> 16) + uh <= s.h &&
+ 		    dx == 0 && dy == 0 && dw == d.w && dh == d.h && (s.va == sb || s.va == cva);
+@@ -903,6 +913,9 @@ m2s_transfer(const uint8_t *rq, const char *who, uint32_t n)
+ 			d.va = dva;
+ 		}
+ 		sweet_dcache_flush((vm_offset_t)d.va, d.s->allocSize);
++		if (pk == NULL && s.kind != M2_BGRA && d.kind != M2_BGRA) {
++			sweet_surface_label(d.s, s.s);  /* (mk_vidsolo.py) */
++		}
+ 		t_in = t1 - t0;
+ 		t_work = t2 - t1;
+ 		path = plain ? (s.va == cva ? "moved, pool view" : "moved") : (s.va == cva ? "filtered, pool view" : "filtered");
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 310a254..6749bfa 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1982,7 +1982,7 @@ lv_cam_surface(SweetSurface *s)
+ /* VIG1 + the mixer for the 4:2:0 surface s, source rect a and logical rect b (swap record) */
+ static bool
+ lv_cam_program(volatile uint32_t *ctl0, SweetSurface *s, const uint8_t *a, const uint8_t *b, uint32_t pw, uint32_t ph,
+-    uint32_t lw, uint32_t lh)
++    uint32_t lw, uint32_t lh, bool solo)
+ {
+ 	if (lv_vig1 == NULL) {
+ 		lv_vig1 = (volatile uint32_t *)ml_io_map(0x0c907000, 0x2000);
+@@ -1994,6 +1994,11 @@ lv_cam_program(volatile uint32_t *ctl0, SweetSurface *s, const uint8_t *a, const
+ 		return false;
+ 	}
+ 	const struct sweet_surface_plane *yp = &s->planes[0], *cp = &s->planes[1];
++	/* (mk_vidsolo.py) VIG1's line buffer: 2560 samples; its scaler reduces 4 times at most */
++	if (get32(a, 8) > 2560 || (uint64_t)get32(a, 8) * lw > 4ull * get32(b, 8) * pw ||
++	    (uint64_t)get32(a, 12) * lh > 4ull * get32(b, 12) * ph) {
++		return false;
++	}
+ 	int32_t sx = (int32_t)get32(a, 0) & ~1, sy = (int32_t)get32(a, 4) & ~1, sw = (int32_t)get32(a, 8) & ~1, sh = (int32_t)get32(a, 12) & ~1;
+ 	int32_t dx = (int32_t)get32(b, 0), dy = (int32_t)get32(b, 4), dw = (int32_t)get32(b, 8), dh = (int32_t)get32(b, 12);
+ 	if (sx < 0 || sy < 0 || sw <= 0 || sh <= 0 || sx + sw > (int32_t)yp->width || sy + sh > (int32_t)yp->height || dw <= 0 ||
+@@ -2077,16 +2082,26 @@ lv_cam_program(volatile uint32_t *ctl0, SweetSurface *s, const uint8_t *a, const
+ 		lv_cam_frames = 0;
+ 	}
+ 	uint32_t st = lv_layer0_saved & 7;
+-	lm[lv_blend_off / 4] = (2u << 8) | (1u << 10);                          /* fg const 0xff, bg = 1 - fg pixel alpha */
+ 	lm[lv_blend_off / 4 + 1] = 0xff;
+ 	lm[lv_blend_off / 4 + 2] = 0;
+-	lm[0] = lv_lmop_saved | (1u << (st - 2 + 1));                           /* keep the fg alpha of that stage */
+-	ctl0[0] = (lv_layer0_saved & ~((1u << 24) | (7u << 3))) | (1u << 3);    /* VIG1 at the base, no border */
++	if (solo) {                             /* (mk_vidsolo.py) VIG1 in VIG0's stage, opaque, over the border: black */
++		lm[lv_blend_off / 4] = 1u << 8;                                 /* fg const 0xff, bg const 0 */
++		lm[0] = lv_lmop_saved;
++		lm[0x08 / 4] = 0;
++		lm[0x10 / 4] = 0;
++		ctl0[0] = (lv_layer0_saved & ~((7u << 3) | 7u)) | (1u << 24) | (st << 3);
++	} else {
++		lm[lv_blend_off / 4] = (2u << 8) | (1u << 10);                  /* fg const 0xff, bg = 1 - fg pixel alpha */
++		lm[0] = lv_lmop_saved | (1u << (st - 2 + 1));                   /* keep the fg alpha of that stage */
++		ctl0[0] = (lv_layer0_saved & ~((1u << 24) | (7u << 3))) | (1u << 3);    /* VIG1 at the base, no border */
++	}
+ 	__asm__ volatile("dsb sy" ::: "memory");
+-	if (!lv_cam_on) {
+-		IOLog("SWEET FB: the MDP composes the camera layer: VIG1 %ux%u at %u,%u of %ux%u -> %lldx%lld at %lld,%lld (%s range)\n",
+-		    sw, sh, sx, sy, yp->width, yp->height, ow, oh, ox, oy, full ? "full" : "video");
++	static int was_solo = -1;
++	if (!lv_cam_on || was_solo != (int)solo) {
++		IOLog("SWEET FB: the MDP composes the camera layer%s: VIG1 %ux%u at %u,%u of %ux%u -> %lldx%lld at %lld,%lld (%s range)\n",
++		    solo ? ", alone" : "", sw, sh, sx, sy, yp->width, yp->height, ow, oh, ox, oy, full ? "full" : "video");
+ 	}
++	was_solo = solo;
+ 	lv_cam_on = true;
+ 	lv_flush_bits = 0x20043;
+ 	return true;
+@@ -3100,6 +3115,26 @@ AppleCLCD::directPresent(const uint8_t *rec)
+ 			n++;
+ 		}
+ 	}
++	if (n == 1 && lv_hwcam_enabled() && sweet_fb_fit_on() && fScanPhys != 0) {      /* (mk_vidsolo.py) a video alone */
++		SweetSurface *v = sweet_surface_copy(get32(rec, 0x54 + 4 * layer));
++		if (v != NULL && lv_cam_surface(v)) {
++			(void)topaz_surface_drawn(v, 100);
++			const bool shown = lv_cam_program(fCtl0, v, rec + 0x64 + 16 * layer, rec + 0xc4 + 16 * layer, fWidth, fHeight,
++			    fLogicalW, fLogicalH, true);
++			v->release();
++			if (shown) {
++				lv_cam_want = true;
++				memcpy(lv_cam_rec, rec, sizeof(lv_cam_rec));
++				lv_cam_idx = layer;
++				lv_ui_idx = SWEET_FB_LAYERS;    /* none */
++				fScaleWant = fScaleOn;
++				scanFrom(fScanPhys, fScanStride);       /* VIG0 is not staged: as it was */
++				lv_fps_direct++;
++			}
++			return shown;
++		}
++		OSSafeReleaseNULL(v);
++	}
+ 	if (n == 2 && lv_hwcam_enabled() && sweet_fb_fit_on()) {         /* (mk_fbyuv.py) */
+ 		uint32_t cam = 32, ui = 32;
+ 		for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
+@@ -3120,7 +3155,8 @@ AppleCLCD::directPresent(const uint8_t *rec)
+ 			return false;
+ 		}
+ 		(void)topaz_surface_drawn(cs, 100);
+-		bool ok = lv_cam_program(fCtl0, cs, rec + 0x64 + 16 * cam, rec + 0xc4 + 16 * cam, fWidth, fHeight, fLogicalW, fLogicalH);
++		bool ok = lv_cam_program(fCtl0, cs, rec + 0x64 + 16 * cam, rec + 0xc4 + 16 * cam, fWidth, fHeight, fLogicalW, fLogicalH,
++		    false);
+ 		cs->release();
+ 		if (!ok) {
+ 			static uint32_t told;
+@@ -3147,7 +3183,7 @@ AppleCLCD::directPresent(const uint8_t *rec)
+ 	uint64_t lv_t0 = mach_absolute_time();
+ 	(void)topaz_surface_drawn(s, 100);
+ 	lv_fps_gpu_abs += mach_absolute_time() - lv_t0;
+-	if (s->scanoutPhys != 0 && s->bytesPerElement == 4 &&
++	if (s->scanoutPhys != 0 && s->bytesPerElement == 4 && s->planeCount <= 1 &&     /* (mk_vidsolo.py: no 4:2:0 as BGRA) */
+ 	    s->width >= fWidth && s->height >= fHeight) {
+ 		/* full-screen surface: panel window at the logical offset */
+ 		uint32_t ox = (s->width - fWidth) / 2, oy = (s->height - fHeight) / 2;
+@@ -3461,6 +3497,9 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ 		return;
+ 	}
++	for (int t = 0; sweet_shot_busy && t < 1500; t++) {     /* (mk_vidsolo.py) a screenshot is being sent from a buffer */
++		IOSleep(2);
++	}
+ 	lv_fps_copied++;
+ 	IOLockLock(fLock);
+ 	fLastVA = NULL;
+@@ -3485,6 +3524,22 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ 	}
+ 
++	{                                       /* lavender (mk_vidsolo.py): no layer covers the screen: black behind them */
++		bool covered = false;
++		for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
++			const uint8_t *b = rec + 0xc4 + 16 * i;
++			covered = covered || ((mask & (1u << i)) && get32(rec, 0x54 + 4 * i) != 0 && (int32_t)get32(b, 0) <= 0 &&
++			    (int32_t)get32(b, 4) <= 0 && (int64_t)(int32_t)get32(b, 0) + get32(b, 8) >= fLogicalW &&
++			    (int64_t)(int32_t)get32(b, 4) + get32(b, 12) >= fLogicalH);
++		}
++		for (uint32_t y = 0; !covered && y < fHeight; y++) {
++			/* (plain stores: without back buffers dst is the panel memory) */
++			volatile uint32_t *row = (volatile uint32_t *)(void *)(dst + (uint64_t)y * fRowBytes);
++			for (uint32_t x = 0; x < fWidth; x++) {
++				row[x] = 0xff000000u;
++			}
++		}
++	}
+ 	/* lavender (mk_fbyuv.py): two-plane 4:2:0 layers (the camera preview) under the others */
+ 	bool yuv_under = false;
+ 	uint64_t lv_c0 = mach_absolute_time();
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 6db0fd4..a90fb38 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -626,6 +626,29 @@ sweet_surface_colour(SweetSurface *s)
+ 	return r;
+ }
+ 
++static void sweet_values_changed(SweetSurface *s);
++
++void
++sweet_surface_label(SweetSurface *to, SweetSurface *from)
++{
++	if (to->state == NULL || from->state == NULL) {
++		return;
++	}
++	const uint8_t *a = (const uint8_t *)from->state->getBytesNoCopy() + SWEET_SURFACE_STATE_BULK + 0x3a;
++	uint8_t *b = (uint8_t *)to->state->getBytesNoCopy() + SWEET_SURFACE_STATE_BULK + 0x3a;
++	if ((a[0] | a[1] | a[2]) == 0) {
++		return;
++	}
++	const uint8_t t[3] = { (uint8_t)((sweet_surface_colour(from) & 1) ? 1 : 6), a[1], a[2] };
++	if (memcmp(b, t, sizeof(t)) != 0) {
++		IOLockLock(sweet_surface_lock);
++		memcpy(b, t, sizeof(t));
++		*(uint32_t *)(void *)((uint8_t *)to->state->getBytesNoCopy() + SWEET_SURFACE_STATE_YCBCR) = t[0];
++		sweet_values_changed(to);
++		IOLockUnlock(sweet_surface_lock);
++	}
++}
++
+ void
+ sweet_surface_tags(SweetSurface *to, SweetSurface *from)
+ {
+@@ -835,8 +858,9 @@ sweet_gpu_pool_eligible(const SweetSurface *s)
+ 		camPool = 1;
+ 		PE_parse_boot_argn("lv_cam_pool", &camPool, sizeof(camPool));
+ 	}
++	const uint32_t camMin = s->pixelFormat == 0x34323076u ? 240 : 1000;     /* (mk_vidsolo.py) '420v': decoded video */
+ 	if (gpu && camPool && (s->pixelFormat == 0x34323066u || s->pixelFormat == 0x34323076u) && s->planeCount == 2 &&
+-	    s->width >= 1000 && s->height >= 1000 && s->allocSize <= (16u << 20)) {
++	    s->width >= camMin && s->height >= camMin && s->allocSize <= (16u << 20)) {
+ 		char who[32];
+ 		proc_selfname(who, sizeof(who));
+ 		if (strcmp(who, "mediaserverd") == 0) {
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 03cefd2..426c14b 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -69,6 +69,8 @@ SweetSurface *sweet_surface_copy(uint32_t id);
+ /* lavender (mk_fbmatrix.py): a 4:2:0 surface's colours: +1 BT.709's matrix (else BT.601's), +2 P3 primaries; its tags for another */
+ uint32_t sweet_surface_colour(SweetSurface *s);
+ void sweet_surface_tags(SweetSurface *to, SweetSurface *from);
++/* lavender (mk_vidsolo.py): to holds from's samples, not converted: from's colour tags, if it has any */
++void sweet_surface_label(SweetSurface *to, SweetSurface *from);
+ 
+ /* A device wrote the pixels: move the seed (mk_venus4.py). */
+ void sweet_surface_touch(SweetSurface *s);
+-- 
+2.53.0
+

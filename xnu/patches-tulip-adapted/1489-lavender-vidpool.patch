@@ -1,0 +1,42 @@
+From 481524ec93e3f7999e0ed8f060af411ceb959c66 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Thu, 17 Dec 2026 11:09:44 +0000
+Subject: [PATCH] lavender: an upright video is composed by the display
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ iokit/Kernel/arm/SweetSurface.cpp | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index db9fa80..a91875d 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -800,6 +800,24 @@ sweet_gpu_pool_eligible(const SweetSurface *s)
+ 			return true;
+ 		}
+ 	}
++	/* lavender (mk_vidpool.py): the window server's turned frames of an upright video: the display scans them as well */
++	static int vidPool = -1;
++	if (vidPool < 0) {
++		vidPool = 1;
++		PE_parse_boot_argn("lv_vid_pool", &vidPool, sizeof(vidPool));
++	}
++	if (gpu && vidPool && (s->pixelFormat == 0x34323066u || s->pixelFormat == 0x34323076u) && s->planeCount == 2 &&
++	    s->width >= 300 && s->height >= 300 && s->allocSize <= (16u << 20)) {
++		char who[32];
++		proc_selfname(who, sizeof(who));
++		if (strcmp(who, "backboardd") == 0) {
++			static uint32_t told;
++			if (told++ < 4) {
++				IOLog("SWEET SURF: backboardd's 4:2:0 %ux%u frame from the GPU pool (for the display)\n", s->width, s->height);
++			}
++			return true;
++		}
++	}
+ 	if (!(gpu && s->bytesPerElement == 4 && s->planeCount <= 1 && s->elementWidth == 1 && s->elementHeight == 1 &&
+ 	    s->width >= 1000 && s->height >= 2000 && s->allocSize <= (48u << 20))) {
+ 		return false;
+-- 
+2.53.0
+

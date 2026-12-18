@@ -47,11 +47,12 @@
  	const char **names = cam_front ? front : rear;
  	const uint8_t *d = NULL;
  	uint32_t dsize = 0;
-@@ -519,17 +519,17 @@
+@@ -531,19 +531,21 @@
  			dsize = sz;
  		}
  	}
 -	if (d == NULL || dsize < 0xb0000 || strncmp((const char *)d + 8, cam_front ? "lavender_ov13855" : "lavender_s5kgm1", cam_front ? 16 : 15) != 0) {
++	printf("LV CAM: diag magic=%#x d=%d dsize=%#x tag=%.16s res=%u front=%u\n", le32(cam_lib), d != NULL, dsize, d ? (const char *)d + 8 : "", cam_res, cam_front);
 +	if (d == NULL || dsize < 0xb0000 || strncmp((const char *)d + 8, cam_front ? "tulip_s5k3T1" : "tulip_s5k2l7", 12) != 0) {
  		goto bad;
  	}
@@ -59,12 +60,15 @@
 -	    !cam_table_at(d, dsize, 0x5c0d4 + 24016 * cam_res, 3000, &cam_mode_tab) ||
 -	    !cam_table_at(d, dsize, 0x62ac, 100, &cam_start) || !cam_table_at(d, dsize, 0x65dc, 100, &cam_stop) ||
 -	    cam_init.n < 50 || cam_mode_tab.n < 20 || cam_start.n == 0 || cam_stop.n == 0) {
-+	if (cam_res > (cam_front ? 0u : 5u) || !cam_table_at(d, dsize, 0x9f58, 3000, &cam_init) ||
++	if (cam_res > (cam_front ? 0u : 5u) || !cam_table_at(d, dsize, 0xfd28, 3000, &cam_init) ||
 +	    !cam_table_at(d, dsize, 0x5c0bc + 24016 * cam_res, 3000, &cam_mode_tab) ||
 +	    !cam_table_at(d, dsize, 0x6294, 100, &cam_start) || !cam_table_at(d, dsize, 0x65c4, 100, &cam_stop) ||
 +	    cam_init.n < 10 || cam_mode_tab.n < 10 || cam_start.n == 0 || cam_stop.n == 0) {
++		printf("LV CAM: diag tables init=%u(%u) mode=%u(%u) st=%u(%u) sp=%u(%u)\n", cam_init.n, cam_init.data_type, cam_mode_tab.n, cam_mode_tab.data_type, cam_start.n, cam_start.data_type, cam_stop.n, cam_stop.data_type);
  		goto bad;
  	}
+ 	cam_data = d;                           /* (mk_camremode.py) */
+ 	cam_data_size = dsize;
  	{
 -		const uint8_t *o = d + 0xae238 + 0x60 * cam_res;      /* out info: width, height, line length, frame length */
 +		const uint8_t *o = d + 0xae220 + 0x60 * cam_res;      /* out info: width, height, line length, frame length */
@@ -270,15 +274,24 @@
  		if (cam_lib != NULL) {
  			kfree_data(cam_lib, (vm_size_t)cam_lib_size);
  			cam_lib = NULL;                 /* (the tables again, for the other mode) */
-@@ -1757,7 +1751,7 @@
- 	(void)PE_parse_boot_argn("lv_cam_startwait_ms", &waitms, sizeof(waitms));
+@@ -1796,13 +1790,13 @@
  	/* (mk_camlinger.py) the sensor waiting in standby: the same camera and mode resumes, another ends the wait */
  	if (cam_lingering == 1) {
 -		unsigned lres = front ? 1 : cam_live_fps_next > 90 ? 5 : cam_live_fps_next > 60 ? 4 : cam_live_fps_next > 30 ? 3 : 2;
 +		unsigned lres = front ? 0 : cam_live_fps_next > 90 ? 5 : cam_live_fps_next > 30 ? 4 : 3;
- 		if (lres == cam_res && front == cam_front && OSCompareAndSwap(1, 2, &cam_lingering)) {
+-		uint32_t remode = 1;            /* (mk_camremode.py) */
++		uint32_t remode = 0;            /* (mk_camremode.py) */
+ 		(void)PE_parse_boot_argn("lv_cam_remode", &remode, sizeof(remode));
+-		if (front == cam_front && (lres == cam_res || (remode && !front && cam_res >= 2)) &&
++		if (front == cam_front && (lres == cam_res || (remode && !front && cam_res >= 3)) &&
+ 		    OSCompareAndSwap(1, 2, &cam_lingering)) {
  			cam_live_seq = 0;
+ 			cam_res = lres;
+-			cam_live_fps = front ? 30 : 30 * (lres - 1);
++			cam_live_fps = front ? 30 : lres == 5 ? 120 : lres == 4 ? 60 : 30;
  			OSMemoryBarrier();
+ 			cam_live_on = 1;
+ 			printf("LV CAM: live: the %s camera resumes from standby\n", front ? "front" : "main");
 @@ -1779,13 +1773,13 @@
  	if (waited != 0) {
  		printf("LV CAM: live: waited %u ms for the last session to stop\n", waited);

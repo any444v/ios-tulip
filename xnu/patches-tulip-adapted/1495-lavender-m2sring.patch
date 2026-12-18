@@ -1,0 +1,85 @@
+From f92e4abda38447168daecd4aad836172c1b8a105 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Thu, 17 Dec 2026 20:31:48 +0000
+Subject: [PATCH] lavender: the video preview's pictures are not rewritten
+ while they are shown
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ iokit/Kernel/arm/LavenderM2Scaler.cpp | 10 +++++++---
+ iokit/Kernel/arm/SweetFramebuffer.cpp |  5 ++++-
+ 2 files changed, 11 insertions(+), 4 deletions(-)
+
+diff --git a/iokit/Kernel/arm/LavenderM2Scaler.cpp b/iokit/Kernel/arm/LavenderM2Scaler.cpp
+index 6945175..9955d21 100644
+--- a/iokit/Kernel/arm/LavenderM2Scaler.cpp
++++ b/iokit/Kernel/arm/LavenderM2Scaler.cpp
+@@ -219,7 +219,8 @@ clamp8(int v)
+ extern "C" uint64_t topaz_gpu_pool_alloc(uint64_t size, void **va);
+ extern "C" void topaz_gpu_pool_free(uint64_t pa, uint64_t size);
+ static uint64_t m2s_us(uint64_t t);
+-static SweetSurface *s_ring[3];
++#define M2S_RING 5                      /* (mk_m2sring.py) */
++static SweetSurface *s_ring[M2S_RING];
+ static uint32_t s_ring_next;
+ static thread_call_t s_ring_tc;
+ 
+@@ -234,7 +235,7 @@ static void
+ m2s_ring_idle(thread_call_param_t, thread_call_param_t)
+ {
+ 	IOLockLock(s_m2s_lock);
+-	for (int i = 0; i < 3; i++) {
++	for (int i = 0; i < M2S_RING; i++) {
+ 		OSSafeReleaseNULL(s_ring[i]);
+ 	}
+ 	IOLockUnlock(s_m2s_lock);
+@@ -249,7 +250,10 @@ m2s_twin(SweetSurface *p)
+ 	if (w < 2 || h < 2 || (w & 1) || (h & 1) || p->planeCount < 2) {
+ 		return NULL;
+ 	}
+-	uint32_t i = s_ring_next++ % 3;
++	uint32_t i = s_ring_next++ % M2S_RING;
++	for (int n = 1; n < M2S_RING && s_ring[i] != NULL && lv_fb_holds(s_ring[i]) != 0; n++) {      /* (mk_m2sring.py) */
++		i = s_ring_next++ % M2S_RING;
++	}
+ 	SweetSurface *t = s_ring[i];
+ 	if (t != NULL && (t->width != w || t->height != h || t->pixelFormat != fmt)) {
+ 		OSSafeReleaseNULL(s_ring[i]);
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 6749bfa..e51249f 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -2126,6 +2126,7 @@ lv_cam_off(volatile uint32_t *ctl0)
+ static uint8_t lv_cam_rec[SWEET_FB_SWAP_REC_SIZE];     /* the swap record of the last camera frame */
+ static uint32_t lv_cam_idx, lv_ui_idx;
+ static uint64_t lv_shot_pa;                     /* a pool buffer for it, kept */
++static SweetSurface * volatile lv_shot_src;     /* (mk_m2sring.py) what it is made from now */
+ extern "C" uint64_t topaz_gpu_pool_alloc(uint64_t size, void **va);
+ 
+ extern "C" uint64_t sweet_fb_shot_compose(uint32_t *w, uint32_t *h, uint32_t *stride);
+@@ -2156,6 +2157,7 @@ sweet_fb_shot_compose(uint32_t *w, uint32_t *h, uint32_t *stride)
+ 		uint8_t *c = s->gpuPool && s->scanoutPhys != 0 ? (uint8_t *)topaz_gpu_pool_cached(s->scanoutPhys) : NULL;
+ 		uint64_t len = s->memory != NULL ? s->memory->getLength() : 0;
+ 		const uint8_t *a = lv_cam_rec + 0x64 + 16 * i, *b = lv_cam_rec + 0xc4 + 16 * i;
++		lv_shot_src = s;
+ 		if (c != NULL && len > s->offset && len < (1ull << 31)) {
+ 			sweet_dcache_flush((vm_offset_t)c, (unsigned)len);
+ 			if (pass == 0) {
+@@ -2171,6 +2173,7 @@ sweet_fb_shot_compose(uint32_t *w, uint32_t *h, uint32_t *stride)
+ 				    (int32_t)get32(b, 0), (int32_t)get32(b, 4), (int32_t)get32(b, 8), (int32_t)get32(b, 12), true);
+ 			}
+ 		}
++		lv_shot_src = NULL;
+ 		s->release();
+ 	}
+ 	sweet_dcache_flush((vm_offset_t)dst, (unsigned)sz);
+@@ -4195,5 +4198,5 @@ lv_fb_holds(SweetSurface *s)
+ 		r |= (fb->fPendHold[i] == s ? 1 : 0) | (fb->fShowHold[i] == s ? 2 : 0) | (fb->fRetireHold[i] == s ? 4 : 0);
+ 	}
+ 	IOLockUnlock(fb->fLock);
+-	return r;
++	return r | (lv_shot_src == s ? 2 : 0);          /* (mk_m2sring.py) */
+ }
+-- 
+2.53.0
+

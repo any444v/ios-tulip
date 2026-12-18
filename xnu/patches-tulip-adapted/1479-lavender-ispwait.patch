@@ -1,0 +1,98 @@
+From 07d2ad2fdddf2ed103ab2be2ec0bcf560127c0a3 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Thu, 17 Dec 2026 00:33:16 +0000
+Subject: [PATCH] lavender: the camera thread sleeps while the other bands
+ finish
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ iokit/Kernel/arm/LavenderIsp.cpp | 40 +++++++++++++++++++++++++-------
+ 1 file changed, 32 insertions(+), 8 deletions(-)
+
+diff --git a/iokit/Kernel/arm/LavenderIsp.cpp b/iokit/Kernel/arm/LavenderIsp.cpp
+index 4a361c3..20f3fa0 100644
+--- a/iokit/Kernel/arm/LavenderIsp.cpp
++++ b/iokit/Kernel/arm/LavenderIsp.cpp
+@@ -622,6 +622,7 @@ static uint32_t s_cam_bands = 1, s_band_threads;       /* (mk_ispgoldsilver.py)
+ static uint32_t s_cam_gold = ISP_NGOLD;         /* lavender (mk_ispgoldsilver.py): bands 0 .. s_cam_gold - 1 on Gold */
+ static volatile uint32_t s_job_gen;
+ static volatile SInt32 s_job_done;
++static uint32_t s_band_us[ISP_NBAND];           /* lavender (mk_ispwait.py): each band's time in the last frame */
+ static IOLock *s_band_lock;
+ static uint8_t s_lut[3][1024];
+ static uint32_t s_colb[4096];
+@@ -830,6 +831,17 @@ isp_band(unsigned k)
+ 	s_band_out[k].nn = nn;
+ }
+ 
++/* lavender (mk_ispwait.py) */
++static void
++isp_band_timed(unsigned k)
++{
++	uint64_t ns;
++	const uint64_t t0 = mach_absolute_time();
++	isp_band(k);
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	s_band_us[k] = (uint32_t)(ns / 1000);
++}
++
+ static void
+ isp_band_worker(void *arg, wait_result_t)
+ {
+@@ -848,11 +860,13 @@ isp_band_worker(void *arg, wait_result_t)
+ 		IOLockUnlock(s_band_lock);
+ 		OSMemoryBarrier();
+ 		if (k < s_job.bands) {
+-			isp_band(k);
++			isp_band_timed(k);
+ 		}
+ 		OSMemoryBarrier();
+-		OSIncrementAtomic(&s_job_done);
+ 		IOLockLock(s_band_lock);
++		if ((uint32_t)OSIncrementAtomic(&s_job_done) + 1 >= s_band_threads) {    /* (mk_ispwait.py) the last one */
++			IOLockWakeup(s_band_lock, (void *)&s_job_done, true);
++		}
+ 	}
+ }
+ 
+@@ -1060,14 +1074,22 @@ isp_fill_camera(SweetSurface *s)
+ 		IOLockWakeup(s_band_lock, (void *)&s_job_gen, false);
+ 		IOLockUnlock(s_band_lock);
+ 	}
+-	isp_band(0);
+-	for (uint32_t i = 0; workers != 0 && (uint32_t)s_job_done < workers; i++) {
+-		if (i > 40000) {                /* 200 ms: the band threads are stuck; this thread alone from now on */
+-			LOG("camera: the band threads did not finish (%d of %u): one band from now on", (int)s_job_done, workers);
++	isp_band_timed(0);
++	if (workers != 0) {                     /* lavender (mk_ispwait.py): asleep until the last band wakes us */
++		AbsoluteTime end;
++		clock_interval_to_deadline(200, kMillisecondScale, &end);
++		IOLockLock(s_band_lock);
++		while ((uint32_t)s_job_done < workers) {
++			if (IOLockSleepDeadline(s_band_lock, (void *)&s_job_done, end, THREAD_UNINT) == THREAD_TIMED_OUT) {
++				break;
++			}
++		}
++		const uint32_t done = (uint32_t)s_job_done;
++		IOLockUnlock(s_band_lock);
++		if (done < workers) {           /* the band threads are stuck; this thread alone from now on */
++			LOG("camera: the band threads did not finish (%u of %u): one band from now on", done, workers);
+ 			s_band_threads = 0;
+-			break;
+ 		}
+-		delay(5);
+ 	}
+ 	OSMemoryBarrier();
+ 	uint64_t ysum = 0, asum = 0, asumY = 0, an = 0, gsum = 0, gn = 0;
+@@ -1130,6 +1152,8 @@ isp_fill_camera(SweetSurface *s)
+ 		const uint8_t *mid = raw + (uint64_t)(rh / 2) * rs + rs / 2;
+ 		const uint8_t *ym = va + yp->offset + (uint64_t)(H / 2) * yp->bytesPerRow + W / 2;
+ 		const uint8_t *cm = va + cp->offset + (uint64_t)(H / 4) * cp->bytesPerRow + (W / 2 & ~1u);
++		LOG("camera bands: %u %u %u %u %u us", s_band_us[0], s_band_us[1], s_band_us[2], s_band_us[3],
++		    s_band_us[4]);          /* (mk_ispwait.py) */
+ 		LOG("camera frame %u: raw %u (%ux%u) -> %ux%u %s in %llu us (%u bands%s), luma %llu, linear %u/16; raw mid %02x %02x %02x "
+ 		    "%02x %02x, digital gain %u/256, out mid Y %u Cb %u Cr %u (planes %ux%u bpr %u, %ux%u bpr %u)", n, seq, rw, rh, W, H,
+ 		    full ? "420f" : "420v", ns / 1000, s_job.bands, s_job.neon ? ", NEON" : "", ysum / ((uint64_t)W * H), s_cam_lin16, mid[0], mid[1], mid[2],
+-- 
+2.53.0
+

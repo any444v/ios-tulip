@@ -1,0 +1,95 @@
+From d7744f7042cf65d5e9f6f0eaef73681486257787 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Thu, 17 Dec 2026 20:31:49 +0000
+Subject: [PATCH] lavender: lv:vmmap lists a process IOKit mappings
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bsd/dev/sweet_usb.c | 20 ++++++++++++++++++++
+ osfmk/vm/vm_map.c   | 32 ++++++++++++++++++++++++++++++++
+ 2 files changed, 52 insertions(+)
+
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 35531ae..b9bc848 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -91,6 +91,22 @@ lv_kill_one(proc_t p, void *arg)
+ 	return PROC_RETURNED;
+ }
+ 
++/* lavender (mk_lvvmmap.py): lv:vmmap NAME - the IOKit mappings of every process of that name */
++extern void lv_vmmap_iokit(vm_map_t map, const char *name);
++extern vm_map_t get_task_map(task_t);
++static int
++lv_vmmap_one(proc_t p, void *arg)
++{
++	const char *name = arg;
++	char comm[MAXCOMLEN + 1];
++
++	proc_name(proc_pid(p), comm, sizeof(comm));
++	if (proc_pid(p) > 1 && strncmp(comm, name, MAXCOMLEN) == 0 && proc_task(p) != NULL) {
++		lv_vmmap_iokit(get_task_map(proc_task(p)), comm);
++	}
++	return PROC_RETURNED;
++}
++
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ extern uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
+@@ -1576,6 +1592,10 @@ ud_rx_done(void)
+ 		char name[MAXCOMLEN + 1];
+ 		strlcpy(name, cmd + 8, sizeof(name));
+ 		proc_iterate(PROC_ALLPROCLIST, lv_kill_one, name, NULL, NULL);     /* (mk_lvkill.py) */
++	} else if (strncmp(cmd, "lv:vmmap ", 9) == 0 && cmd[9] != 0) {
++		char name[MAXCOMLEN + 1];
++		strlcpy(name, cmd + 9, sizeof(name));
++		proc_iterate(PROC_ALLPROCLIST, lv_vmmap_one, name, NULL, NULL);    /* (mk_lvvmmap.py) */
+ 	} else if (strncmp(cmd, "lv:hold ", 8) == 0) {
+ 		ud_hold(cmd + 8);
+ 	} else if (strcmp(cmd, "lv:power") == 0) {
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+index d754369..841a052 100644
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -20831,6 +20831,38 @@ vm_map_cs_enforcement_set(
+  * phys_footprint is a composite limit consisting of iokit + physmem, so we need to
+  * bump both counters.
+  */
++/* lavender (mk_lvvmmap.py): the map's IOKit mappings (lv:vmmap) */
++void lv_vmmap_iokit(vm_map_t map, const char *name);
++void
++lv_vmmap_iokit(vm_map_t map, const char *name)
++{
++	vm_map_entry_t e;
++	uint64_t sum = 0, n = 0, small = 0, nsmall = 0;
++	vm_map_lock_read(map);
++	for (e = vm_map_first_entry(map); e != vm_map_to_entry(map); e = e->vme_next) {
++		if (!e->iokit_acct || e->is_sub_map) {
++			continue;
++		}
++		const vm_object_t o = VME_OBJECT(e);
++		const uint64_t sz = e->vme_end - e->vme_start;
++		sum += sz;
++		n++;
++		/* small ones counted by size; from 256 KB each on a line with its first page's physical address */
++		if (sz < 256 * 1024) {
++			small += sz;
++			nsmall++;
++			continue;
++		}
++		const ppnum_t pn = pmap_find_phys(map->pmap, e->vme_start);
++		printf("LV VMMAP %s: 0x%llx %llu KB tag %u object %p size %llu KB resident %u pa 0x%llx%s%s\n", name,
++		    (uint64_t)e->vme_start, sz >> 10, VME_ALIAS(e), o, o ? (uint64_t)o->vo_size >> 10 : 0,
++		    o ? o->resident_page_count : 0, (uint64_t)ptoa(pn), o && o->phys_contiguous ? " contiguous" : "",
++		    o && o->private ? " private" : "");
++	}
++	vm_map_unlock_read(map);
++	printf("LV VMMAP %s: %llu IOKit mappings, %llu KB (%llu under 256 KB: %llu KB)\n", name, n, sum >> 10, nsmall, small >> 10);
++}
++
+ void
+ vm_map_iokit_mapped_region(vm_map_t map, vm_size_t bytes)
+ {
+-- 
+2.53.0
+

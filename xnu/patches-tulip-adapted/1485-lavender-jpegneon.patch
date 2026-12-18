@@ -1,0 +1,371 @@
+From e58b655b3a539d26326dcfe377f842166a5dd4c5 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Thu, 17 Dec 2026 05:47:19 +0000
+Subject: [PATCH] lavender: JPEG blocks with NEON
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ iokit/Kernel/arm/LavenderJpeg.cpp   |  23 ++-
+ iokit/Kernel/arm/LavenderJpegNeon.h | 272 ++++++++++++++++++++++++++++
+ iokit/Kernel/arm/LavenderNeon.cpp   |  11 ++
+ 3 files changed, 305 insertions(+), 1 deletion(-)
+ create mode 100644 iokit/Kernel/arm/LavenderJpegNeon.h
+
+diff --git a/iokit/Kernel/arm/LavenderJpeg.cpp b/iokit/Kernel/arm/LavenderJpeg.cpp
+index de3cecc..e1bdf00 100644
+--- a/iokit/Kernel/arm/LavenderJpeg.cpp
++++ b/iokit/Kernel/arm/LavenderJpeg.cpp
+@@ -452,6 +452,16 @@ lvj_wide(int v, int video, int chroma)
+ #define LVJ_TAIL        2u      /* the last bits and EOI written */
+ #define LVJ_RST         4u      /* restart interval of one MCU row (DRI in the head, RSTn after each row) */
+ 
++/* lavender (mk_jpegneon.py): LavenderNeon.cpp; struct lvj_out and lvj_ntab are the same there */
++struct lvj_ntab {
++	const uint16_t *dcc, *acc;
++	const uint8_t *dcs, *acs;
++	const uint32_t *r;
++};
++extern "C" uint32_t lv_jpgn_row(struct lvj_out *o, const uint8_t *y, uint32_t ybpr, const uint8_t *c, uint32_t cbpr, uint32_t mcus,
++    const struct lvj_ntab *tl, const struct lvj_ntab *tc, int32_t *pred);
++static uint32_t s_jpeg_neon = 1;        /* lv_jpeg_neon */
++
+ /* the MCU rows of the part (cx, cy, w, h) in this subsampling */
+ static uint32_t
+ lvj_mcu_rows(uint32_t h, uint32_t sub)
+@@ -542,7 +552,17 @@ lvj_encode(struct lvj_out *o, const struct lvj_src *s, uint32_t cx, uint32_t cy,
+ 		if (parts & LVJ_RST) {
+ 			pred[0] = pred[1] = pred[2] = 0;                        /* each row is a restart interval */
+ 		}
+-		for (uint32_t mx = 0; mx < w; mx += mw) {
++		uint32_t mx0 = 0;
++		if (s_jpeg_neon && sub == 0 && nc == 3 && !s->video && xs == 1 && ys == 1 && ((cx | cy) & 1) == 0 && cx < s->w &&
++		    my + mh <= h && cy + my + mh <= s->h) {
++			/* (mk_jpegneon.py) the whole MCUs of the row */
++			const struct lvj_ntab tl = { lvj_dcl_code, lvj_acl_code, lvj_dcl_size, lvj_acl_size, qrl.r };
++			const struct lvj_ntab tc = { lvj_dcc_code, lvj_acc_code, lvj_dcc_size, lvj_acc_size, qrc.r };
++			const uint32_t ww = w < s->w - cx ? w : s->w - cx;
++			mx0 = mw * lv_jpgn_row(o, s->y + (uint64_t)(cy + my) * s->ybpr + cx, s->ybpr,
++			    s->c + (uint64_t)((cy + my) >> 1) * s->cbpr + cx, s->cbpr, ww / mw, &tl, &tc, pred);
++		}
++		for (uint32_t mx = mx0; mx < w; mx += mw) {
+ 			/* an MCU wholly inside the part and the source, full range: rows copied, no clamps */
+ 			bool inner = !s->video && mx + mw <= w && my + mh <= h && cx + mx + mw <= s->w && cy + my + mh <= s->h;
+ 			for (uint32_t by = 0; by < vs; by++) {          /* luma blocks */
+@@ -1513,6 +1533,7 @@ lv_jpeg_start(void)
+ 		return;
+ 	}
+ 	PE_parse_boot_argn("lv_jpeg_log", &s_jpeg_log, sizeof(s_jpeg_log));
++	PE_parse_boot_argn("lv_jpeg_neon", &s_jpeg_neon, sizeof(s_jpeg_neon));
+ 	s_jpeg_lock = IOLockAlloc();
+ 	/* (mk_jpegpar.py) the strip workers, a buffer each */
+ 	PE_parse_boot_argn("lv_jpeg_par", &s_jpar, sizeof(s_jpar));
+diff --git a/iokit/Kernel/arm/LavenderJpegNeon.h b/iokit/Kernel/arm/LavenderJpegNeon.h
+new file mode 100644
+index 0000000..68beeb2
+--- /dev/null
++++ b/iokit/Kernel/arm/LavenderJpegNeon.h
+@@ -0,0 +1,272 @@
++/*
++ * lavender (mk_jpegneon.py): baseline JPEG blocks with NEON, 4:2:0 full range, bit for bit what lvj_fdct, lvj_block
++ * and lvj_put of LavenderJpeg.cpp write. No kernel headers: also built by tests/jpegneon.cpp.
++ */
++#pragma once
++#include <arm_neon.h>
++#include <stdint.h>
++#include <string.h>
++
++struct lvj_out {                /* the same as in LavenderJpeg.cpp */
++	uint8_t *p;
++	uint32_t n, cap;
++	uint64_t acc;
++	uint32_t bits;
++	int over;
++};
++
++struct lvj_ntab {               /* the Huffman codes of one component kind and its reciprocals 2^24 / 8q */
++	const uint16_t *dcc, *acc;
++	const uint8_t *dcs, *acs;
++	const uint32_t *r;
++};
++
++#define JPGN_MCU_MAX    2600u   /* bytes an MCU can take at most: 6 blocks of 64 coefficients, 26 bits, all stuffed */
++
++static const uint8_t jpgn_zz[64] = {
++	0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
++	12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
++	35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
++	58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63
++};
++
++struct jpgn_q {
++	uint16_t lo[64], hi[64];
++};
++
++struct jpgn_bw {
++	uint8_t *p;
++	uint64_t acc;
++	uint32_t bits;
++};
++
++static inline void
++jpgn_put(struct jpgn_bw *b, uint32_t code, uint32_t size)
++{
++	b->acc = (b->acc << size) | code;
++	b->bits += size;
++	if (b->bits < 32) {
++		return;
++	}
++	const uint32_t w = (uint32_t)(b->acc >> (b->bits - 32)), nw = ~w;
++	if ((((nw - 0x01010101u) & ~nw) & 0x80808080u) == 0) {
++		const uint32_t be = __builtin_bswap32(w);
++		memcpy(b->p, &be, 4);
++		b->p += 4;
++		b->bits -= 32;
++	} else {
++		while (b->bits >= 8) {
++			const uint8_t v = (uint8_t)(b->acc >> (b->bits - 8));
++			*b->p++ = v;
++			if (v == 0xff) {
++				*b->p++ = 0;
++			}
++			b->bits -= 8;
++		}
++	}
++	b->acc &= (1ull << b->bits) - 1;
++}
++
++static inline void
++jpgn_transpose(int16x8_t *r)
++{
++	const int16x8_t a0 = vtrn1q_s16(r[0], r[1]), a1 = vtrn2q_s16(r[0], r[1]), a2 = vtrn1q_s16(r[2], r[3]), a3 = vtrn2q_s16(r[2], r[3]);
++	const int16x8_t a4 = vtrn1q_s16(r[4], r[5]), a5 = vtrn2q_s16(r[4], r[5]), a6 = vtrn1q_s16(r[6], r[7]), a7 = vtrn2q_s16(r[6], r[7]);
++#define S32(v) vreinterpretq_s32_s16(v)
++#define S64(v) vreinterpretq_s64_s32(v)
++#define S16(v) vreinterpretq_s16_s64(v)
++	const int32x4_t b0 = vtrn1q_s32(S32(a0), S32(a2)), b2 = vtrn2q_s32(S32(a0), S32(a2));
++	const int32x4_t b1 = vtrn1q_s32(S32(a1), S32(a3)), b3 = vtrn2q_s32(S32(a1), S32(a3));
++	const int32x4_t b4 = vtrn1q_s32(S32(a4), S32(a6)), b6 = vtrn2q_s32(S32(a4), S32(a6));
++	const int32x4_t b5 = vtrn1q_s32(S32(a5), S32(a7)), b7 = vtrn2q_s32(S32(a5), S32(a7));
++	r[0] = S16(vtrn1q_s64(S64(b0), S64(b4)));
++	r[4] = S16(vtrn2q_s64(S64(b0), S64(b4)));
++	r[1] = S16(vtrn1q_s64(S64(b1), S64(b5)));
++	r[5] = S16(vtrn2q_s64(S64(b1), S64(b5)));
++	r[2] = S16(vtrn1q_s64(S64(b2), S64(b6)));
++	r[6] = S16(vtrn2q_s64(S64(b2), S64(b6)));
++	r[3] = S16(vtrn1q_s64(S64(b3), S64(b7)));
++	r[7] = S16(vtrn2q_s64(S64(b3), S64(b7)));
++#undef S32
++#undef S64
++#undef S16
++}
++
++/* lvj_llm down the columns: its products put together per input (13-bit constants). sh: the products' shift */
++template<int sh, int pre>
++static inline void
++jpgn_llm(int16x8_t *d)
++{
++	const int16x8_t t0 = vaddq_s16(d[0], d[7]), t7 = vsubq_s16(d[0], d[7]), t1 = vaddq_s16(d[1], d[6]), t6 = vsubq_s16(d[1], d[6]);
++	const int16x8_t t2 = vaddq_s16(d[2], d[5]), t5 = vsubq_s16(d[2], d[5]), t3 = vaddq_s16(d[3], d[4]), t4 = vsubq_s16(d[3], d[4]);
++	const int16x8_t t10 = vaddq_s16(t0, t3), t13 = vsubq_s16(t0, t3), t11 = vaddq_s16(t1, t2), t12 = vsubq_s16(t1, t2);
++	if (pre > 0) {
++		d[0] = vshlq_n_s16(vaddq_s16(t10, t11), 2);
++		d[4] = vshlq_n_s16(vsubq_s16(t10, t11), 2);
++	} else {
++		d[0] = vrshrq_n_s16(vaddq_s16(t10, t11), 2);
++		d[4] = vrshrq_n_s16(vsubq_s16(t10, t11), 2);
++	}
++#define L(v) vget_low_s16(v)
++#define H(v) vget_high_s16(v)
++#define OUT(lo, hi) vcombine_s16(vrshrn_n_s32(lo, sh), vrshrn_n_s32(hi, sh))
++	d[2] = OUT(vmlal_n_s16(vmull_n_s16(L(t12), 4433), L(t13), 10703), vmlal_n_s16(vmull_n_s16(H(t12), 4433), H(t13), 10703));
++	d[6] = OUT(vmlal_n_s16(vmull_n_s16(L(t12), -10704), L(t13), 4433), vmlal_n_s16(vmull_n_s16(H(t12), -10704), H(t13), 4433));
++	const int16x8_t z3 = vaddq_s16(t4, t6), z4 = vaddq_s16(t5, t7);
++	const int32x4_t z3l = vmlal_n_s16(vmull_n_s16(L(z3), -6436), L(z4), 9633), z3h = vmlal_n_s16(vmull_n_s16(H(z3), -6436), H(z4), 9633);
++	const int32x4_t z4l = vmlal_n_s16(vmull_n_s16(L(z4), 6437), L(z3), 9633), z4h = vmlal_n_s16(vmull_n_s16(H(z4), 6437), H(z3), 9633);
++	d[7] = OUT(vmlal_n_s16(vmlal_n_s16(z3l, L(t4), -4927), L(t7), -7373), vmlal_n_s16(vmlal_n_s16(z3h, H(t4), -4927), H(t7), -7373));
++	d[5] = OUT(vmlal_n_s16(vmlal_n_s16(z4l, L(t5), -4176), L(t6), -20995), vmlal_n_s16(vmlal_n_s16(z4h, H(t5), -4176), H(t6), -20995));
++	d[3] = OUT(vmlal_n_s16(vmlal_n_s16(z3l, L(t6), 4177), L(t5), -20995), vmlal_n_s16(vmlal_n_s16(z3h, H(t6), 4177), H(t5), -20995));
++	d[1] = OUT(vmlal_n_s16(vmlal_n_s16(z4l, L(t7), 4926), L(t4), -7373), vmlal_n_s16(vmlal_n_s16(z4h, H(t7), 4926), H(t4), -7373));
++#undef L
++#undef H
++#undef OUT
++}
++
++/* the block's rows of samples less 128 -> quantised coefficients: magnitude and sign (all ones: negative) */
++static inline void
++jpgn_fdct(int16x8_t *r, const struct jpgn_q *q, uint16x8_t *mag, int16x8_t *neg)
++{
++	jpgn_transpose(r);
++	jpgn_llm<11, 2>(r);
++	jpgn_transpose(r);
++	jpgn_llm<15, -2>(r);
++	const uint32x4_t half = vdupq_n_u32(1u << 23);
++	for (int i = 0; i < 8; i++) {
++		/* (m * r + 2^23) >> 24 with r = hi * 2^16 + lo */
++		const uint16x8_t m = vreinterpretq_u16_s16(vabsq_s16(r[i])), lo = vld1q_u16(q->lo + 8 * i), hi = vld1q_u16(q->hi + 8 * i);
++		uint32x4_t a = vmull_u16(vget_low_u16(m), vget_low_u16(hi)), b = vmull_high_u16(m, hi);
++		a = vsraq_n_u32(a, vmlal_u16(half, vget_low_u16(m), vget_low_u16(lo)), 16);
++		b = vsraq_n_u32(b, vmlal_high_u16(half, m, lo), 16);
++		mag[i] = vshrn_high_n_u32(vshrn_n_u32(a, 8), b, 8);
++		neg[i] = vshrq_n_s16(r[i], 15);
++	}
++}
++
++static inline void
++jpgn_block(struct jpgn_bw *bw, const uint16x8_t *mag, const int16x8_t *neg, const uint8x16_t (*zt)[2], const struct lvj_ntab *t,
++    int32_t *pred)
++{
++	uint8_t nb[64];                 /* zigzag order: the size of each coefficient and its bits */
++	uint16_t val[64];
++	uint8x16x4_t s0, s1;
++	uint16x8_t v[8], n[8], z[8];
++	/* bits of a negative value: its magnitude's, inverted. Before the reordering: one table pass */
++	const uint16x8_t ones = vdupq_n_u16(0xffff), w16 = vdupq_n_u16(16);
++	for (int i = 0; i < 8; i++) {
++		const uint16x8_t cl = vclzq_u16(mag[i]);
++		const uint16x8_t mask = vshlq_u16(ones, vnegq_s16(vreinterpretq_s16_u16(cl)));
++		v[i] = veorq_u16(mag[i], vandq_u16(mask, vreinterpretq_u16_s16(neg[i])));
++		n[i] = vsubq_u16(w16, cl);
++	}
++	for (int i = 0; i < 4; i++) {
++		s0.val[i] = vreinterpretq_u8_u16(v[i]);
++		s1.val[i] = vreinterpretq_u8_u16(v[i + 4]);
++	}
++	for (int i = 0; i < 8; i++) {
++		z[i] = vreinterpretq_u16_u8(vqtbx4q_u8(vqtbl4q_u8(s0, zt[i][0]), s1, zt[i][1]));
++		vst1q_u16(val + 8 * i, z[i]);
++	}
++	/* the sizes fit bytes: the rows as two 64-byte halves in one table */
++	uint8x16x4_t nt;
++	for (int i = 0; i < 4; i++) {
++		nt.val[i] = vcombine_u8(vmovn_u16(n[2 * i]), vmovn_u16(n[2 * i + 1]));
++	}
++	static const uint8_t wt[16] = { 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128 };
++	const uint8x16_t bit = vld1q_u8(wt);
++	uint8x16_t nz[4];
++	for (int i = 0; i < 4; i++) {
++		const uint8x16_t x = vqtbl4q_u8(nt, vld1q_u8(jpgn_zz + 16 * i));
++		vst1q_u8(nb + 16 * i, x);
++		nz[i] = vandq_u8(vtstq_u8(x, x), bit);
++	}
++	const uint8x16_t p0 = vpaddq_u8(vpaddq_u8(nz[0], nz[1]), vpaddq_u8(nz[2], nz[3]));
++	uint64_t m = vgetq_lane_u64(vreinterpretq_u64_u8(vpaddq_u8(p0, p0)), 0) & ~1ull;
++
++	struct jpgn_bw b = *bw;
++	const int32_t dc = vgetq_lane_s16(neg[0], 0) ? -(int32_t)vgetq_lane_u16(mag[0], 0) : (int32_t)vgetq_lane_u16(mag[0], 0);
++	const int32_t diff = dc - *pred;
++	*pred = dc;
++	const uint32_t ad = (uint32_t)(diff < 0 ? -diff : diff), dn = ad ? 32 - (uint32_t)__builtin_clz(ad) : 0;
++	jpgn_put(&b, ((uint32_t)t->dcc[dn] << dn) | ((uint32_t)(diff < 0 ? diff - 1 : diff) & ((1u << dn) - 1)), t->dcs[dn] + dn);
++	uint32_t last = 0;
++	while (m != 0) {
++		const uint32_t k = (uint32_t)__builtin_ctzll(m);
++		uint32_t run = k - last - 1;
++		m &= m - 1;
++		last = k;
++		while (run > 15) {
++			jpgn_put(&b, t->acc[0xf0], t->acs[0xf0]);
++			run -= 16;
++		}
++		const uint32_t sz = nb[k], sym = (run << 4) | sz;
++		jpgn_put(&b, ((uint32_t)t->acc[sym] << sz) | val[k], t->acs[sym] + sz);
++	}
++	if (last != 63) {
++		jpgn_put(&b, t->acc[0], t->acs[0]);
++	}
++	*bw = b;
++}
++
++/*
++ * mcus 16x16 units side by side, from y (luma) and c (Cb Cr pairs) on; all their samples exist. Returns how many were
++ * written: fewer when the room runs out (the caller goes on one sample at a time).
++ */
++static inline uint32_t
++jpgn_row(struct lvj_out *o, const uint8_t *y, uint32_t ybpr, const uint8_t *c, uint32_t cbpr, uint32_t mcus,
++    const struct lvj_ntab *tl, const struct lvj_ntab *tc, int32_t *pred)
++{
++	if (o->over || o->n > o->cap) {
++		return 0;
++	}
++	struct jpgn_q ql, qc;
++	for (int i = 0; i < 64; i++) {
++		ql.lo[i] = (uint16_t)tl->r[i];
++		ql.hi[i] = (uint16_t)(tl->r[i] >> 16);
++		qc.lo[i] = (uint16_t)tc->r[i];
++		qc.hi[i] = (uint16_t)(tc->r[i] >> 16);
++	}
++	uint8x16_t zt[8][2];            /* byte indexes of the zigzag order in rows 0-3 and 4-7 */
++	for (int i = 0; i < 8; i++) {
++		uint8_t a[16];
++		for (int k = 0; k < 8; k++) {
++			a[2 * k] = (uint8_t)(2 * jpgn_zz[8 * i + k]);
++			a[2 * k + 1] = (uint8_t)(a[2 * k] + 1);
++		}
++		zt[i][0] = vld1q_u8(a);
++		zt[i][1] = vsubq_u8(zt[i][0], vdupq_n_u8(64));
++	}
++	struct jpgn_bw b = { o->p + o->n, o->acc, o->bits };
++	const uint8x8_t mid = vdup_n_u8(128);
++	int16x8_t r[8], neg[8];
++	uint16x8_t mag[8];
++	uint32_t i;
++	for (i = 0; i < mcus; i++, y += 16, c += 16) {
++		if (o->cap - (uint32_t)(b.p - o->p) < JPGN_MCU_MAX) {
++			break;
++		}
++		for (int k = 0; k < 4; k++) {
++			const uint8_t *s = y + (k >> 1) * 8 * (size_t)ybpr + (k & 1) * 8;
++			for (int j = 0; j < 8; j++) {
++				r[j] = vreinterpretq_s16_u16(vsubl_u8(vld1_u8(s + (size_t)j * ybpr), mid));
++			}
++			jpgn_fdct(r, &ql, mag, neg);
++			jpgn_block(&b, mag, neg, zt, tl, &pred[0]);
++		}
++		int16x8_t v[8];
++		for (int j = 0; j < 8; j++) {
++			const uint8x8x2_t p = vld2_u8(c + (size_t)j * cbpr);
++			r[j] = vreinterpretq_s16_u16(vsubl_u8(p.val[0], mid));
++			v[j] = vreinterpretq_s16_u16(vsubl_u8(p.val[1], mid));
++		}
++		jpgn_fdct(r, &qc, mag, neg);
++		jpgn_block(&b, mag, neg, zt, tc, &pred[1]);
++		jpgn_fdct(v, &qc, mag, neg);
++		jpgn_block(&b, mag, neg, zt, tc, &pred[2]);
++	}
++	o->n = (uint32_t)(b.p - o->p);
++	o->acc = b.acc;
++	o->bits = b.bits;
++	return i;
++}
+diff --git a/iokit/Kernel/arm/LavenderNeon.cpp b/iokit/Kernel/arm/LavenderNeon.cpp
+index 71363b0..48e881d 100644
+--- a/iokit/Kernel/arm/LavenderNeon.cpp
++++ b/iokit/Kernel/arm/LavenderNeon.cpp
+@@ -5,6 +5,7 @@
+ #include "LavenderM2Neon.h"
+ #include "LavenderIspNeon.h"     /* lavender (mk_ispneon.py) */
+ #include "LavenderScaleNeon.h"   /* lavender (mk_m2szoom.py) */
++#include "LavenderJpegNeon.h"    /* lavender (mk_jpegneon.py) */
+ 
+ /* lavender (mk_ispneon.py): one frame at a time, a scratch for every band */
+ static struct ispn_job s_ispn;
+@@ -88,6 +89,16 @@ lv_neon_rev(uint8_t *d, const uint8_t *s, uint32_t n, bool pairs)
+ 		vst1q_u8(d + n - 16 - x, vextq_u8(r, r, 8));
+ 	}
+ }
++uint32_t lv_jpgn_row(struct lvj_out *o, const uint8_t *y, uint32_t ybpr, const uint8_t *c, uint32_t cbpr, uint32_t mcus,
++    const struct lvj_ntab *tl, const struct lvj_ntab *tc, int32_t *pred);
++
++uint32_t
++lv_jpgn_row(struct lvj_out *o, const uint8_t *y, uint32_t ybpr, const uint8_t *c, uint32_t cbpr, uint32_t mcus,
++    const struct lvj_ntab *tl, const struct lvj_ntab *tc, int32_t *pred)
++{
++	return jpgn_row(o, y, ybpr, c, cbpr, mcus, tl, tc, pred);
++}
++
+ uint32_t lv_neon_row_pack10(uint32_t *dst, const uint8_t *src, uint32_t n, bool full);
+ uint32_t lv_neon_row_p3(uint8_t *y0, uint8_t *y1, uint8_t *c, uint32_t w, int ka, int kb, int lo, int hi);
+ 
+-- 
+2.53.0
+

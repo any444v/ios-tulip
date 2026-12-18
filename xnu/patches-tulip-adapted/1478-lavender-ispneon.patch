@@ -1,0 +1,664 @@
+From 387371bfbb69a4048f5c6b14475b487eef7363b1 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Thu, 17 Dec 2026 00:32:12 +0000
+Subject: [PATCH] lavender: the camera frame's conversion with NEON and a real
+ demosaic
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ iokit/Kernel/arm/LavenderIsp.cpp   |  57 +++-
+ iokit/Kernel/arm/LavenderIspNeon.h | 451 +++++++++++++++++++++++++++++
+ iokit/Kernel/arm/LavenderNeon.cpp  |  63 ++++
+ 3 files changed, 569 insertions(+), 2 deletions(-)
+ create mode 100644 iokit/Kernel/arm/LavenderIspNeon.h
+
+diff --git a/iokit/Kernel/arm/LavenderIsp.cpp b/iokit/Kernel/arm/LavenderIsp.cpp
+index a731a94..4a361c3 100644
+--- a/iokit/Kernel/arm/LavenderIsp.cpp
++++ b/iokit/Kernel/arm/LavenderIsp.cpp
+@@ -606,6 +606,7 @@ static struct {
+ 	uint32_t rw, rh, rs, W, H, front, full, bands;
+ 	uint32_t ry0, rhu;                      /* lavender (mk_ispvideo.py): the raw rows used (the output's aspect) */
+ 	uint32_t ax0, ax1, ay0, ay1;            /* (mk_afios.py) the AF window in output pixels */
++	bool neon;                              /* lavender (mk_ispneon.py): LavenderNeon.cpp does this frame */
+ 	uint8_t *va2;                           /* lavender (mk_ispdual.py): a second image of the same size and format */
+ 	const struct sweet_surface_plane *yp2, *cp2;
+ } s_job;
+@@ -625,6 +626,14 @@ static IOLock *s_band_lock;
+ static uint8_t s_lut[3][1024];
+ static uint32_t s_colb[4096];
+ 
++/* lavender (mk_ispneon.py), LavenderNeon.cpp */
++typedef void (*ispn_out)(void *ctx, uint32_t y, const uint8_t *yo, const uint8_t *co);
++extern "C" bool lv_ispn_begin(const uint8_t *raw, const uint32_t *geo, const uint32_t *gain, const uint32_t *af, uint32_t awr,
++    uint32_t awb, bool front, bool full, bool m709);
++extern "C" void lv_ispn_band(unsigned k, uint32_t y0, uint32_t y1, uint64_t *st, ispn_out out, void *ctx);
++extern "C" void lv_neon_rev(uint8_t *d, const uint8_t *s, uint32_t n, bool pairs);
++static uint32_t s_cam_neon = 1;         /* lv_cam_neon=0: the scalar conversion */
++
+ /* lavender (mk_frontrot.py): the front camera's rows written turned by 180 degrees (lv_cam_front_rot) */
+ static uint32_t s_front_rot = 1;
+ 
+@@ -640,6 +649,13 @@ isp_row_out(uint8_t *va, const struct sweet_surface_plane *yp, const struct swee
+ 		return;
+ 	}
+ 	uint8_t *yd = va + yp->offset + (uint64_t)(H - 1 - y) * yp->bytesPerRow;
++	if (s_job.neon && (W & 15) == 0) {      /* (mk_ispneon.py) */
++		lv_neon_rev(yd, yo, W, false);
++		if ((y & 1) == 0) {
++			lv_neon_rev(va + cp->offset + (uint64_t)((H - 1 - y) / 2) * cp->bytesPerRow, co, W, true);
++		}
++		return;
++	}
+ 	for (uint32_t x = 0; x < W; x++) {
+ 		yd[x] = yo[W - 1 - x];
+ 	}
+@@ -652,9 +668,38 @@ isp_row_out(uint8_t *va, const struct sweet_surface_plane *yp, const struct swee
+ 	}
+ }
+ 
++static void
++isp_neon_out(void *, uint32_t y, const uint8_t *yo, const uint8_t *co)
++{
++	const bool rot = s_job.front != 0 && s_front_rot != 0;
++	isp_row_out(s_job.va, s_job.yp, s_job.cp, y, s_job.W, s_job.H, yo, co, rot);
++	if (s_job.va2 != NULL) {
++		isp_row_out(s_job.va2, s_job.yp2, s_job.cp2, y, s_job.W, s_job.H, yo, co, rot);
++	}
++}
++
+ static void
+ isp_band(unsigned k)
+ {
++	if (s_job.neon) {                       /* lavender (mk_ispneon.py) */
++		uint64_t st[14];                /* struct ispn_stats */
++		lv_ispn_band(k, s_band_y[k], s_band_y[k + 1], st, isp_neon_out, NULL);
++		s_band_out[k].ysum = st[0];
++		s_band_out[k].gsum = st[1];
++		s_band_out[k].gn = st[2];
++		s_band_out[k].asum = st[3];
++		s_band_out[k].asumY = st[4];
++		s_band_out[k].an = st[5];
++		s_band_out[k].wr = st[6];
++		s_band_out[k].wg = st[7];
++		s_band_out[k].wb = st[8];
++		s_band_out[k].wn = st[9];
++		s_band_out[k].nr = st[10];
++		s_band_out[k].ng = st[11];
++		s_band_out[k].nb = st[12];
++		s_band_out[k].nn = st[13];
++		return;
++	}
+ 	static uint8_t lines[ISP_NBAND][2][8192], yrow[ISP_NBAND][4096], crow[ISP_NBAND][4096];
+ 	const uint32_t W = s_job.W, H = s_job.H, rs = s_job.rs;
+ 	const bool front = s_job.front != 0, full = s_job.full != 0;
+@@ -815,6 +860,7 @@ static void
+ isp_bands_start(void)
+ {
+ 	PE_parse_boot_argn("lv_cam_bands", &s_cam_bands, sizeof(s_cam_bands));
++	PE_parse_boot_argn("lv_cam_neon", &s_cam_neon, sizeof(s_cam_neon));     /* (mk_ispneon.py) */
+ 	PE_parse_boot_argn("lv_isp_709", &s_isp_709, sizeof(s_isp_709));        /* (mk_isp709.py) */
+ 	s_cam_bands = s_cam_bands < 1 ? 1 : s_cam_bands > ISP_NGOLD ? ISP_NGOLD : s_cam_bands;
+ 	/* lavender (mk_ispebands.py): Silver bands after the Gold ones (only with all four Gold bands) */
+@@ -998,6 +1044,13 @@ isp_fill_camera(SweetSurface *s)
+ 		s_job.ax0 = s_job.ax0 < 3 ? 3 : s_job.ax0;
+ 		s_job.ax1 = s_job.ax1 > W - 1 ? W - 1 : s_job.ax1;
+ 	}
++	{                                       /* lavender (mk_ispneon.py) */
++		const uint32_t geo[9] = { rw, rh, rs, rx0, ry0, rwu, rhu, W, H };
++		const uint32_t g3[3] = { (uint32_t)gr, (uint32_t)gg, (uint32_t)gb };
++		const uint32_t af[4] = { s_job.ax0, s_job.ax1, s_job.ay0, s_job.ay1 };
++		s_job.neon = s_cam_neon != 0 && lv_ispn_begin(raw, geo, g3, af, s_cam_wb_r, s_cam_wb_b, front != 0, full,
++		    !full && s_isp_709 != 0);
++	}
+ 	uint32_t workers = s_band_threads;
+ 	if (workers != 0) {
+ 		s_job_done = 0;
+@@ -1077,9 +1130,9 @@ isp_fill_camera(SweetSurface *s)
+ 		const uint8_t *mid = raw + (uint64_t)(rh / 2) * rs + rs / 2;
+ 		const uint8_t *ym = va + yp->offset + (uint64_t)(H / 2) * yp->bytesPerRow + W / 2;
+ 		const uint8_t *cm = va + cp->offset + (uint64_t)(H / 4) * cp->bytesPerRow + (W / 2 & ~1u);
+-		LOG("camera frame %u: raw %u (%ux%u) -> %ux%u %s in %llu ms (%u bands), luma %llu, linear %u/16; raw mid %02x %02x %02x "
++		LOG("camera frame %u: raw %u (%ux%u) -> %ux%u %s in %llu us (%u bands%s), luma %llu, linear %u/16; raw mid %02x %02x %02x "
+ 		    "%02x %02x, digital gain %u/256, out mid Y %u Cb %u Cr %u (planes %ux%u bpr %u, %ux%u bpr %u)", n, seq, rw, rh, W, H,
+-		    full ? "420f" : "420v", ns / 1000000, s_job.bands, ysum / ((uint64_t)W * H), s_cam_lin16, mid[0], mid[1], mid[2],
++		    full ? "420f" : "420v", ns / 1000, s_job.bands, s_job.neon ? ", NEON" : "", ysum / ((uint64_t)W * H), s_cam_lin16, mid[0], mid[1], mid[2],
+ 		    mid[3], mid[4], s_cam_dg, ym[0], cm[0], cm[1], yp->width, yp->height, yp->bytesPerRow, cp->width, cp->height,
+ 		    cp->bytesPerRow);
+ 		/* lavender (mk_camawb.py) */
+diff --git a/iokit/Kernel/arm/LavenderIspNeon.h b/iokit/Kernel/arm/LavenderIspNeon.h
+new file mode 100644
+index 0000000..6518a1b
+--- /dev/null
++++ b/iokit/Kernel/arm/LavenderIspNeon.h
+@@ -0,0 +1,451 @@
++/*
++ * lavender (mk_ispneon.py): the camera frame's conversion with NEON: RAW10 Bayer -> white balance, gain and gamma on
++ * the raw samples (one a pixel), bilinear demosaic of the 8-bit result at the sensor's full resolution, YCbCr, bilinear
++ * scaling to the output. A row at a time; no kernel headers here (LavenderNeon.cpp, tests/ispneon.cpp).
++ */
++#ifndef LAVENDER_ISP_NEON_H
++#define LAVENDER_ISP_NEON_H
++#include <stdint.h>
++#include <string.h>
++#include <arm_neon.h>
++
++#define ISPN_MAXW 4096                  /* raw and output width */
++#define ISPN_PAD 32                     /* samples of a row buffer before and after the row */
++
++struct ispn_h8 {                        /* eight output samples of a scaled row */
++	uint16_t base;
++	uint8_t l[8], r[8], wl[8], wr[8];       /* their left and right source samples from base, weights / 128 */
++};
++
++/* one frame's parameters; the same for all bands */
++struct ispn_job {
++	const uint8_t *raw;
++	uint32_t rw, rh, rs;                    /* raw size, bytes a line */
++	uint32_t rx0, ry0, rwu, rhu;            /* the part used */
++	uint32_t W, H;                          /* output */
++	bool front, full, m709;
++	uint32_t gain[3];                       /* R G B: digital gain x white balance, 1.0 = 65536 */
++	uint32_t ax0, ax1, ay0, ay1;            /* the AF window, output samples */
++	uint32_t awr, awb;                      /* the white balance in force / 256 (the near-grey test) */
++	/* set by ispn_prepare */
++	int16_t gm[3];
++	int gk[3];
++	uint8_t glow[64], gbase[64], gstep[64];
++	uint32_t geo[4];
++	struct ispn_h8 hy[ISPN_MAXW / 8], hc[ISPN_MAXW / 16];
++};
++
++struct ispn_stats {
++	uint64_t ysum, gsum, gn, asum, asumY, an, wr, wg, wb, wn, nr, ng, nb, nn;
++};
++
++struct ispn_scratch {
++	uint8_t u[3][ISPN_MAXW + 2 * ISPN_PAD];         /* raw lines, gamma-coded */
++	uint16_t aw[2][ISPN_MAXW + ISPN_PAD];           /* a line pair unpacked for the white balance */
++	uint8_t y[ISPN_MAXW + 2 * ISPN_PAD], cb[ISPN_MAXW / 2 + 2 * ISPN_PAD], cr[ISPN_MAXW / 2 + 2 * ISPN_PAD];
++	uint8_t hy[2][ISPN_MAXW + ISPN_PAD], hc[3][ISPN_MAXW + ISPN_PAD];
++	uint8_t yo[ISPN_MAXW + ISPN_PAD];
++	uint32_t ur[3], yr[2], cr_r[3];                 /* which raw line each buffer holds */
++};
++
++typedef void (*ispn_out)(void *ctx, uint32_t y, const uint8_t *yo, const uint8_t *co);
++
++static inline uint32_t
++ispn_sqrt(uint32_t v)
++{
++	uint32_t r = 0;
++	while ((r + 1) * (r + 1) <= v) {
++		r++;
++	}
++	return r;
++}
++
++static void
++ispn_htab(struct ispn_h8 *t, uint32_t n, uint32_t x0, uint32_t used, uint32_t last)
++{
++	for (uint32_t i = 0; i < n; i += 8, t++) {
++		for (uint32_t k = 0; k < 8; k++) {
++			const uint32_t at = i + k < n ? i + k : n - 1;
++			/* the centre of output sample at, in 128ths of a source sample */
++			int64_t p = ((int64_t)(2 * at + 1) * used * 64) / n - 64 + (int64_t)x0 * 128;
++			p = p < 0 ? 0 : p > (int64_t)last * 128 ? (int64_t)last * 128 : p;
++			const uint32_t s = (uint32_t)(p >> 7), w = (uint32_t)p & 127;
++			if (k == 0) {
++				t->base = (uint16_t)s;
++			}
++			t->l[k] = (uint8_t)(s - t->base);
++			t->r[k] = (uint8_t)(s - t->base + (w != 0));
++			t->wl[k] = (uint8_t)(128 - w);
++			t->wr[k] = (uint8_t)w;
++		}
++	}
++}
++
++/* can this code do the job? (a step of at most 1.8 source samples: eight outputs within 16 bytes) */
++static inline bool
++ispn_can(uint32_t rw, uint32_t rh, uint32_t rwu, uint32_t rhu, uint32_t W, uint32_t H)
++{
++	return W >= 64 && H >= 16 && W <= ISPN_MAXW && rw <= ISPN_MAXW && (W & 15) == 0 && (H & 1) == 0 && (rw & 15) == 0 && (rh & 1) == 0 && rh >= 16 &&
++	       rwu * 10 <= W * 18 && rhu <= 4 * H;
++}
++
++static void
++ispn_prepare(struct ispn_job *j)
++{
++	for (int c = 0; c < 3; c++) {
++		/* o10 = (v10 - 64) x gain >> 16, as (v << 5) x gm / 32768 shifted up by gk (gm below 32768) */
++		uint32_t g = j->gain[c] >> 6;           /* (v10 - 64) x gain >> 18 is the 8-bit value; x 4 for 10 bits */
++		int k = 0;
++		while (g > 32767 && k < 7) {
++			g >>= 1;
++			k++;
++		}
++		j->gm[c] = (int16_t)(g > 32767 ? 32767 : g);
++		j->gk[c] = k;
++	}
++	if (j->gbase[63] == 0) {
++		/* 10-bit linear -> 8-bit: a square root (about x^(1/2.2)) with a linear foot that meets it */
++		for (uint32_t o = 0; o < 64; o++) {
++			j->glow[o] = (uint8_t)(o < 16 ? 2 * o : (ispn_sqrt(255 * o) + 1) / 2);   /* sqrt(255 o / 4) */
++		}
++		for (uint32_t h = 4; h < 64; h++) {
++			const uint32_t a = (ispn_sqrt(255 * h * 16) + 1) / 2, b = (ispn_sqrt(255 * (h + 1) * 16) + 1) / 2;
++			j->gbase[h] = (uint8_t)(a > 255 ? 255 : a);
++			j->gstep[h] = (uint8_t)((b > 255 ? 255 : b) - j->gbase[h]);
++		}
++	}
++	const uint32_t geo[4] = { j->rx0 << 16 | j->rwu, j->W, j->rw, 1 };
++	if (memcmp(geo, j->geo, sizeof(geo)) != 0) {
++		memcpy(j->geo, geo, sizeof(geo));
++		ispn_htab(j->hy, j->W, j->rx0, j->rwu, j->rw - 1);
++		ispn_htab(j->hc, j->W / 2, j->rx0 / 2, j->rwu / 2, j->rw / 2 - 1);
++	}
++}
++
++struct ispn_unp {
++	uint8x16_t th, tl;
++	int16x8_t vs;
++};
++
++static inline struct ispn_unp
++ispn_unp_init(void)
++{
++	static const uint8_t hi[16] = { 0, 255, 1, 255, 2, 255, 3, 255, 5, 255, 6, 255, 7, 255, 8, 255 };
++	static const uint8_t lo[16] = { 4, 255, 4, 255, 4, 255, 4, 255, 9, 255, 9, 255, 9, 255, 9, 255 };
++	static const int16_t sh[8] = { 0, -2, -4, -6, 0, -2, -4, -6 };
++	const struct ispn_unp u = { vld1q_u8(hi), vld1q_u8(lo), vld1q_s16(sh) };
++	return u;
++}
++
++/* RAW10 (4 samples in 5 bytes) -> 8 samples of 16 bits (16 bytes are read) */
++static inline uint16x8_t
++ispn_unp8(const uint8_t *s, const struct ispn_unp *u)
++{
++	const uint8x16_t v = vld1q_u8(s);
++	const uint16x8_t h = vshlq_n_u16(vreinterpretq_u16_u8(vqtbl1q_u8(v, u->th)), 2);
++	const uint16x8_t l = vshlq_u16(vreinterpretq_u16_u8(vqtbl1q_u8(v, u->tl)), u->vs);
++	return vorrq_u16(h, vandq_u16(l, vdupq_n_u16(3)));
++}
++
++struct ispn_gam {
++	uint8x16x4_t low, base, step;
++};
++
++/* 2 x 8 10-bit linear values -> 16 gamma-coded bytes */
++static inline uint8x16_t
++ispn_gamma(int16x8_t a, int16x8_t b, const struct ispn_gam *g)
++{
++	const int16x8_t top = vdupq_n_s16(1023);
++	const uint16x8_t ua = vreinterpretq_u16_s16(vminq_s16(a, top)), ub = vreinterpretq_u16_s16(vminq_s16(b, top));
++	const uint8x16_t h = vshrn_high_n_u16(vshrn_n_u16(ua, 4), ub, 4);
++	const uint8x16_t f = vandq_u8(vuzp1q_u8(vreinterpretq_u8_u16(ua), vreinterpretq_u8_u16(ub)), vdupq_n_u8(15));
++	const uint8x16_t lo = vqmovn_high_u16(vqmovn_u16(ua), ub);
++	uint8x16_t y = vqtbl4q_u8(g->base, h);
++	y = vsraq_n_u8(y, vmlaq_u8(vdupq_n_u8(8), vqtbl4q_u8(g->step, h), f), 4);
++	/* below 64 the table of every value; h is below 4 there: its own table holds 0, and only the rounding 8 >> 4 = 0 */
++	return vorrq_u8(y, vqtbl4q_u8(g->low, lo));
++}
++
++/*
++ * One raw line to gamma-coded bytes, each sample with its colour's gain; the two samples at each end mirrored outside.
++ * gfirst: a green sample first; ix: the gain of the line's other colour. gsum: the greens above black (10 bits).
++ */
++static inline void
++ispn_code(const struct ispn_job *j, uint8_t *d, const uint8_t *s, bool gfirst, int ix, uint64_t *gsum)
++{
++	const struct ispn_unp un = ispn_unp_init();
++	struct ispn_gam g;
++	g.low = vld1q_u8_x4(j->glow);
++	g.base = vld1q_u8_x4(j->gbase);
++	g.step = vld1q_u8_x4(j->gstep);
++	const int a = gfirst ? 1 : ix, b = gfirst ? ix : 1;
++	const int16x8_t gm = vzip1q_s16(vdupq_n_s16(j->gm[a]), vdupq_n_s16(j->gm[b]));
++	const int16x8_t gk = vzip1q_s16(vdupq_n_s16((int16_t)j->gk[a]), vdupq_n_s16((int16_t)j->gk[b]));
++	const uint16x8_t green = vreinterpretq_u16_s16(vzip1q_s16(vdupq_n_s16(gfirst ? -1 : 0), vdupq_n_s16(gfirst ? 0 : -1)));
++	const uint16x8_t black = vdupq_n_u16(64);
++	const uint32_t n = j->rw;
++	uint32x4_t gs = vdupq_n_u32(0);
++	uint8_t tail[32];
++	for (uint32_t x = 0; x < n; x += 16, s += 20) {
++		const uint8_t *q = s;
++		if (x + 16 == n) {                      /* 20 bytes left, 26 are read */
++			memcpy(tail, s, 20);
++			q = tail;
++		}
++		const uint16x8_t p0 = vqsubq_u16(ispn_unp8(q, &un), black), p1 = vqsubq_u16(ispn_unp8(q + 10, &un), black);
++		if (gsum != NULL) {
++			gs = vpadalq_u16(vpadalq_u16(gs, vandq_u16(p0, green)), vandq_u16(p1, green));
++		}
++		/* (v - 64) x gain >> 16, 10 bits: (v << 5) x gm / 32768, shifted up by gk */
++		const int16x8_t l0 = vqshlq_s16(vqdmulhq_s16(vreinterpretq_s16_u16(vshlq_n_u16(p0, 5)), gm), gk);
++		const int16x8_t l1 = vqshlq_s16(vqdmulhq_s16(vreinterpretq_s16_u16(vshlq_n_u16(p1, 5)), gm), gk);
++		vst1q_u8(d + x, ispn_gamma(l0, l1, &g));
++	}
++	d[-1] = d[1];
++	d[-2] = d[0];
++	d[n] = d[n - 2];
++	d[n + 1] = d[n - 1];
++	if (gsum != NULL) {
++		*gsum += vaddlvq_u32(gs);
++	}
++}
++
++/*
++ * One raw line r to luma (whole width) and, when asked, chroma (one pair for two samples): the coded line and its
++ * neighbours u0 (above), u1, u2 (below). gfirst: a green sample first; xr: the line's other colour is red.
++ */
++static inline void
++ispn_row(const struct ispn_job *j, const uint8_t *u0, const uint8_t *u1, const uint8_t *u2, bool gfirst, bool xr,
++    uint8_t *y, uint8_t *cb, uint8_t *cr)
++{
++	const uint8x16_t gm = vreinterpretq_u8_u16(vdupq_n_u16(gfirst ? 0x00ff : 0xff00));   /* where the greens are */
++	/* luma: full range BT.601, video range BT.709 (or 601) x 220 / 256, plus 16 */
++	const uint8x8_t yr = vdup_n_u8(j->full ? 77 : j->m709 ? 47 : 66), yg = vdup_n_u8(j->full ? 150 : j->m709 ? 157 : 129);
++	const uint8x8_t yb = vdup_n_u8(j->full ? 29 : j->m709 ? 16 : 25);
++	const uint8x16_t yo = vdupq_n_u8(j->full ? 0 : 16);
++	const int16_t br = j->full ? -43 : j->m709 ? -25 : -38, bg = j->full ? -85 : j->m709 ? -87 : -74, bb = -(br + bg);
++	const int16_t rg = j->full ? -107 : j->m709 ? -102 : -94, rb = j->full ? -21 : j->m709 ? -10 : -18, rr = -(rg + rb);
++	uint8x16_t cp = vld1q_u8(u1 - 16), c = vld1q_u8(u1);
++	uint8x16_t vp = vrhaddq_u8(vld1q_u8(u0 - 16), vld1q_u8(u2 - 16)), v = vrhaddq_u8(vld1q_u8(u0), vld1q_u8(u2));
++	for (uint32_t x = 0; x < j->rw; x += 16) {
++		const uint8x16_t cn = vld1q_u8(u1 + x + 16), vn = vrhaddq_u8(vld1q_u8(u0 + x + 16), vld1q_u8(u2 + x + 16));
++		const uint8x16_t h = vrhaddq_u8(vextq_u8(cp, c, 15), vextq_u8(c, cn, 1));
++		const uint8x16_t d = vrhaddq_u8(vextq_u8(vp, v, 15), vextq_u8(v, vn, 1));
++		const uint8x16_t G = vbslq_u8(gm, c, vhaddq_u8(h, v));
++		const uint8x16_t X = vbslq_u8(gm, h, c), O = vbslq_u8(gm, v, d);
++		const uint8x16_t R = xr ? X : O, B = xr ? O : X;
++		const uint16x8_t ya = vmlal_u8(vmlal_u8(vmull_u8(vget_low_u8(R), yr), vget_low_u8(G), yg), vget_low_u8(B), yb);
++		const uint16x8_t yc = vmlal_u8(vmlal_u8(vmull_u8(vget_high_u8(R), yr), vget_high_u8(G), yg), vget_high_u8(B), yb);
++		vst1q_u8(y + x, vaddq_u8(vshrn_high_n_u16(vshrn_n_u16(ya, 8), yc, 8), yo));
++		if (cb != NULL) {
++			/* the mean of two samples, then the matrix in 16 bits (128 x 255 at most) */
++			const int16x8_t r2 = vreinterpretq_s16_u16(vrshrq_n_u16(vpaddlq_u8(R), 1));
++			const int16x8_t g2 = vreinterpretq_s16_u16(vrshrq_n_u16(vpaddlq_u8(G), 1));
++			const int16x8_t b2 = vreinterpretq_s16_u16(vrshrq_n_u16(vpaddlq_u8(B), 1));
++			const int16x8_t pb = vmlaq_n_s16(vmlaq_n_s16(vmulq_n_s16(r2, br), g2, bg), b2, bb);
++			const int16x8_t pr = vmlaq_n_s16(vmlaq_n_s16(vmulq_n_s16(r2, rr), g2, rg), b2, rb);
++			vst1_u8(cb + x / 2, vqmovun_s16(vaddq_s16(vshrq_n_s16(pb, 8), vdupq_n_s16(128))));
++			vst1_u8(cr + x / 2, vqmovun_s16(vaddq_s16(vshrq_n_s16(pr, 8), vdupq_n_s16(128))));
++		}
++		cp = c;
++		c = cn;
++		vp = v;
++		v = vn;
++	}
++}
++
++static inline uint8x8_t
++ispn_h8(const uint8_t *s, const struct ispn_h8 *t)
++{
++	const uint8x16_t v = vld1q_u8(s + t->base);
++	const uint16x8_t p = vmlal_u8(vmull_u8(vqtbl1_u8(v, vld1_u8(t->l)), vld1_u8(t->wl)), vqtbl1_u8(v, vld1_u8(t->r)), vld1_u8(t->wr));
++	return vrshrn_n_u16(p, 7);
++}
++
++/* |y[x] + y[x + 1] - y[x - 2] - y[x - 3]| squared where above 6, over the window */
++static inline void
++ispn_sharp(const uint8_t *y, uint32_t x0, uint32_t x1, struct ispn_stats *st)
++{
++	uint32_t x = x0;
++	uint64_t s = 0, l = 0;
++	for (; x + 8 <= x1; x += 8) {
++		const uint16x8_t a = vaddl_u8(vld1_u8(y + x), vld1_u8(y + x + 1)), b = vaddl_u8(vld1_u8(y + x - 2), vld1_u8(y + x - 3));
++		uint16x8_t d = vabdq_u16(a, b);
++		d = vandq_u16(d, vcgtq_u16(d, vdupq_n_u16(6)));
++		s += vaddvq_u32(vmlal_high_u16(vmull_u16(vget_low_u16(d), vget_low_u16(d)), d, d));
++		l += vaddlv_u8(vld1_u8(y + x));
++	}
++	for (; x < x1; x++) {
++		int d = (int)y[x] + (int)y[x + 1] - (int)y[x - 2] - (int)y[x - 3];
++		d = d < 0 ? -d : d;
++		s += d > 6 ? (uint32_t)(d * d) : 0;
++		l += y[x];
++	}
++	st->asum += s;
++	st->asumY += l;
++	st->an += x1 - x0;
++}
++
++/* the white balance's cells of raw lines r (even), r + 1: every other cell */
++static inline void
++ispn_awb(const struct ispn_job *j, const uint16_t *e, const uint16_t *o, struct ispn_stats *st)
++{
++	for (uint32_t x = 0; x + 1 < j->rw; x += 4) {
++		const int p00 = e[x], p01 = e[x + 1], p10 = o[x], p11 = o[x + 1];
++		int R, G, B;
++		if (j->front) {
++			B = p00; G = (p01 + p10) >> 1; R = p11;
++		} else {
++			G = (p00 + p11) >> 1; R = p01; B = p10;
++		}
++		if (G <= 96 || G >= 960 || R >= 960 || B >= 960) {
++			continue;
++		}
++		const int r = R > 64 ? R - 64 : 0, g = G - 64, b = B > 64 ? B - 64 : 0;
++		st->wr += (uint32_t)r;
++		st->wg += (uint32_t)g;
++		st->wb += (uint32_t)b;
++		st->wn++;
++		const int dr = (int)(((uint32_t)r * j->awr) >> 8) - g, db = (int)(((uint32_t)b * j->awb) >> 8) - g;
++		if (4 * (dr < 0 ? -dr : dr) < g && 4 * (db < 0 ? -db : db) < g) {
++			st->nr += (uint32_t)r;
++			st->ng += (uint32_t)g;
++			st->nb += (uint32_t)b;
++			st->nn++;
++		}
++	}
++}
++
++static inline const uint8_t *
++ispn_line(const struct ispn_job *j, struct ispn_scratch *t, int32_t r, struct ispn_stats *st)
++{
++	r = r < 0 ? 1 : r >= (int32_t)j->rh ? (int32_t)j->rh - 2 : r;        /* outside: the line of the same colours */
++	const uint32_t k = (uint32_t)r % 3;
++	if (t->ur[k] != (uint32_t)r) {
++		const bool odd = (r & 1) != 0, gfirst = j->front ? odd : !odd, stat = (r & 3) == 0;
++		ispn_code(j, t->u[k] + ISPN_PAD, j->raw + (uint64_t)(uint32_t)r * j->rs, gfirst, gfirst ? 0 : 2, stat ? &st->gsum : NULL);
++		st->gn += stat ? j->rw / 2 : 0;
++		t->ur[k] = (uint32_t)r;
++	}
++	return t->u[k] + ISPN_PAD;
++}
++
++static inline void
++ispn_unpack(uint16_t *d, const uint8_t *s, uint32_t n)
++{
++	const struct ispn_unp un = ispn_unp_init();
++	uint32_t x = 0;
++	for (; x + 16 <= n; x += 8, s += 10) {
++		vst1q_u16(d + x, ispn_unp8(s, &un));
++	}
++	for (; x < n; x += 4, s += 5) {
++		for (uint32_t k = 0; k < 4; k++) {
++			d[x + k] = (uint16_t)(s[k] << 2 | ((s[4] >> (2 * k)) & 3));
++		}
++	}
++}
++
++/* raw line r converted and scaled to the output's width: luma into slot r % 2, chroma (if asked) into slot r % 3 */
++static inline void
++ispn_make(const struct ispn_job *j, struct ispn_scratch *t, uint32_t r, bool chroma, struct ispn_stats *st)
++{
++	const bool needy = t->yr[r % 2] != r, needc = chroma && t->cr_r[r % 3] != r;
++	if (!needy && !needc) {
++		return;
++	}
++	const uint8_t *u1 = ispn_line(j, t, (int32_t)r, st), *u0 = ispn_line(j, t, (int32_t)r - 1, st);
++	const uint8_t *u2 = ispn_line(j, t, (int32_t)r + 1, st);
++	uint8_t *y = t->y + ISPN_PAD, *cb = t->cb + ISPN_PAD, *cr = t->cr + ISPN_PAD;
++	const bool odd = (r & 1) != 0;
++	/* main GRBG: even G R, odd B G; front BGGR: even B G, odd G R */
++	ispn_row(j, u0, u1, u2, j->front ? odd : !odd, j->front ? odd : !odd, y, needc ? cb : NULL, cr);
++	if (needy) {
++		if ((r & 15) == 0 && r + 1 < j->rh) {
++			ispn_unpack(t->aw[0], j->raw + (uint64_t)r * j->rs, j->rw);
++			ispn_unpack(t->aw[1], j->raw + (uint64_t)(r + 1) * j->rs, j->rw);
++			ispn_awb(j, t->aw[0], t->aw[1], st);
++		}
++		uint8_t *d = t->hy[r % 2];
++		for (uint32_t i = 0; i < j->W / 8; i++) {
++			vst1_u8(d + 8 * i, ispn_h8(y, &j->hy[i]));
++		}
++		t->yr[r % 2] = r;
++	}
++	if (needc) {
++		uint8_t *d = t->hc[r % 3];
++		for (uint32_t i = 0; i < j->W / 16; i++) {
++			uint8x8x2_t v;
++			v.val[0] = ispn_h8(cb, &j->hc[i]);
++			v.val[1] = ispn_h8(cr, &j->hc[i]);
++			vst2_u8(d + 16 * i, v);
++		}
++		t->cr_r[r % 3] = r;
++	}
++}
++
++/* the output row y's place in raw lines, 128ths */
++static inline uint32_t
++ispn_vpos(const struct ispn_job *j, uint32_t y2)        /* y2: twice the row plus 1 = its centre */
++{
++	int64_t p = ((int64_t)y2 * j->rhu * 64) / j->H - 64 + (int64_t)j->ry0 * 128;
++	const int64_t last = (int64_t)(j->rh - 1) * 128;
++	return (uint32_t)(p < 0 ? 0 : p > last ? last : p);
++}
++
++/* output rows y0 .. y1 (y0 even) */
++static void
++ispn_band(const struct ispn_job *j, struct ispn_scratch *t, uint32_t y0, uint32_t y1, struct ispn_stats *st, ispn_out out, void *ctx)
++{
++	memset(st, 0, sizeof(*st));
++	memset(t->ur, 0xff, sizeof(t->ur));
++	memset(t->yr, 0xff, sizeof(t->yr));
++	memset(t->cr_r, 0xff, sizeof(t->cr_r));
++	for (uint32_t y = y0; y < y1; y++) {
++		const uint32_t p = ispn_vpos(j, 2 * y + 1), ra = p >> 7, w = p & 127;
++		const uint8_t *co = NULL;
++		uint32_t rc = ~0u;
++		if ((y & 1) == 0) {                     /* chroma: the line nearest the middle of rows y, y + 1 */
++			rc = (ispn_vpos(j, 2 * y + 2) + 64) >> 7;
++			rc = rc >= j->rh ? j->rh - 1 : rc;
++		}
++		ispn_make(j, t, ra, rc == ra, st);
++		const uint8_t *a = t->hy[ra % 2], *yo = a;
++		if (w != 0) {
++			ispn_make(j, t, ra + 1, rc == ra + 1, st);
++			const uint8_t *b = t->hy[(ra + 1) % 2];
++			const uint8x8_t wa = vdup_n_u8((uint8_t)(128 - w)), wb = vdup_n_u8((uint8_t)w);
++			for (uint32_t x = 0; x < j->W; x += 16) {
++				const uint8x16_t va = vld1q_u8(a + x), vb = vld1q_u8(b + x);
++				const uint16x8_t l = vmlal_u8(vmull_u8(vget_low_u8(va), wa), vget_low_u8(vb), wb);
++				const uint16x8_t h = vmlal_u8(vmull_u8(vget_high_u8(va), wa), vget_high_u8(vb), wb);
++				vst1q_u8(t->yo + x, vcombine_u8(vrshrn_n_u16(l, 7), vrshrn_n_u16(h, 7)));
++			}
++			yo = t->yo;
++		}
++		if (rc != ~0u) {
++			if (t->cr_r[rc % 3] != rc) {            /* (a line no luma row of this one needed) */
++				struct ispn_stats none;
++				memset(&none, 0, sizeof(none));
++				const uint32_t keep = t->yr[rc % 2];
++				t->yr[rc % 2] = rc;             /* chroma only: the luma slot stays as it is */
++				ispn_make(j, t, rc, true, &none);
++				t->yr[rc % 2] = keep;
++			}
++			co = t->hc[rc % 3];
++		}
++		uint32x4_t ys = vdupq_n_u32(0);
++		for (uint32_t x = 0; x < j->W; x += 16) {
++			ys = vpadalq_u16(ys, vpaddlq_u8(vld1q_u8(yo + x)));
++		}
++		st->ysum += vaddlvq_u32(ys);
++		if (y >= j->ay0 && y < j->ay1 && (y & 1) == 0) {
++			ispn_sharp(yo, j->ax0, j->ax1, st);
++		}
++		out(ctx, y, yo, co);
++	}
++	if (!j->full) {                         /* the mean in full range, as the exposure control wants it */
++		const uint64_t off = 16ull * j->W * (y1 - y0);
++		st->ysum = st->ysum > off ? (st->ysum - off) * 256 / 220 : 0;
++	}
++}
++#endif
+diff --git a/iokit/Kernel/arm/LavenderNeon.cpp b/iokit/Kernel/arm/LavenderNeon.cpp
+index 868d3e2..68184c6 100644
+--- a/iokit/Kernel/arm/LavenderNeon.cpp
++++ b/iokit/Kernel/arm/LavenderNeon.cpp
+@@ -3,8 +3,71 @@
+  * arm_neon.h's). Called a row at a time.
+  */
+ #include "LavenderM2Neon.h"
++#include "LavenderIspNeon.h"     /* lavender (mk_ispneon.py) */
++
++/* lavender (mk_ispneon.py): one frame at a time, a scratch for every band */
++static struct ispn_job s_ispn;
++static struct ispn_scratch s_ispn_t[8];
+ 
+ extern "C" {
++bool lv_ispn_begin(const uint8_t *raw, const uint32_t *geo, const uint32_t *gain, const uint32_t *af, uint32_t awr,
++    uint32_t awb, bool front, bool full, bool m709);
++void lv_ispn_band(unsigned k, uint32_t y0, uint32_t y1, uint64_t *st, ispn_out out, void *ctx);
++void lv_neon_rev(uint8_t *d, const uint8_t *s, uint32_t n, bool pairs);
++
++/* geo: raw w, h, line bytes; the part used x, y, w, h; output w, h */
++bool
++lv_ispn_begin(const uint8_t *raw, const uint32_t *geo, const uint32_t *gain, const uint32_t *af, uint32_t awr,
++    uint32_t awb, bool front, bool full, bool m709)
++{
++	struct ispn_job *j = &s_ispn;
++	if (!ispn_can(geo[0], geo[1], geo[5], geo[6], geo[7], geo[8])) {
++		return false;
++	}
++	j->raw = raw;
++	j->rw = geo[0];
++	j->rh = geo[1];
++	j->rs = geo[2];
++	j->rx0 = geo[3];
++	j->ry0 = geo[4];
++	j->rwu = geo[5];
++	j->rhu = geo[6];
++	j->W = geo[7];
++	j->H = geo[8];
++	j->front = front;
++	j->full = full;
++	j->m709 = m709;
++	j->gain[0] = gain[0];
++	j->gain[1] = gain[1];
++	j->gain[2] = gain[2];
++	j->ax0 = af[0];
++	j->ax1 = af[1];
++	j->ay0 = af[2];
++	j->ay1 = af[3];
++	j->awr = awr;
++	j->awb = awb;
++	ispn_prepare(j);
++	return true;
++}
++
++void
++lv_ispn_band(unsigned k, uint32_t y0, uint32_t y1, uint64_t *st, ispn_out out, void *ctx)
++{
++	struct ispn_stats s;
++	ispn_band(&s_ispn, &s_ispn_t[k & 7], y0, y1, &s, out, ctx);
++	memcpy(st, &s, sizeof(s));
++}
++
++/* n bytes (a multiple of 16) backwards, as bytes or as pairs */
++void
++lv_neon_rev(uint8_t *d, const uint8_t *s, uint32_t n, bool pairs)
++{
++	for (uint32_t x = 0; x < n; x += 16) {
++		const uint8x16_t v = vld1q_u8(s + x);
++		const uint8x16_t r = pairs ? vreinterpretq_u8_u16(vrev64q_u16(vreinterpretq_u16_u8(v))) : vrev64q_u8(v);
++		vst1q_u8(d + n - 16 - x, vextq_u8(r, r, 8));
++	}
++}
+ uint32_t lv_neon_row_pack10(uint32_t *dst, const uint8_t *src, uint32_t n, bool full);
+ uint32_t lv_neon_row_p3(uint8_t *y0, uint8_t *y1, uint8_t *c, uint32_t w, int ka, int kb, int lo, int hi);
+ 
+-- 
+2.53.0
+

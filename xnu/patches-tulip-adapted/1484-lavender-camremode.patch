@@ -1,0 +1,109 @@
+From 02e0ff38eae117084f00a89e4bf82ae785dd232d Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Thu, 17 Dec 2026 05:25:06 +0000
+Subject: [PATCH] lavender: another frame rate without switching the camera off
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ bsd/dev/sweet_cam.c | 49 ++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 46 insertions(+), 3 deletions(-)
+
+diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
+index 6a92992..507bd2b 100644
+--- a/bsd/dev/sweet_cam.c
++++ b/bsd/dev/sweet_cam.c
+@@ -481,6 +481,17 @@ cam_table_at(const uint8_t *d, uint32_t dsize, uint32_t off, unsigned max, struc
+ 	return le32(d + off + 8 * max + 4) == 2 && (t->data_type == 1 || t->data_type == 2);     /* 16-bit registers */
+ }
+ 
++static const uint8_t *cam_data;                 /* lavender (mk_camremode.py): the library's .data */
++static uint32_t cam_data_size;
++
++/* lavender (mk_camremode.py): the register table of a mode, from the library in memory */
++static bool
++cam_mode_load(uint32_t res)
++{
++	return cam_lib != NULL && cam_data != NULL && cam_table_at(cam_data, cam_data_size, 0x5c0bc + 24016 * res, 3000, &cam_mode_tab) &&
++	       cam_mode_tab.n >= 20;
++}
++
+ static bool
+ cam_lib_load(void)
+ {
+@@ -528,6 +539,8 @@ cam_lib_load(void)
+ 	    cam_init.n < 50 || cam_mode_tab.n < 20 || cam_start.n == 0 || cam_stop.n == 0) {
+ 		goto bad;
+ 	}
++	cam_data = d;                           /* (mk_camremode.py) */
++	cam_data_size = dsize;
+ 	{
+ 		const uint8_t *o = d + 0xae238 + 0x60 * cam_res;      /* out info: width, height, line length, frame length */
+ 		printf("LV CAM: %.32s: init %u, mode %u %u (%ux%u, line %u, frame %u lines), start %u, stop %u entries\n", d + 8,
+@@ -1360,7 +1373,8 @@ cam_live_linger(uint32_t res, uint32_t front)
+ 		IOSleep(1);
+ 	}
+ 	cam_lingering = 0;
+-	return cam_live_on && cam_res == res && cam_front == front;
++	/* (mk_camremode.py) another of the back sensor's 2000x1500 modes: cam_live_run writes its table */
++	return cam_live_on && cam_front == front && (cam_res == res || (!front && res >= 2 && cam_res >= 2));
+ }
+ 
+ static void
+@@ -1390,7 +1404,8 @@ cam_live_run(void)
+ 	printf("LV CAM: live: the table's exposure 0x%x gain 0x%x; after ours (ae %u) 0x%x 0x%x; frame %u lines\n", e0, g0, ae, e1, g1,
+ 	    vts);
+ 	cam_act_on();                           /* lavender (mk_af.py) */
+-	const uint32_t lres = cam_res, lfront = cam_front;     /* (mk_camlinger.py) */
++	const uint32_t lfront = cam_front;                     /* (mk_camlinger.py) */
++	uint32_t lres = cam_res;
+ 	uint32_t lsof = 0, ldone = 0, lovf = 0;
+ 	for (;;) {                              /* (mk_camlinger.py) a session, and the ones that resume it */
+ 	if (!cam_rdi_on()) {
+@@ -1473,6 +1488,29 @@ cam_live_run(void)
+ 	(void)cam_write_table(&cam_stop, "stop");
+ 	if (cam_live_linger(lres, lfront)) {    /* (mk_camlinger.py) the same camera again: resume */
+ 		printf("LV CAM: live: resumed after standby (frames so far %u)\n", done);
++		if (cam_res != lres) {          /* (mk_camremode.py) */
++			uint64_t tm = mach_absolute_time(), mns = 0;
++			if (!cam_mode_load(cam_res)) {
++				printf("LV CAM: live: mode %u has no table\n", cam_res);
++				break;
++			}
++			int mbad = cam_write_table(&cam_mode_tab, "mode");
++			vts = 0;
++			(void)cam_reg(1, cam_addr, 0x0340, 2, 2, &vts);
++			if (vts > 100 && vts < 0x8000) {
++				cam_live_vts = vts;
++			}
++			exp = cam_live_want_exp;
++			gain = cam_live_want_gain;
++			if (ae) {
++				mbad |= cam_live_expose(exp, gain) << 8;        /* (the table brought its own) */
++			}
++			bad += mbad;
++			absolutetime_to_nanoseconds(mach_absolute_time() - tm, &mns);
++			printf("LV CAM: live: mode %u to %u in standby: %u entries in %llu us, errors 0x%x, frame %u lines\n", lres,
++			    cam_res, cam_mode_tab.n, mns / 1000, mbad, vts);
++			lres = cam_res;
++		}
+ 		continue;
+ 	}
+ 	break;
+@@ -1758,8 +1796,13 @@ lv_cam_live_start(unsigned front)
+ 	/* (mk_camlinger.py) the sensor waiting in standby: the same camera and mode resumes, another ends the wait */
+ 	if (cam_lingering == 1) {
+ 		unsigned lres = front ? 1 : cam_live_fps_next > 90 ? 5 : cam_live_fps_next > 60 ? 4 : cam_live_fps_next > 30 ? 3 : 2;
+-		if (lres == cam_res && front == cam_front && OSCompareAndSwap(1, 2, &cam_lingering)) {
++		uint32_t remode = 1;            /* (mk_camremode.py) */
++		(void)PE_parse_boot_argn("lv_cam_remode", &remode, sizeof(remode));
++		if (front == cam_front && (lres == cam_res || (remode && !front && cam_res >= 2)) &&
++		    OSCompareAndSwap(1, 2, &cam_lingering)) {
+ 			cam_live_seq = 0;
++			cam_res = lres;
++			cam_live_fps = front ? 30 : 30 * (lres - 1);
+ 			OSMemoryBarrier();
+ 			cam_live_on = 1;
+ 			printf("LV CAM: live: the %s camera resumes from standby\n", front ? "front" : "main");
+-- 
+2.53.0
+

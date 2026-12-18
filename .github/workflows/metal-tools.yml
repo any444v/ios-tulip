@@ -1,0 +1,32 @@
+name: metal-host-tools
+on:
+  push:
+    branches: [tulip-16k-mixed]
+    paths: [".github/workflows/metal-tools.yml"]
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build meson cmake python3-mako python3-yaml bison flex libexpat1-dev zlib1g-dev libzstd-dev libdrm-dev libvulkan-dev llvm-dev clang pkg-config
+      - name: Build spv2ir3
+        run: |
+          git clone --depth 1 https://github.com/zaken9090/ios-lavender.git lv
+          git clone --depth 1 --branch mesa-25.0.7 https://gitlab.freedesktop.org/mesa/mesa.git mesa-25.0.7
+          meson setup bm mesa-25.0.7 -Dgallium-drivers=freedreno -Dvulkan-drivers= -Dplatforms= -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dllvm=disabled -Dtools=freedreno
+          ninja -C bm
+          MESA_SRC=$PWD/mesa-25.0.7 MESA_BUILD=$PWD/bm sh lv/userland/metal/spv2ir3/build.sh
+          mkdir -p out && cp lv/userland/metal/spv2ir3/spv2ir3 out/
+      - name: Build mtl2spv
+        run: |
+          git clone --depth 1 --recursive https://github.com/darlinghq/indium.git
+          cmake -S indium -B bi -G Ninja -DCMAKE_BUILD_TYPE=Release
+          ninja -C bi
+          find bi -maxdepth 4 -type f -executable -name "*mtl2spv*" -exec cp {} out/ \;
+          ls -lh out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: metal-host-tools
+          path: out/

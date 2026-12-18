@@ -1,0 +1,116 @@
+From eb2810866b84323af33dfd18488ec8f844c3f487 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Thu, 17 Dec 2026 20:31:48 +0000
+Subject: [PATCH] lavender: less colour noise in dark scenes
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ iokit/Kernel/arm/LavenderIsp.cpp  | 31 +++++++++++++++++++++++++++----
+ iokit/Kernel/arm/LavenderNeon.cpp |  5 +++--
+ 2 files changed, 30 insertions(+), 6 deletions(-)
+
+diff --git a/iokit/Kernel/arm/LavenderIsp.cpp b/iokit/Kernel/arm/LavenderIsp.cpp
+index 8a42f14..04e0f57 100644
+--- a/iokit/Kernel/arm/LavenderIsp.cpp
++++ b/iokit/Kernel/arm/LavenderIsp.cpp
+@@ -691,11 +691,13 @@ static uint32_t s_colb[4096];
+ /* lavender (mk_ispneon.py), LavenderNeon.cpp */
+ typedef void (*ispn_out)(void *ctx, uint32_t y, const uint8_t *yo, const uint8_t *co);
+ extern "C" bool lv_ispn_begin(const uint8_t *raw, const uint32_t *geo, const uint32_t *gain, const uint32_t *af, uint32_t awr,
+-    uint32_t awb, bool front, bool full, const int16_t *col);
++    uint32_t awb, bool front, bool full, const int16_t *col, const int16_t *nr);
+ extern "C" void lv_ispn_colour(const int32_t *m, bool full, bool m709, int16_t *col);   /* lavender (mk_ispccm.py) */
+ extern "C" bool lv_cam_ccm(unsigned front, uint32_t wr, uint32_t wb, int32_t m[9], uint32_t *kelvin);   /* bsd/dev/sweet_cam.c */
+ static uint32_t s_isp_ccm = 1;          /* lv_isp_ccm=0: no colour matrix */
+ static int16_t s_isp_col[7];            /* ispn_colour: luma's weights (128ths), chroma's (4096ths) */
++static uint32_t s_isp_cnr = 100;        /* lavender (mk_ispcnr.py): lv_isp_cnr, percent */
++static int16_t s_isp_nr[2];             /* the colour noise filter's limits for Cb, Cr; 0: off */
+ 
+ /* this frame's colours: the sensor's matrix for the white balance in force, P3 for the photo stream ('420f') */
+ static void
+@@ -727,13 +729,31 @@ isp_colours(bool front, bool full)
+ 		}
+ 	}
+ 	lv_ispn_colour(m, full, !full && s_isp_709 != 0, s_isp_col);
++	/* lavender (mk_ispcnr.py): twice the noise to expect in Cb and Cr: 1.8 sqrt(gain x sum of weight^2 x white balance) */
++	if (!cc) {
++		lv_cam_live_exp(&lines, &gain, &vts);
++	}
++	for (unsigned i = 0; i < 2; i++) {
++		const int64_t r = s_isp_col[3 + 2 * i], b = s_isp_col[4 + 2 * i], g = -(r + b);         /* 4096ths */
++		const uint64_t w = (uint64_t)(r * r * (int64_t)s_cam_wb_r + g * g * 256 + b * b * (int64_t)s_cam_wb_b) >> 24;     /* 256ths */
++		/* the square, 256ths: 3.24 x gain (32nds) x digital gain (256ths) x w */
++		const uint64_t q = (uint64_t)gain * s_cam_dg * w / (32 * 256) * 324 / 100 * s_isp_cnr / 100 * s_isp_cnr / 100;
++		int16_t t = 0;
++		while (t < 40 && (uint64_t)(t + 1) * (uint64_t)(t + 1) * 256 <= q) {
++			t++;
++		}
++		s_isp_nr[i] = t;
++	}
++	if (s_isp_nr[0] < 3) {
++		s_isp_nr[0] = s_isp_nr[1] = 0;
++	}
+ 	static uint32_t said, lastk;
+ 	if (cc && said < 40 && (kelvin > lastk + 400 || kelvin + 400 < lastk)) {
+ 		said++;
+ 		lastk = kelvin;
+-		LOG("camera colours: %s camera, light %u K, matrix at %u/256 (gain %u/32 x %u/256), %s: luma %d %d %d /128, Cb %d %d, Cr %d %d",
++		LOG("camera colours: %s camera, light %u K, matrix at %u/256 (gain %u/32 x %u/256), %s: luma %d %d %d /128, Cb %d %d, Cr %d %d, noise limits %d %d",
+ 		    front ? "front" : "back", kelvin, keep, gain, s_cam_dg, full ? "P3" : "sRGB", s_isp_col[0], s_isp_col[1], s_isp_col[2],
+-		    s_isp_col[3], s_isp_col[4], s_isp_col[5], s_isp_col[6]);
++		    s_isp_col[3], s_isp_col[4], s_isp_col[5], s_isp_col[6], s_isp_nr[0], s_isp_nr[1]);
+ 	}
+ }
+ extern "C" void lv_ispn_band(unsigned k, uint32_t y0, uint32_t y1, uint64_t *st, ispn_out out, void *ctx);
+@@ -978,6 +998,8 @@ isp_bands_start(void)
+ 	PE_parse_boot_argn("lv_cam_neon", &s_cam_neon, sizeof(s_cam_neon));     /* (mk_ispneon.py) */
+ 	PE_parse_boot_argn("lv_isp_709", &s_isp_709, sizeof(s_isp_709));        /* (mk_isp709.py) */
+ 	PE_parse_boot_argn("lv_isp_ccm", &s_isp_ccm, sizeof(s_isp_ccm));        /* (mk_ispccm.py) */
++	PE_parse_boot_argn("lv_isp_cnr", &s_isp_cnr, sizeof(s_isp_cnr));        /* (mk_ispcnr.py) */
++	s_isp_cnr = s_isp_cnr > 400 ? 400 : s_isp_cnr;
+ 	s_cam_bands = s_cam_bands < 1 ? 1 : s_cam_bands > ISP_NGOLD ? ISP_NGOLD : s_cam_bands;
+ 	/* lavender (mk_ispebands.py): Silver bands after the Gold ones (only with all four Gold bands) */
+ 	PE_parse_boot_argn("lv_cam_ebands", &s_cam_ebands, sizeof(s_cam_ebands));
+@@ -1165,7 +1187,8 @@ isp_fill_camera(SweetSurface *s)
+ 		const uint32_t g3[3] = { (uint32_t)gr, (uint32_t)gg, (uint32_t)gb };
+ 		const uint32_t af[4] = { s_job.ax0, s_job.ax1, s_job.ay0, s_job.ay1 };
+ 		isp_colours(front != 0, full);          /* (mk_ispccm.py) */
+-		s_job.neon = s_cam_neon != 0 && lv_ispn_begin(raw, geo, g3, af, s_cam_wb_r, s_cam_wb_b, front != 0, full, s_isp_col);
++		s_job.neon = s_cam_neon != 0 && lv_ispn_begin(raw, geo, g3, af, s_cam_wb_r, s_cam_wb_b, front != 0, full, s_isp_col,
++		    s_isp_nr);
+ 	}
+ 	uint32_t workers = s_band_threads;
+ 	if (workers != 0) {
+diff --git a/iokit/Kernel/arm/LavenderNeon.cpp b/iokit/Kernel/arm/LavenderNeon.cpp
+index a57eb06..405d85e 100644
+--- a/iokit/Kernel/arm/LavenderNeon.cpp
++++ b/iokit/Kernel/arm/LavenderNeon.cpp
+@@ -14,7 +14,7 @@ static struct ispn_scratch s_ispn_t[8];
+ 
+ extern "C" {
+ bool lv_ispn_begin(const uint8_t *raw, const uint32_t *geo, const uint32_t *gain, const uint32_t *af, uint32_t awr,
+-    uint32_t awb, bool front, bool full, const int16_t *col);
++    uint32_t awb, bool front, bool full, const int16_t *col, const int16_t *nr);
+ void lv_ispn_colour(const int32_t *m, bool full, bool m709, int16_t *col);
+ void
+ lv_ispn_colour(const int32_t *m, bool full, bool m709, int16_t *col)            /* lavender (mk_ispccm.py) */
+@@ -27,7 +27,7 @@ void lv_neon_rev(uint8_t *d, const uint8_t *s, uint32_t n, bool pairs);
+ /* geo: raw w, h, line bytes; the part used x, y, w, h; output w, h */
+ bool
+ lv_ispn_begin(const uint8_t *raw, const uint32_t *geo, const uint32_t *gain, const uint32_t *af, uint32_t awr,
+-    uint32_t awb, bool front, bool full, const int16_t *col)
++    uint32_t awb, bool front, bool full, const int16_t *col, const int16_t *nr)
+ {
+ 	struct ispn_job *j = &s_ispn;
+ 	if (!ispn_can(geo[0], geo[1], geo[5], geo[6], geo[7], geo[8])) {
+@@ -46,6 +46,7 @@ lv_ispn_begin(const uint8_t *raw, const uint32_t *geo, const uint32_t *gain, con
+ 	j->front = front;
+ 	j->full = full;
+ 	memcpy(j->col, col, sizeof(j->col));    /* (mk_ispccm.py) */
++	memcpy(j->nr, nr, sizeof(j->nr));       /* (mk_ispcnr.py) */
+ 	j->gain[0] = gain[0];
+ 	j->gain[1] = gain[1];
+ 	j->gain[2] = gain[2];
+-- 
+2.53.0
+

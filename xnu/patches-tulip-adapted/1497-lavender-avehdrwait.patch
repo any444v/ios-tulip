@@ -1,0 +1,59 @@
+From 9ed1569e161c0384dfd291b79c9b3d24fba5a977 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Thu, 17 Dec 2026 20:31:49 +0000
+Subject: [PATCH] lavender: the encoder does not write over a coded frame iOS
+ has not taken
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ iokit/Kernel/arm/LavenderAve.cpp | 34 ++++++++++++++++++++++++++++++++
+ 1 file changed, 34 insertions(+)
+
+diff --git a/iokit/Kernel/arm/LavenderAve.cpp b/iokit/Kernel/arm/LavenderAve.cpp
+index 39cdc4d..c2fd7ea 100644
+--- a/iokit/Kernel/arm/LavenderAve.cpp
++++ b/iokit/Kernel/arm/LavenderAve.cpp
+@@ -857,6 +857,40 @@ AppleAVE2UserClient::encode(uint32_t seq, uint32_t fno, const uint8_t *s, bool s
+ 			pn = c;
+ 		}
+ 	}
++	{
++		/* lavender (mk_avehdrwait.py): wait for the bundle to take a coded frame before one is written over */
++		static int hw = -1;
++		if (hw < 0) {
++			hw = 40;
++			PE_parse_boot_argn("lv_ave_hdrwait", &hw, sizeof(hw));
++		}
++		uint32_t waited = 0;
++		for (; pn == AVE_PLANES && alt != AVE_PLANES && waited < (uint32_t)hw; waited += 2) {
++			IOSleep(2);
++			busy = 0;
++			IOLockLock(fLock);
++			for (uint32_t i = 0; i < AVE_SLOTS; i++) {
++				busy |= fFly[i].busy ? 1u << fFly[i].plane : 0u;
++			}
++			IOLockUnlock(fLock);
++			for (uint32_t k = 0; k < AVE_PLANES && pn == AVE_PLANES; k++) {
++				uint32_t c = (fNext + k) % AVE_PLANES;
++				uint8_t *hv = fHdrS[c] != NULL && fHdrS[c]->allocSize >= AVE_HDR_MIN ? (uint8_t *)fHdrS[c]->kernelAddress() : NULL;
++				if (hv == NULL || fCodedS[c] == NULL || (busy & (1u << c)) != 0) {
++					continue;
++				}
++				sweet_dcache_flush((vm_offset_t)(hv + 0x180), 4);
++				if (ave_u32(hv, 0x180) == 0) {
++					pn = c;
++				}
++			}
++		}
++		static uint32_t waits, told;
++		if (waited != 0 && (++waits <= 3 || waits % 100 == 0) && told++ < 40) {
++			LOG("client %u frame %u seq %u: waited %u ms for a coded header (%s; %u waits)", fClient, fno, seq, waited,
++			    pn != AVE_PLANES ? "cleared" : "none", waits);
++		}
++	}
+ 	if (pn == AVE_PLANES && alt != AVE_PLANES) {
+ 		pn = alt;
+ 		if (loud) {
+-- 
+2.53.0
+

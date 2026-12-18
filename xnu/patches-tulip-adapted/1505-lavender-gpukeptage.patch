@@ -1,0 +1,99 @@
+From 22c37d3ceb5f036a317c11b464e425cbea2fcebf Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Thu, 17 Dec 2026 20:31:49 +0000
+Subject: [PATCH] lavender: kept GPU buffers go after 60 s also in a program
+ that makes no more
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ iokit/Kernel/arm/RedwoodGPU.cpp | 49 +++++++++++++++++++++++++++++++++
+ 1 file changed, 49 insertions(+)
+
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index 5359394..540fbe1 100644
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -31,6 +31,7 @@
+  */
+ 
+ #include <IOKit/IOLib.h>
++#include <kern/thread_call.h>           /* lavender (mk_gpukeptage.py) */
+ #include <IOKit/IOLocks.h>
+ #include <IOKit/IOKitKeys.h>
+ #include <IOKit/IOPlatformExpert.h>
+@@ -589,6 +590,7 @@ class RedwoodGPUUserClient : public IOUserClient
+ {
+ 	OSDeclareDefaultStructors(RedwoodGPUUserClient);
+ 	friend void lv_gpu_bufs_one(RedwoodGPUUserClient *uc, task_t t, const char *name);
++	friend void lv_gpu_kept_age(thread_call_param_t, thread_call_param_t);
+ 
+ 	task_t                  fTask;
+ 	struct gpu_buffer *     fBuffers;               /* handle n is fBuffers[n - 1] */
+@@ -1437,10 +1439,20 @@ RedwoodGPUUserClient::show(const struct redwood_show * request)
+ 
+ /* lavender (mk_lvgpubufs.py): the GPU buffers of a client of task t (lv:vmmap) */
+ static IOService *lv_gpu_service;
++static thread_call_t lv_gpu_age_call;           /* (mk_gpukeptage.py) */
++void lv_gpu_kept_age(thread_call_param_t, thread_call_param_t);
+ static void
+ lv_gpu_service_set(IOService *s)
+ {
+ 	lv_gpu_service = s;
++	uint32_t age = 1;                       /* lavender (mk_gpukeptage.py) */
++	PE_parse_boot_argn("lv_gpu_keptage", &age, sizeof(age));
++	if (age != 0 && lv_gpu_age_call == NULL) {
++		lv_gpu_age_call = thread_call_allocate(lv_gpu_kept_age, NULL);
++		uint64_t deadline;
++		clock_interval_to_deadline(10, NSEC_PER_SEC, &deadline);
++		thread_call_enter_delayed(lv_gpu_age_call, deadline);
++	}
+ }
+ void lv_gpu_bufs_one(RedwoodGPUUserClient *uc, task_t t, const char *name);
+ void
+@@ -1483,6 +1495,43 @@ lv_gpu_bufs_one(RedwoodGPUUserClient *uc, task_t t, const char *name)
+ 	IOLockUnlock(gGPULock);
+ }
+ 
++/* lavender (mk_gpukeptage.py): every 10 s, kept buffers older than GPU_KEPT_SECONDS go, in every client */
++void
++lv_gpu_kept_age(thread_call_param_t, thread_call_param_t)
++{
++	uint64_t old, now = mach_absolute_time(), deadline;
++	uint32_t n = 0;
++	uint64_t bytes = 0;
++	nanoseconds_to_absolutetime(GPU_KEPT_SECONDS * NSEC_PER_SEC, &old);
++	OSIterator *it = lv_gpu_service != NULL ? lv_gpu_service->getClientIterator() : NULL;
++	if (it != NULL) {
++		OSObject *o;
++		while ((o = it->getNextObject()) != NULL) {
++			RedwoodGPUUserClient *uc = OSDynamicCast(RedwoodGPUUserClient, o);
++			if (uc == NULL) {
++				continue;
++			}
++			IOLockLock(gGPULock);
++			for (uint32_t i = 0; i < GPU_KEPT; i++) {
++				struct gpu_kept *k = &uc->fKept[i];
++				if (k->memory != NULL && now - k->since > old) {
++					n++;
++					bytes += k->size;
++					uc->dropKept(k);
++				}
++			}
++			IOLockUnlock(gGPULock);
++		}
++		it->release();
++	}
++	static uint32_t told;
++	if (n != 0 && told++ < 50) {
++		IOLog("RedwoodGPU: %u kept buffers (%llu KB) let go after %u s unasked for\n", n, bytes >> 10, GPU_KEPT_SECONDS);
++	}
++	clock_interval_to_deadline(10, NSEC_PER_SEC, &deadline);
++	thread_call_enter_delayed(lv_gpu_age_call, deadline);
++}
++
+ extern "C" void lv_gpu_bufs(task_t t, const char *name);
+ void
+ lv_gpu_bufs(task_t t, const char *name)
+-- 
+2.53.0
+

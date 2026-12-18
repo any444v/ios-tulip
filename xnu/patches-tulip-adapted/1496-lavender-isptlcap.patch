@@ -1,0 +1,39 @@
+From 2aaaa6988fa98bb6ee5eaa09178c5051b43b2086 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Thu, 17 Dec 2026 20:31:48 +0000
+Subject: [PATCH] lavender: a Time-lapse frame goes out on its own capture
+ command
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ iokit/Kernel/arm/LavenderIsp.cpp | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/iokit/Kernel/arm/LavenderIsp.cpp b/iokit/Kernel/arm/LavenderIsp.cpp
+index 04e0f57..6b6addc 100644
+--- a/iokit/Kernel/arm/LavenderIsp.cpp
++++ b/iokit/Kernel/arm/LavenderIsp.cpp
+@@ -1986,6 +1986,20 @@ isp_command(const char *who, uint64_t uaddr, uint64_t ulen)
+ 			what = "still capture: one still, display flash";
+ 		}
+ 		break;
++	case 0x12a:
++		/* lavender (mk_isptlcap.py): Time-lapse's capture command for its next frame (a still) */
++		{
++			static int tl = -1;
++			if (tl < 0) {
++				tl = 1;
++				PE_parse_boot_argn("lv_isp_tlcap", &tl, sizeof(tl));
++			}
++			if (tl != 0) {
++				s_isp_still_req++;
++				what = "time-lapse capture: one still";
++			}
++		}
++		break;
+ 	case 0x135:
+ 		/* lavender (mk_ispflash.py): PrepareCommand; argument 1 comes before a still with the display flash */
+ 		s_isp_flash_prep = a1 == 1;
+-- 
+2.53.0
+

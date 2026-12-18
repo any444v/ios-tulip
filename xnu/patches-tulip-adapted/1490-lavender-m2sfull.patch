@@ -1,0 +1,108 @@
+From 3ef60849f58fb798f3a68e72886a65725330d6da Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Thu, 17 Dec 2026 11:09:44 +0000
+Subject: [PATCH] lavender: an upright video's quarter turn with the range
+ conversion in NEON
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ iokit/Kernel/arm/LavenderM2Scaler.cpp |  8 +++++++-
+ iokit/Kernel/arm/LavenderNeon.cpp     | 10 +++++++++
+ iokit/Kernel/arm/LavenderTurnNeon.h   | 29 +++++++++++++++++++++++++++
+ 3 files changed, 46 insertions(+), 1 deletion(-)
+
+diff --git a/iokit/Kernel/arm/LavenderM2Scaler.cpp b/iokit/Kernel/arm/LavenderM2Scaler.cpp
+index cbe6a63..7571998 100644
+--- a/iokit/Kernel/arm/LavenderM2Scaler.cpp
++++ b/iokit/Kernel/arm/LavenderM2Scaler.cpp
+@@ -644,6 +644,7 @@ m2s_scale420_split(const struct m2pic *s, const struct m2pic *d, int rot, uint32
+ 
+ extern "C" void lv_neon_move(const uint8_t *s, uint32_t sbpr, uint8_t *d, uint32_t dbpr, uint32_t w, uint32_t h, uint32_t px,
+     bool urev, bool vrev);                  /* lavender (mk_m2sturn.py), LavenderNeon.cpp */
++extern "C" void lv_neon_full(uint8_t *p, uint32_t bpr, uint32_t n, uint32_t h, bool chroma);    /* (mk_m2sfull.py) */
+ 
+ /* 4:2:0 to 4:2:0 of the same size and range: luma bytes and chroma pairs moved, in 32x32 tiles */
+ static void
+@@ -658,6 +659,9 @@ m2s_move420(const struct m2pic *s, const struct m2pic *d, int rot, uint32_t tf,
+ 		uint8_t *dst = d->va + (pl ? dc->offset : dyp->offset);
+ 		if (s_m2s_neon != 0 && (rot & 1) != 0) {        /* (mk_m2sturn.py) the same turns as in m2s_scale420 */
+ 			lv_neon_move(src, sbpr, dst, dbpr, w, h, pl ? 2 : 1, (rot == 3) != ((tf & 1) != 0), (rot == 1) != ((tf & 2) != 0));
++			if (d->full && !s->full) {              /* (mk_m2sfull.py) */
++				lv_neon_full(dst, dbpr, pl ? 2 * w : w, h, pl != 0);
++			}
+ 			continue;
+ 		}
+ 		for (uint32_t tj = 0; tj < h; tj += 32) {
+@@ -814,7 +818,9 @@ m2s_transfer(const uint8_t *rq, const char *who, uint32_t n)
+ 		}
+ 		uint64_t t1 = mach_absolute_time();
+ 		/* the same size, same format, whole surfaces (the camera's rotation): bytes moved, no filter */
+-		bool plain = s.kind == M2_YUV420 && d.kind == M2_YUV420 && s.full == d.full && (x0 & 0x1ffff) == 0 && (y0 & 0x1ffff) == 0 &&
++		bool plain = s.kind == M2_YUV420 && d.kind == M2_YUV420 &&
++		    (s.full == d.full || (d.full && s_m2s_neon != 0 && (rot & 1) != 0)) &&      /* (mk_m2sfull.py) */
++		    (x0 & 0x1ffff) == 0 && (y0 & 0x1ffff) == 0 &&
+ 		    w16 == (uint64_t)uw << 16 && h16 == (uint64_t)uh << 16 && (x0 >> 16) + uw <= s.w && (y0 >> 16) + uh <= s.h &&
+ 		    dx == 0 && dy == 0 && dw == d.w && dh == d.h && (s.va == sb || s.va == cva);
+ 		if (plain) {
+diff --git a/iokit/Kernel/arm/LavenderNeon.cpp b/iokit/Kernel/arm/LavenderNeon.cpp
+index ff787c2..6d30628 100644
+--- a/iokit/Kernel/arm/LavenderNeon.cpp
++++ b/iokit/Kernel/arm/LavenderNeon.cpp
+@@ -91,6 +91,16 @@ lv_neon_move(const uint8_t *s, uint32_t sbpr, uint8_t *d, uint32_t dbpr, uint32_
+ 	trn_plane(&j, px);
+ }
+ 
++/* lavender (mk_m2sfull.py): a plane's rows of n bytes from video to full range, in place */
++void lv_neon_full(uint8_t *p, uint32_t bpr, uint32_t n, uint32_t h, bool chroma);
++void
++lv_neon_full(uint8_t *p, uint32_t bpr, uint32_t n, uint32_t h, bool chroma)
++{
++	for (uint32_t y = 0; y < h; y++, p += bpr) {
++		trn_full(p, n, chroma);
++	}
++}
++
+ /* n bytes (a multiple of 16) backwards, as bytes or as pairs */
+ void
+ lv_neon_rev(uint8_t *d, const uint8_t *s, uint32_t n, bool pairs)
+diff --git a/iokit/Kernel/arm/LavenderTurnNeon.h b/iokit/Kernel/arm/LavenderTurnNeon.h
+index 8311f28..17f8b37 100644
+--- a/iokit/Kernel/arm/LavenderTurnNeon.h
++++ b/iokit/Kernel/arm/LavenderTurnNeon.h
+@@ -145,4 +145,33 @@ trn_plane(const struct trn_job *j, uint32_t px)
+ 	trn_scalar(j, w, j->w, 0, h, px);
+ 	trn_scalar(j, 0, j->w, h, j->h, px);
+ }
++
++/*
++ * Video range to full range in place, a row of n bytes: luma ((y - 16) x 298) >> 8 = a + (a x 42 >> 8), chroma 128 +
++ * ((c - 128) x 292 >> 8) = c + ((c - 128) x 36 >> 8), held to 0 .. 255 (the scalar loops' numbers).
++ */
++static inline void
++trn_full(uint8_t *p, uint32_t n, bool chroma)
++{
++	uint32_t x = 0;
++	const uint8x16_t k16 = vdupq_n_u8(16), k42 = vdupq_n_u8(42);
++	const int16x8_t mid = vdupq_n_s16(128);
++	for (; x + 16 <= n; x += 16) {
++		const uint8x16_t v = vld1q_u8(p + x);
++		if (!chroma) {
++			const uint8x16_t a = vqsubq_u8(v, k16);
++			const uint16x8_t l = vmull_u8(vget_low_u8(a), vget_low_u8(k42)), h = vmull_high_u8(a, k42);
++			vst1q_u8(p + x, vqaddq_u8(a, vuzp2q_u8(vreinterpretq_u8_u16(l), vreinterpretq_u8_u16(h))));
++		} else {
++			const int16x8_t l = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(v))), h = vreinterpretq_s16_u16(vmovl_high_u8(v));
++			const int16x8_t a = vsraq_n_s16(l, vmulq_n_s16(vsubq_s16(l, mid), 36), 8);
++			const int16x8_t b = vsraq_n_s16(h, vmulq_n_s16(vsubq_s16(h, mid), 36), 8);
++			vst1q_u8(p + x, vqmovun_high_s16(vqmovun_s16(a), b));
++		}
++	}
++	for (; x < n; x++) {
++		const int v = chroma ? 128 + ((((int)p[x] - 128) * 292) >> 8) : (((int)p[x] - 16) * 298) >> 8;
++		p[x] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
++	}
++}
+ #endif
+-- 
+2.53.0
+

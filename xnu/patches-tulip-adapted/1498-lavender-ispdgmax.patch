@@ -1,0 +1,32 @@
+From ae16a2a6e4f68f6cb6435ac1abd165100a0b676b Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Thu, 17 Dec 2026 20:31:49 +0000
+Subject: [PATCH] lavender: the ISP digital gain stops at 8x
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ iokit/Kernel/arm/LavenderIsp.cpp | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/iokit/Kernel/arm/LavenderIsp.cpp b/iokit/Kernel/arm/LavenderIsp.cpp
+index 6b6addc..3e764fc 100644
+--- a/iokit/Kernel/arm/LavenderIsp.cpp
++++ b/iokit/Kernel/arm/LavenderIsp.cpp
+@@ -1535,7 +1535,13 @@ isp_frame_tick(thread_call_param_t, thread_call_param_t)
+ 				 * to the digital gain it leaves, x1..x64 */
+ 				uint64_t want = lv_cam_live_ae(s_cam_lin16);
+ 				want = (s_cam_dg * 3ull + want) / 4;
+-				s_cam_dg = (uint32_t)(want < 256 ? 256 : want > 16384 ? 16384 : want);
++				static uint32_t dgmax;          /* lavender (mk_ispdgmax.py) */
++				if (dgmax == 0) {
++					dgmax = 2048;
++					PE_parse_boot_argn("lv_isp_dgmax", &dgmax, sizeof(dgmax));
++					dgmax = dgmax < 256 ? 256 : dgmax > 16384 ? 16384 : dgmax;
++				}
++				s_cam_dg = (uint32_t)(want < 256 ? 256 : want > dgmax ? dgmax : want);
+ 			}
+ 		}
+ 		uint8_t *m = sm != NULL ? (uint8_t *)sm->kernelAddress() : NULL;
+-- 
+2.53.0
+

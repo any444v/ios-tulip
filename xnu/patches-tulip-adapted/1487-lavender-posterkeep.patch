@@ -1,0 +1,87 @@
+From 4550bce96266740854c6c5e1b12a3eac6a88835d Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Thu, 17 Dec 2026 07:25:23 +0000
+Subject: [PATCH] lavender: PosterBoard must not empty Application Support
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ bsd/vfs/vfs_subr.c | 51 +++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 48 insertions(+), 3 deletions(-)
+
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+index b975a24..73184fe 100644
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -7883,14 +7883,56 @@ vn_attribute_cleanup(struct vnode_attr *vap, uint32_t defaulted_fields)
+ 	return;
+ }
+ 
++/* lavender (mk_posterkeep.py): what the sandbox refuses PosterBoard on an iPhone */
++static TUNABLE(bool, lv_poster_keep, "lv_poster_keep", true);
++
++static bool
++lv_not_posters(vnode_t dvp, const struct componentname *cnp)
++{
++	static const char base[] = "/private/var/mobile/Library/Application Support";
++	static uint32_t told;
++	char name[33];
++
++	if (!lv_poster_keep || cnp == NULL || dvp == NULLVP) {
++		return false;
++	}
++	proc_selfname(name, sizeof(name));
++	if (strncmp(name, "PosterBoard", sizeof(name)) != 0) {
++		return false;
++	}
++	char *path = zalloc(ZV_NAMEI);
++	int len = MAXPATHLEN;
++	bool no = false;
++	if (vn_getpath(dvp, path, &len) == 0 && strncmp(path, base, sizeof(base) - 1) == 0 &&
++	    (path[sizeof(base) - 1] == 0 || path[sizeof(base) - 1] == '/')) {
++		/* the first name below the folder: from the path, or the name to delete */
++		char first[16] = "";
++		if (path[sizeof(base) - 1] == '/') {
++			strlcpy(first, path + sizeof(base), sizeof(first));
++		} else if (cnp->cn_namelen > 0) {
++			size_t n = (size_t)cnp->cn_namelen < sizeof(first) - 1 ? (size_t)cnp->cn_namelen : sizeof(first) - 1;
++			memcpy(first, cnp->cn_nameptr, n);
++			first[n] = 0;
++		}
++		no = strncmp(first, "PRB", 3) != 0 && strncmp(first, "PBF", 3) != 0 && strncmp(first, ".dat.nosync", 11) != 0;
++		if (no && told < 8) {
++			told++;
++			printf("LV KEEP: PosterBoard may not delete %s/%.*s\n", path, (int)cnp->cn_namelen, cnp->cn_nameptr);
++		}
++	}
++	zfree(ZV_NAMEI, path);
++	return no;
++}
++
+ int
+ vn_authorize_unlink(vnode_t dvp, vnode_t vp, struct componentname *cnp, vfs_context_t ctx, __unused void *reserved)
+ {
+-#if !CONFIG_MACF
+-#pragma unused(cnp)
+-#endif
+ 	int error = 0;
+ 
++	if (lv_not_posters(dvp, cnp)) {
++		return EPERM;
++	}
++
+ 	/*
+ 	 * Normally, unlinking of directories is not supported.
+ 	 * However, some file systems may have limited support.
+@@ -8353,6 +8395,9 @@ vn_authorize_rmdir(vnode_t dvp, vnode_t vp, struct componentname *cnp, vfs_conte
+ 	if (reserved != NULL) {
+ 		panic("Non-NULL reserved argument to vn_authorize_rmdir()");
+ 	}
++	if (lv_not_posters(dvp, cnp)) {                 /* lavender (mk_posterkeep.py) */
++		return EPERM;
++	}
+ 
+ 	if (vp->v_type != VDIR) {
+ 		/*
+-- 
+2.53.0
+

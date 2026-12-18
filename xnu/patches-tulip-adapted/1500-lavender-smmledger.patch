@@ -1,0 +1,56 @@
+From 70bf6425a65994cec05c060848ed2b22b619cf42 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Thu, 17 Dec 2026 20:31:49 +0000
+Subject: [PATCH] lavender: the memory sampler names what a footprint is made
+ of
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ osfmk/kern/exception.c | 24 +++++++++++++++++++++++-
+ 1 file changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index 5d1eabc..52bdbba 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -78,6 +78,7 @@
+ 
+ #include <kern/ipc_tt.h>
+ #include <kern/task.h>
++#include <kern/ledger.h>                /* lavender (mk_smmledger.py) */
+ #include <kern/thread.h>
+ #include <kern/processor.h>
+ #include <kern/sched.h>
+@@ -1170,7 +1171,28 @@ sweet_sample_task(const char *name, int pid, task_t task)
+ 	    LV_MB(vm_page_free_count), LV_MB(vm_page_speculative_count), LV_MB(vm_page_active_count),
+ 	    LV_MB(vm_page_inactive_count), LV_MB(vm_page_wire_count), LV_MB(vm_page_pageable_external_count),
+ 	    LV_MB(vm_page_pageable_internal_count), LV_MB(vm_page_free_target), LV_MB(vm_page_throttle_limit));
+-
++	{
++		/* lavender (mk_smmledger.py): what the footprint is made of */
++		static const char *const nm[] = { "int", "intc", "iokit", "alt", "altc", "pt", "purgnv", "purgnvc", "tag", "tagc",
++			                          "media", "mediac", "gfx", "gfxc", "net", "netc" };
++		const int id[] = { task_ledgers.internal, task_ledgers.internal_compressed, task_ledgers.iokit_mapped,
++			           task_ledgers.alternate_accounting, task_ledgers.alternate_accounting_compressed, task_ledgers.page_table,
++			           task_ledgers.purgeable_nonvolatile, task_ledgers.purgeable_nonvolatile_compressed,
++			           task_ledgers.tagged_footprint, task_ledgers.tagged_footprint_compressed, task_ledgers.media_footprint,
++			           task_ledgers.media_footprint_compressed, task_ledgers.graphics_footprint,
++			           task_ledgers.graphics_footprint_compressed, task_ledgers.network_nonvolatile,
++			           task_ledgers.network_nonvolatile_compressed };
++		char line[400];
++		int n = snprintf(line, sizeof(line), "SML %s", name);
++		for (unsigned i = 0; i < sizeof(id) / sizeof(id[0]) && n < (int)sizeof(line) - 24; i++) {
++			ledger_amount_t b = 0;
++			if (ledger_get_balance(task->ledger, id[i], &b) == KERN_SUCCESS) {
++				n += snprintf(line + n, sizeof(line) - n, " %s %lld.%lld", nm[i], (long long)(b >> 20),
++				    (long long)(((b & 0xfffff) * 10) >> 20));
++			}
++		}
++		printf("%s\n", line);
++	}
+ 	task_lock(task);
+ 	queue_iterate(&task->threads, thread, thread_t, task_threads) {
+ 		arm_saved_state_t *ss = find_user_regs(thread);
+-- 
+2.53.0
+

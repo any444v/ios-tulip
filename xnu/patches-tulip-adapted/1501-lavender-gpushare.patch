@@ -1,0 +1,85 @@
+From 6f08049f0c619da8fb39d0c7147843972ef22ab4 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Thu, 17 Dec 2026 20:31:49 +0000
+Subject: [PATCH] lavender: the GPU busy share against the cycles it had
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ iokit/Kernel/arm/LavenderMetrics.cpp |  8 ++++++++
+ iokit/Kernel/arm/TopazRpm.cpp        | 28 ++++++++++++++++++++++++++++
+ 2 files changed, 36 insertions(+)
+
+diff --git a/iokit/Kernel/arm/LavenderMetrics.cpp b/iokit/Kernel/arm/LavenderMetrics.cpp
+index 32ac28a..dc2cadc 100644
+--- a/iokit/Kernel/arm/LavenderMetrics.cpp
++++ b/iokit/Kernel/arm/LavenderMetrics.cpp
+@@ -1104,6 +1104,7 @@ cpu_dvfs_start(void)
+ static uint32_t therm_hi = 85, therm_lo;
+ extern "C" volatile uint32_t lv_gpu_hot;        /* TopazRpm.cpp GPU DVFS (mk_gpudvfs.py): 1 = hold 300 MHz */
+ extern "C" volatile uint32_t lv_gpu_now_mhz;    /* TopazRpm.cpp: the gfx3d clock now (mk_gpupll.py) */
++extern "C" uint64_t lv_gpu_cycles(void);        /* TopazRpm.cpp (mk_gpushare.py) */
+ 
+ static void
+ thermal_guard(int hottest)
+@@ -1372,9 +1373,16 @@ metrics_thread(__unused void *arg, __unused wait_result_t w)
+ 			} else if (lv_gpu_now_mhz != 0) {
+ 				mhz = lv_gpu_now_mhz;                   /* a GPU PLL (xnu/src/mk_gpupll.py) */
+ 			}
++			static uint64_t cyc_before;             /* lavender (mk_gpushare.py) */
++			const uint64_t cyc = lv_gpu_cycles();
+ 			if (gpu_had && ns != 0 && busy >= gpu_before) {
+ 				share = (busy - gpu_before) * 100000 / ((uint64_t)mhz * ns);    /* cycles / (MHz x ns / 1000) in percent */
++				if (cyc > cyc_before && cyc_before != 0) {
++					share = (busy - gpu_before) * 100 / (cyc - cyc_before);
++					mhz = (uint32_t)((cyc - cyc_before) * 1000 / ns);       /* the second's mean clock */
++				}
+ 			}
++			cyc_before = cyc;
+ 			n += snprintf(line + n, sizeof(line) - n, " | gpu %llu%% %u MHz sub %u rec %u/%u", share > 100 ? 100 : share, mhz,
+ 			    gpu_had ? sub - sub_before : 0, rec, fail);
+ 			gpu_before = busy;
+diff --git a/iokit/Kernel/arm/TopazRpm.cpp b/iokit/Kernel/arm/TopazRpm.cpp
+index 41ababb..6fc0e08 100644
+--- a/iokit/Kernel/arm/TopazRpm.cpp
++++ b/iokit/Kernel/arm/TopazRpm.cpp
+@@ -451,9 +451,37 @@ lv_gpu_pll(unsigned which, uint32_t mhz)
+ }
+ 
+ /* the gfx3d root: source 5 = GPLL0 (600 MHz), 1 / 3 = GPU PLL0 / PLL1; div 1 = / 1, 3 = / 2 */
++/* lavender (mk_gpushare.py): the GPU's cycles so far (the clock times the time at it), for LavenderMetrics */
++static uint64_t lv_gpu_cyc, lv_gpu_cyc_t;
++static void
++lv_gpu_cyc_add(uint64_t now)
++{
++	uint64_t ns = 0;
++	if (lv_gpu_cyc_t != 0 && now > lv_gpu_cyc_t) {
++		absolutetime_to_nanoseconds(now - lv_gpu_cyc_t, &ns);
++	}
++	lv_gpu_cyc += ns * lv_gpu_now_mhz / 1000;
++	lv_gpu_cyc_t = now;
++}
++extern "C" uint64_t lv_gpu_cycles(void);
++uint64_t
++lv_gpu_cycles(void)
++{
++	boolean_t on = ml_set_interrupts_enabled(FALSE);
++	lv_gpu_cyc_add(mach_absolute_time());
++	uint64_t c = lv_gpu_cyc;
++	ml_set_interrupts_enabled(on);
++	return c;
++}
++
+ static void
+ lv_gpu_rcg(uint32_t src, uint32_t div, uint32_t mhz)
+ {
++	{
++		boolean_t on = ml_set_interrupts_enabled(FALSE);
++		lv_gpu_cyc_add(mach_absolute_time());
++		ml_set_interrupts_enabled(on);
++	}
+ 	lv_w(lv_gpucc, 0x1074, (src << 8) | div);
+ 	lv_w(lv_gpucc, 0x1070, lv_r(lv_gpucc, 0x1070) | 1u);
+ 	for (int i = 0; i < 500 && (lv_r(lv_gpucc, 0x1070) & 1u); i++) {
+-- 
+2.53.0
+

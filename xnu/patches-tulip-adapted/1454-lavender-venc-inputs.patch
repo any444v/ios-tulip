@@ -1,0 +1,44 @@
+From 80126cf9525170bb6a4c17ad1ccdb69db5a1b18d Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Mon, 14 Dec 2026 23:20:21 +0000
+Subject: [PATCH] lavender: more than one picture in the encoder at a time
+ (lv_venc_nin)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ iokit/Kernel/arm/LavenderVenus.cpp | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/iokit/Kernel/arm/LavenderVenus.cpp b/iokit/Kernel/arm/LavenderVenus.cpp
+index 47ceb4d..6c3ebea 100644
+--- a/iokit/Kernel/arm/LavenderVenus.cpp
++++ b/iokit/Kernel/arm/LavenderVenus.cpp
+@@ -2874,6 +2874,8 @@ struct vetag {
+ 	void *ctx;
+ };
+ 
++static uint32_t s_ve_nin = 2;           /* lavender (mk_vencnin.py): inputs at least (lv_venc_nin) */
++
+ struct vesess {
+ 	bool used, live, dead, stopping, hevc;
+ 	uint32_t sid, w, h, fps;
+@@ -3372,6 +3374,8 @@ ve_bringup(struct vesess *e, uint32_t bitrate, uint32_t qp, uint32_t flags)
+ 	 * not announced, it sees them one ETB at a time
+ 	 */
+ 	cin = MAX(MAX(rin->cactual, rin->cmin), 1u);
++	/* lavender (mk_vencnin.py): lv_venc_nin inputs at least, so a picture is copied while the last is encoded */
++	cin = MIN(MAX(cin, s_ve_nin), (uint32_t)VE_NIN);
+ 	e->nin = MIN(cin, (uint32_t)VE_NIN);
+ 	e->nout = MAX(MAX(rout->cactual, rout->cmin), 2u);
+ 	e->insize = (MAX(rin->size, picture) + 0xfff) & ~0xfffu;
+@@ -3800,6 +3804,7 @@ ve_start(void)
+ 	PE_parse_boot_argn("lv_venc_out", &s_ve_out, sizeof(s_ve_out));
+ 	PE_parse_boot_argn("lv_venc_propms", &s_ve_propms, sizeof(s_ve_propms));
+ 	PE_parse_boot_argn("lv_venc_log", &s_ve_log, sizeof(s_ve_log));
++	PE_parse_boot_argn("lv_venc_nin", &s_ve_nin, sizeof(s_ve_nin));     /* lavender (mk_vencnin.py) */
+ 	s_ve_qp = MIN(s_ve_qp, 51u);
+ 	s_ve_ready = true;
+ 	PE_parse_boot_argn("lv_venc_test", &test, sizeof(test));
+-- 
+2.53.0
+

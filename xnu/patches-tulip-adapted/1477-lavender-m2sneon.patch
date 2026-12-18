@@ -1,0 +1,194 @@
+From bc6813ac583eb3d95484faf42f2773fed832efa9 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Wed, 16 Dec 2026 23:59:37 +0000
+Subject: [PATCH] lavender: M2S's P3 conversion and 10-bit packing with NEON
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ iokit/Kernel/arm/LavenderM2Neon.h     | 74 +++++++++++++++++++++++++++
+ iokit/Kernel/arm/LavenderM2Scaler.cpp | 12 ++++-
+ iokit/Kernel/arm/LavenderNeon.cpp     | 22 ++++++++
+ iokit/conf/Makefile.arm64             |  2 +
+ iokit/conf/files.arm64                |  1 +
+ 5 files changed, 110 insertions(+), 1 deletion(-)
+ create mode 100644 iokit/Kernel/arm/LavenderM2Neon.h
+ create mode 100644 iokit/Kernel/arm/LavenderNeon.cpp
+
+diff --git a/iokit/Kernel/arm/LavenderM2Neon.h b/iokit/Kernel/arm/LavenderM2Neon.h
+new file mode 100644
+index 0000000..7611ec0
+--- /dev/null
++++ b/iokit/Kernel/arm/LavenderM2Neon.h
+@@ -0,0 +1,74 @@
++/*
++ * lavender (mk_m2sneon.py): the M2S scaler's inner loops with NEON. Each returns how many samples it did from the
++ * row's start; the scalar loop does the rest. Same bytes as the scalar loops.
++ */
++#ifndef LAVENDER_M2_NEON_H
++#define LAVENDER_M2_NEON_H
++#include <stdint.h>
++#include <arm_neon.h>
++
++/* 8-bit samples as 10-bit, three a 32-bit word, low bits first: whole groups of 24 */
++static inline uint32_t
++lv_neon_pack10(uint32_t *dst, const uint8_t *src, uint32_t n, bool full)
++{
++	uint32_t x = 0;
++	for (; x + 24 <= n; x += 24, dst += 8) {
++		const uint8x8x3_t v = vld3_u8(src + x);
++		uint16x8_t a = vshll_n_u8(v.val[0], 2), b = vshll_n_u8(v.val[1], 2), c = vshll_n_u8(v.val[2], 2);
++		if (full) {
++			a = vorrq_u16(a, vmovl_u8(vshr_n_u8(v.val[0], 6)));
++			b = vorrq_u16(b, vmovl_u8(vshr_n_u8(v.val[1], 6)));
++			c = vorrq_u16(c, vmovl_u8(vshr_n_u8(v.val[2], 6)));
++		}
++		const uint32x4_t lo = vorrq_u32(vorrq_u32(vmovl_u16(vget_low_u16(a)), vshll_n_u16(vget_low_u16(b), 10)),
++		    vshlq_n_u32(vmovl_u16(vget_low_u16(c)), 20));
++		const uint32x4_t hi = vorrq_u32(vorrq_u32(vmovl_u16(vget_high_u16(a)), vshll_n_u16(vget_high_u16(b), 10)),
++		    vshlq_n_u32(vmovl_u16(vget_high_u16(c)), 20));
++		vst1q_u32(dst, lo);
++		vst1q_u32(dst + 4, hi);
++	}
++	return x;
++}
++
++/* eight luma samples plus d, held to lo..hi; where d is 0 the sample stays as it is (also outside lo..hi) */
++static inline uint8x8_t
++lv_neon_luma(uint8x8_t y, int16x8_t d, int16x8_t lo, int16x8_t hi)
++{
++	const int16x8_t a = vreinterpretq_s16_u16(vmovl_u8(y));
++	const int16x8_t r = vminq_s16(vmaxq_s16(vaddq_s16(a, d), lo), hi);
++	return vqmovun_s16(vbslq_s16(vceqq_s16(d, vdupq_n_s16(0)), a, r));
++}
++
++static inline uint8x8_t
++lv_neon_chroma(int16x8_t cb, int16x8_t cr, int16_t k0, int16_t k1)
++{
++	const int32x4_t l = vmlal_n_s16(vmull_n_s16(vget_low_s16(cb), k0), vget_low_s16(cr), k1);
++	const int32x4_t h = vmlal_n_s16(vmull_n_s16(vget_high_s16(cb), k0), vget_high_s16(cr), k1);
++	return vqmovun_s16(vaddq_s16(vcombine_s16(vshrn_n_s32(l, 12), vshrn_n_s32(h, 12)), vdupq_n_s16(128)));
++}
++
++/* BT.709 -> P3 on two luma rows and their chroma row, in place: whole groups of 16 luma samples */
++static inline uint32_t
++lv_neon_p3(uint8_t *y0, uint8_t *y1, uint8_t *c, uint32_t w, int ka, int kb, int lo, int hi)
++{
++	const int16x8_t vlo = vdupq_n_s16((int16_t)lo), vhi = vdupq_n_s16((int16_t)hi);
++	uint32_t x = 0;
++	for (; x + 16 <= w; x += 16) {
++		uint8x8x2_t v = vld2_u8(c + x);
++		const int16x8_t cb = vreinterpretq_s16_u16(vsubl_u8(v.val[0], vdup_n_u8(128)));
++		const int16x8_t cr = vreinterpretq_s16_u16(vsubl_u8(v.val[1], vdup_n_u8(128)));
++		/* |ka cb + kb cr| <= 128 x (64 + 119): 16 bits are enough */
++		const int16x8_t dl = vshrq_n_s16(vmlaq_n_s16(vmulq_n_s16(cb, (int16_t)ka), cr, (int16_t)kb), 12);
++		const int16x8x2_t d = vzipq_s16(dl, dl);
++		const uint8x16_t a = vld1q_u8(y0 + x), b = vld1q_u8(y1 + x);
++		vst1q_u8(y0 + x, vcombine_u8(lv_neon_luma(vget_low_u8(a), d.val[0], vlo, vhi),
++		    lv_neon_luma(vget_high_u8(a), d.val[1], vlo, vhi)));
++		vst1q_u8(y1 + x, vcombine_u8(lv_neon_luma(vget_low_u8(b), d.val[0], vlo, vhi),
++		    lv_neon_luma(vget_high_u8(b), d.val[1], vlo, vhi)));
++		v.val[0] = lv_neon_chroma(cb, cr, 3734, 49);
++		v.val[1] = lv_neon_chroma(cb, cr, -46, 3228);
++		vst2_u8(c + x, v);
++	}
++	return x;
++}
++#endif
+diff --git a/iokit/Kernel/arm/LavenderM2Scaler.cpp b/iokit/Kernel/arm/LavenderM2Scaler.cpp
+index 621c8b3..618399b 100644
+--- a/iokit/Kernel/arm/LavenderM2Scaler.cpp
++++ b/iokit/Kernel/arm/LavenderM2Scaler.cpp
+@@ -304,11 +304,20 @@ m2s_twin(SweetSurface *p)
+ 	return t;
+ }
+ 
++/* lavender (mk_m2sneon.py), LavenderNeon.cpp: each returns the samples done from the row's start */
++extern "C" uint32_t lv_neon_row_pack10(uint32_t *dst, const uint8_t *src, uint32_t n, bool full);
++extern "C" uint32_t lv_neon_row_p3(uint8_t *y0, uint8_t *y1, uint8_t *c, uint32_t w, int ka, int kb, int lo, int hi);
++static uint32_t s_m2s_neon = 1;         /* lv_m2s_neon=0: the scalar loops */
++
+ /* one row of 8-bit samples as 10-bit, three a word, low bits first */
+ static inline void
+ m2s_pack_row(uint32_t *dst, const uint8_t *src, uint32_t n, bool full)
+ {
+ 	uint32_t x = 0;
++	if (s_m2s_neon) {
++		x = lv_neon_row_pack10(dst, src, n, full);
++		dst += x / 3;
++	}
+ 	if (full) {
+ 		for (; x + 2 < n; x += 3) {
+ 			uint32_t a = src[x], b = src[x + 1], c = src[x + 2];
+@@ -356,7 +365,7 @@ m2s_p3_pack(SweetSurface *p, const struct m2pic *d, bool p3)
+ 		uint8_t *c = d->va + cp->offset + (uint64_t)cy * cp->bytesPerRow;
+ 		uint8_t *y0 = d->va + yp->offset + (uint64_t)(2 * cy) * yp->bytesPerRow, *y1 = y0 + yp->bytesPerRow;
+ 		if (p3) {
+-			for (uint32_t cx = 0; cx < d->w / 2; cx++) {
++			for (uint32_t cx = s_m2s_neon ? lv_neon_row_p3(y0, y1, c, d->w, ka, kb, lo, hi) / 2 : 0; cx < d->w / 2; cx++) {
+ 				int cb = (int)c[2 * cx] - 128, cr = (int)c[2 * cx + 1] - 128;
+ 				int dl = (ka * cb + kb * cr) >> 12;
+ 				if (dl != 0) {
+@@ -956,6 +965,7 @@ lv_m2s_start(void)
+ 		return;
+ 	}
+ 	PE_parse_boot_argn("lv_m2s_log", &s_m2s_log, sizeof(s_m2s_log));
++	PE_parse_boot_argn("lv_m2s_neon", &s_m2s_neon, sizeof(s_m2s_neon));        /* (mk_m2sneon.py) */
+ 	PE_parse_boot_argn("lv_m2s_shown", &s_m2s_shown, sizeof(s_m2s_shown));     /* (mk_m2sshown.py) */
+ 	PE_parse_boot_argn("lv_m2s_scale", &s_m2s_scale, sizeof(s_m2s_scale));     /* (mk_m2sscale.py) */
+ 	PE_parse_boot_argn("lv_m2s_sbands", &s_m2s_sbands, sizeof(s_m2s_sbands));
+diff --git a/iokit/Kernel/arm/LavenderNeon.cpp b/iokit/Kernel/arm/LavenderNeon.cpp
+new file mode 100644
+index 0000000..868d3e2
+--- /dev/null
++++ b/iokit/Kernel/arm/LavenderNeon.cpp
+@@ -0,0 +1,22 @@
++/*
++ * lavender (mk_m2sneon.py): the camera path's NEON loops, apart from the kernel's headers (their uint32x4_t is not
++ * arm_neon.h's). Called a row at a time.
++ */
++#include "LavenderM2Neon.h"
++
++extern "C" {
++uint32_t lv_neon_row_pack10(uint32_t *dst, const uint8_t *src, uint32_t n, bool full);
++uint32_t lv_neon_row_p3(uint8_t *y0, uint8_t *y1, uint8_t *c, uint32_t w, int ka, int kb, int lo, int hi);
++
++uint32_t
++lv_neon_row_pack10(uint32_t *dst, const uint8_t *src, uint32_t n, bool full)
++{
++	return lv_neon_pack10(dst, src, n, full);
++}
++
++uint32_t
++lv_neon_row_p3(uint8_t *y0, uint8_t *y1, uint8_t *c, uint32_t w, int ka, int kb, int lo, int hi)
++{
++	return lv_neon_p3(y0, y1, c, w, ka, kb, lo, hi);
++}
++}
+diff --git a/iokit/conf/Makefile.arm64 b/iokit/conf/Makefile.arm64
+index 83af9ef..fef68f9 100644
+--- a/iokit/conf/Makefile.arm64
++++ b/iokit/conf/Makefile.arm64
+@@ -21,6 +21,8 @@ IOHibernateRestoreKernel.o_CFLAGS_ADD += $(CFLAGS_NOLTO_FLAG) -fno-sanitize=addr
+ IOHibernateRestoreKernel.o_CFLAGS_ADD += -fno-stack-protector -fno-stack-check
+ 
+ IOHibernateIO.cpo_INCFLAGS += -I$(SRCROOT)/osfmk
++# lavender (mk_m2sneon.py): arm_neon.h, the compiler's own headers after the kernel's
++LavenderNeon.cpo_INCFLAGS += -idirafter $(shell $(CC) -print-resource-dir)/include
+ IOHibernateRestoreKernel.o_INCFLAGS += -I$(SRCROOT)/osfmk
+ 
+ ######################################################################
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index a51f86d..e28d4af 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -25,6 +25,7 @@ iokit/Kernel/arm/LavenderAudio.cpp                               optional iokitc
+ iokit/Kernel/arm/LavenderThermal.cpp                             optional iokitcpp
+ iokit/Kernel/arm/LavenderVenus.cpp                               optional iokitcpp
+ iokit/Kernel/arm/LavenderIsp.cpp                                 optional iokitcpp
++iokit/Kernel/arm/LavenderNeon.cpp                                optional iokitcpp
+ iokit/Kernel/arm/LavenderM2Scaler.cpp                            optional iokitcpp
+ iokit/Kernel/arm/LavenderJpeg.cpp                                optional iokitcpp
+ iokit/Kernel/arm/LavenderAve.cpp                                 optional iokitcpp
+-- 
+2.53.0
+

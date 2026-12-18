@@ -1,0 +1,135 @@
+From 109c77fa35baaa3e79c9107189853ae1f0cb99e1 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Thu, 17 Dec 2026 20:31:49 +0000
+Subject: [PATCH] lavender: lv:vmmap lists the process GPU buffers
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bsd/dev/sweet_usb.c             |  2 +
+ iokit/Kernel/arm/RedwoodGPU.cpp | 73 +++++++++++++++++++++++++++++++++
+ 2 files changed, 75 insertions(+)
+
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 9ed31c4..67c51d4 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -94,6 +94,7 @@ lv_kill_one(proc_t p, void *arg)
+ /* lavender (mk_lvvmmap.py): lv:vmmap NAME - the IOKit mappings of every process of that name */
+ extern void lv_vmmap_iokit(vm_map_t map, const char *name);
+ extern void lv_surf_refs(task_t t, const char *name);  /* SweetSurface.cpp (mk_lvsurfrefs.py) */
++extern void lv_gpu_bufs(task_t t, const char *name);   /* RedwoodGPU.cpp (mk_lvgpubufs.py) */
+ extern vm_map_t get_task_map(task_t);
+ static int
+ lv_vmmap_one(proc_t p, void *arg)
+@@ -105,6 +106,7 @@ lv_vmmap_one(proc_t p, void *arg)
+ 	if (proc_pid(p) > 1 && strncmp(comm, name, MAXCOMLEN) == 0 && proc_task(p) != NULL) {
+ 		lv_vmmap_iokit(get_task_map(proc_task(p)), comm);
+ 		lv_surf_refs(proc_task(p), comm);
++		lv_gpu_bufs(proc_task(p), comm);
+ 	}
+ 	return PROC_RETURNED;
+ }
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index 2a14e17..5359394 100644
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -481,9 +481,12 @@ public:
+ 
+ OSDefineMetaClassAndStructors(RedwoodGPU, IOService);
+ 
++static void lv_gpu_service_set(IOService *s);    /* lavender (mk_lvgpubufs.py) */
++
+ bool
+ RedwoodGPU::start(IOService * provider)
+ {
++	lv_gpu_service_set(this);              /* lavender (mk_lvgpubufs.py) */
+ 	if (!IOService::start(provider)) {
+ 		return false;
+ 	}
+@@ -585,6 +588,7 @@ static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 1);      /* boot-arg gpu_keep=0 (
+ class RedwoodGPUUserClient : public IOUserClient
+ {
+ 	OSDeclareDefaultStructors(RedwoodGPUUserClient);
++	friend void lv_gpu_bufs_one(RedwoodGPUUserClient *uc, task_t t, const char *name);
+ 
+ 	task_t                  fTask;
+ 	struct gpu_buffer *     fBuffers;               /* handle n is fBuffers[n - 1] */
+@@ -1431,6 +1435,75 @@ RedwoodGPUUserClient::show(const struct redwood_show * request)
+ 	return ret;
+ }
+ 
++/* lavender (mk_lvgpubufs.py): the GPU buffers of a client of task t (lv:vmmap) */
++static IOService *lv_gpu_service;
++static void
++lv_gpu_service_set(IOService *s)
++{
++	lv_gpu_service = s;
++}
++void lv_gpu_bufs_one(RedwoodGPUUserClient *uc, task_t t, const char *name);
++void
++lv_gpu_bufs_one(RedwoodGPUUserClient *uc, task_t t, const char *name)
++{
++	if (uc->fTask != t || gGPULock == NULL) {
++		return;
++	}
++	uint32_t big = 0, small = 0;
++	uint64_t bigb = 0, smallb = 0;
++	IOLockLock(gGPULock);
++	for (uint32_t i = 0; uc->fBuffers != NULL && i < uc->fBufferCount; i++) {
++		const struct gpu_buffer *b = &uc->fBuffers[i];
++		if (b->memory == NULL) {
++			continue;
++		}
++		if (b->size < (256u << 10)) {
++			small++;
++			smallb += b->size;
++			continue;
++		}
++		big++;
++		bigb += b->size;
++		IOLog("LV GPUBUFS %s: handle %u %llu KB flags %#x%s%s surface %u pa 0x%llx\n", name, i + 1, b->size >> 10, b->flags,
++		    b->seen ? " mapped" : "", b->fence ? " used" : "", b->surface != NULL ? b->surface->id : 0,
++		    (uint64_t)b->memory->getPhysicalSegment(0, NULL, kIOMemoryMapperNone));
++	}
++	uint32_t kept = 0;
++	for (uint32_t i = 0; i < GPU_KEPT; i++) {
++		const struct gpu_kept *k = &uc->fKept[i];
++		if (k->memory == NULL) {
++			continue;
++		}
++		kept++;
++		IOLog("LV GPUBUFS %s: kept %llu KB flags %#x pa 0x%llx, the descriptor's retains %d\n", name, k->size >> 10, k->flags,
++		    (uint64_t)k->memory->getPhysicalSegment(0, NULL, kIOMemoryMapperNone), k->memory->getRetainCount());
++	}
++	IOLog("LV GPUBUFS %s: %u buffers from 256 KB (%llu KB), %u smaller (%llu KB), %u kept (%llu KB)\n", name, big, bigb >> 10,
++	    small, smallb >> 10, kept, uc->fKeptBytes >> 10);
++	IOLockUnlock(gGPULock);
++}
++
++extern "C" void lv_gpu_bufs(task_t t, const char *name);
++void
++lv_gpu_bufs(task_t t, const char *name)
++{
++	if (lv_gpu_service == NULL) {
++		return;
++	}
++	OSIterator *it = lv_gpu_service->getClientIterator();
++	if (it == NULL) {
++		return;
++	}
++	OSObject *o;
++	while ((o = it->getNextObject()) != NULL) {
++		RedwoodGPUUserClient *uc = OSDynamicCast(RedwoodGPUUserClient, o);
++		if (uc != NULL) {
++			lv_gpu_bufs_one(uc, t, name);
++		}
++	}
++	it->release();
++}
++
+ IOReturn
+ RedwoodGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, IOMemoryDescriptor ** memory)
+ {
+-- 
+2.53.0
+
