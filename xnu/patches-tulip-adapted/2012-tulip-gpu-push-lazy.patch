@@ -1,0 +1,128 @@
+tulip: surfaces are pushed out of the CPU cache at GPU submit only when a write unlock has not cleaned them already (lv_push_lazy=1, lv_push_ms=100; 0: as before), with a line on why pushes happen
+
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index 540fbe1..b1afa04 100644
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -182,6 +182,18 @@ struct redwood_show {
+ #define GPU_ASK_AGAIN_US        200             /* while waiting for the core: how long between two looks at how far it is */
+ #define GPU_PUSH_AGAIN_MS       4               /* a surface is pushed out of the cache again for a submission this long after the last */
+ 
++/*
++ * lavender (mk_pushlazy.py): boot-arg lv_push_lazy (default 1). A write unlock already cleans a
++ * surface out of the cache (SweetSurface.cpp lv_surface_written, lv_surf_wclean) unless the GPU is
++ * its writer ("lv-gpuw") or it wraps client memory, so a new seed alone needs no push here for the
++ * others; and the push for writers that do not lock comes every lv_push_ms (default 100) instead of
++ * every GPU_PUSH_AGAIN_MS. A 6 MB surface pushed for every frame cost backboardd ~1 ms a submission.
++ * lv_push_lazy=0: as before.
++ */
++extern "C" bool lv_surf_wclean(void);   /* SweetSurface.cpp */
++static TUNABLE(uint32_t, lv_push_lazy, "lv_push_lazy", 1);
++static TUNABLE(uint32_t, lv_push_ms, "lv_push_ms", 100);
++
+ static IOLock * gGPULock;                       /* around everything that is the GPU's (redwood_gpu_...) */
+ static bool gGPUReported;
+ static bool gGPUCached;                         /* boot-arg gpu_cached=1 */
+@@ -192,6 +204,13 @@ static struct {
+ 	uint64_t flushed;                       /* bytes sent out of the cache */
+ 	uint32_t lv_named, lv_pool, lv_pushed, lv_skipped;      /* lavender: surface buffers (mk_pushstat.py) */
+ 	uint64_t lv_pushed_bytes;
++	uint32_t lv_why[4];                     /* lavender (mk_pushlazy.py): pushes for seen, seed (GPU-written or wrapped), seed, time */
++	uint32_t lv_lazy;                       /* ... surfaces not pushed that the old rule pushed */
++	uint64_t lv_big_bytes;                  /* ... the biggest surface pushed in the window */
++	uint32_t lv_big_id, lv_big_w, lv_big_h, lv_big_why;
++	int      lv_big_writer;
++	bool     lv_big_wrapped;
++	char     lv_big_creator[20];
+ 	uint32_t submissions, commands, buffers, surfaces, waits, over;
+ 	uint32_t made, given_again;             /* buffers of their own made for programs, and of those kept ones given again */
+ 	uint64_t making;                        /* ... and the time it took to make the others */
+@@ -1259,6 +1278,11 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 	 */
+ 	began = mach_absolute_time();
+ 	nanoseconds_to_absolutetime(GPU_PUSH_AGAIN_MS * NSEC_PER_MSEC, &again);
++	uint64_t lazy_again = 0;
++	bool lazy = lv_push_lazy != 0 && lv_surf_wclean();
++	if (lazy) {
++		nanoseconds_to_absolutetime((uint64_t) lv_push_ms * NSEC_PER_MSEC, &lazy_again);
++	}
+ 	for (uint32_t i = 0; i < request->nr_bos; i++) {
+ 		struct gpu_buffer * b = buffer(bos[i].handle);
+ 
+@@ -1275,10 +1299,35 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 		if (b->surface != NULL) {
+ 			uint32_t seed = *(volatile uint32_t *) ((uint8_t *) b->surface->state->getBytesNoCopy() + 0xc);
+ 
+-			if (seed == b->seed && !b->seen && began - b->pushed < again) {
++			bool changed = seed != b->seed;
++			bool self_clean = b->surface->gpuWriter == 0 && !b->surface->wrapped;   /* cleaned at write unlock */
++			uint32_t why;
++
++			if (b->seen) {
++				why = 0;
++			} else if (changed && !(lazy && self_clean)) {
++				why = self_clean ? 2 : 1;
++			} else if (began - b->pushed >= (lazy ? lazy_again : again)) {
++				why = 3;
++			} else {
++				if (changed || began - b->pushed >= again) {
++					gGPUStat.lv_lazy++;             /* (the old rule pushed it) */
++					b->seed = seed;                 /* the unlock cleaned what that seed was for */
++				}
+ 				gGPUStat.lv_skipped++;
+ 				continue;
+ 			}
++			gGPUStat.lv_why[why]++;
++			if (b->size > gGPUStat.lv_big_bytes) {
++				gGPUStat.lv_big_bytes = b->size;
++				gGPUStat.lv_big_id = b->surface->id;
++				gGPUStat.lv_big_w = b->surface->width;
++				gGPUStat.lv_big_h = b->surface->height;
++				gGPUStat.lv_big_why = why;
++				gGPUStat.lv_big_writer = b->surface->gpuWriter;
++				gGPUStat.lv_big_wrapped = b->surface->wrapped;
++				strlcpy(gGPUStat.lv_big_creator, b->surface->creator, sizeof(gGPUStat.lv_big_creator));
++			}
+ 			gGPUStat.lv_pushed++;
+ 			gGPUStat.lv_pushed_bytes += b->size;
+ 			b->seed = seed;
+@@ -1397,6 +1446,11 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 		    fBufferBytes >> 20);
+ 		IOLog("RedwoodGPU: surfaces named %u (pool %u), pushed %u (%llu KB), skipped %u\n", gGPUStat.lv_named,
+ 		    gGPUStat.lv_pool, gGPUStat.lv_pushed, gGPUStat.lv_pushed_bytes >> 10, gGPUStat.lv_skipped);
++		IOLog("RedwoodGPU: pushes: seen %u, seed (gpu-written/wrapped) %u, seed %u, time %u; lazy %u (lv_push_lazy %u); "
++		    "biggest %u (%u x %u, %llu KB, by %s, writer %d, wrapped %d) for %u\n", gGPUStat.lv_why[0], gGPUStat.lv_why[1],
++		    gGPUStat.lv_why[2], gGPUStat.lv_why[3], gGPUStat.lv_lazy, lv_push_lazy, gGPUStat.lv_big_id, gGPUStat.lv_big_w,
++		    gGPUStat.lv_big_h, gGPUStat.lv_big_bytes >> 10, gGPUStat.lv_big_creator, gGPUStat.lv_big_writer,
++		    gGPUStat.lv_big_wrapped, gGPUStat.lv_big_why);
+ 		bzero(&gGPUStat, sizeof(gGPUStat));
+ 		lv_who_say();                   /* (mk_gpuwho.py) */
+ 	}
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 8ca91b4..b53a27a 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -2282,13 +2282,21 @@ extern "C" void sweet_dcache_clean(vm_offset_t addr, unsigned length);  /* osfmk
+ static uint32_t lv_wclean_on = 99, lv_wclean_n;
+ static uint64_t lv_wclean_abs, lv_wclean_said;
+ 
+-static void
+-lv_surface_written(SweetSurface *s)
++/* lavender (mk_pushlazy.py): RedwoodGPU's submit skips pushes the write unlock has done already */
++extern "C" bool
++lv_surf_wclean(void)
+ {
+ 	if (lv_wclean_on == 99) {
+ 		lv_wclean_on = 1;
+ 		(void)PE_parse_boot_argn("lv_surf_wclean", &lv_wclean_on, sizeof(lv_wclean_on));
+ 	}
++	return lv_wclean_on != 0;
++}
++
++static void
++lv_surface_written(SweetSurface *s)
++{
++	(void)lv_surf_wclean();
+ 	if (!lv_wclean_on || s->gpuPool || s->wrapped || s->gpuWriter != 0) {
+ 		return;
+ 	}
