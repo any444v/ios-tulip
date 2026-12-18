@@ -12,6 +12,9 @@ on:
       keep_going:
         description: make -k
         default: "false"
+      runner:
+        description: runner image (macos-15-intel when arm64 runners are short)
+        default: macos-15
 
 env:
   DXB_REPO: https://github.com/blacktop/darwin-xnu-build
@@ -26,7 +29,7 @@ env:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
