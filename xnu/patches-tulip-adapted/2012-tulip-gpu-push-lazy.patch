@@ -1,7 +1,7 @@
 tulip: surfaces are pushed out of the CPU cache at GPU submit only when a write unlock has not cleaned them already (lv_push_lazy=1, lv_push_ms=100; 0: as before), with a line on why pushes happen
 
 diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
-index 540fbe1..b1afa04 100644
+index 540fbe1..3338a91 100644
 --- a/iokit/Kernel/arm/RedwoodGPU.cpp
 +++ b/iokit/Kernel/arm/RedwoodGPU.cpp
 @@ -182,6 +182,18 @@ struct redwood_show {
@@ -37,19 +37,28 @@ index 540fbe1..b1afa04 100644
  	uint32_t submissions, commands, buffers, surfaces, waits, over;
  	uint32_t made, given_again;             /* buffers of their own made for programs, and of those kept ones given again */
  	uint64_t making;                        /* ... and the time it took to make the others */
-@@ -1259,6 +1278,11 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+@@ -1228,6 +1247,8 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 	uint64_t addresses[GPU_SUBMIT_CMDS];
+ 	uint32_t words[GPU_SUBMIT_CMDS], count = 0;
+ 	uint64_t began, nanos, again;
++	uint64_t lazy_again;                    /* (mk_pushlazy.py) */
++	bool lazy;
+ 	IOReturn ret = kIOReturnBadArgument;
+ 
+ 	if (request->nr_cmds == 0 || request->nr_cmds > GPU_SUBMIT_CMDS || request->nr_bos == 0 || request->nr_bos > GPU_SUBMIT_BOS) {
+@@ -1259,6 +1280,11 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
  	 */
  	began = mach_absolute_time();
  	nanoseconds_to_absolutetime(GPU_PUSH_AGAIN_MS * NSEC_PER_MSEC, &again);
-+	uint64_t lazy_again = 0;
-+	bool lazy = lv_push_lazy != 0 && lv_surf_wclean();
++	lazy_again = 0;
++	lazy = lv_push_lazy != 0 && lv_surf_wclean();
 +	if (lazy) {
 +		nanoseconds_to_absolutetime((uint64_t) lv_push_ms * NSEC_PER_MSEC, &lazy_again);
 +	}
  	for (uint32_t i = 0; i < request->nr_bos; i++) {
  		struct gpu_buffer * b = buffer(bos[i].handle);
  
-@@ -1275,10 +1299,35 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+@@ -1275,10 +1301,35 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
  		if (b->surface != NULL) {
  			uint32_t seed = *(volatile uint32_t *) ((uint8_t *) b->surface->state->getBytesNoCopy() + 0xc);
  
@@ -86,7 +95,7 @@ index 540fbe1..b1afa04 100644
  			gGPUStat.lv_pushed++;
  			gGPUStat.lv_pushed_bytes += b->size;
  			b->seed = seed;
-@@ -1397,6 +1446,11 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+@@ -1397,6 +1448,11 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
  		    fBufferBytes >> 20);
  		IOLog("RedwoodGPU: surfaces named %u (pool %u), pushed %u (%llu KB), skipped %u\n", gGPUStat.lv_named,
  		    gGPUStat.lv_pool, gGPUStat.lv_pushed, gGPUStat.lv_pushed_bytes >> 10, gGPUStat.lv_skipped);
@@ -99,16 +108,17 @@ index 540fbe1..b1afa04 100644
  		lv_who_say();                   /* (mk_gpuwho.py) */
  	}
 diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
-index 8ca91b4..b53a27a 100644
+index 8ca91b4..6b789af 100644
 --- a/iokit/Kernel/arm/SweetSurface.cpp
 +++ b/iokit/Kernel/arm/SweetSurface.cpp
-@@ -2282,13 +2282,21 @@ extern "C" void sweet_dcache_clean(vm_offset_t addr, unsigned length);  /* osfmk
+@@ -2282,13 +2282,22 @@ extern "C" void sweet_dcache_clean(vm_offset_t addr, unsigned length);  /* osfmk
  static uint32_t lv_wclean_on = 99, lv_wclean_n;
  static uint64_t lv_wclean_abs, lv_wclean_said;
  
 -static void
 -lv_surface_written(SweetSurface *s)
 +/* lavender (mk_pushlazy.py): RedwoodGPU's submit skips pushes the write unlock has done already */
++extern "C" bool lv_surf_wclean(void);
 +extern "C" bool
 +lv_surf_wclean(void)
  {
