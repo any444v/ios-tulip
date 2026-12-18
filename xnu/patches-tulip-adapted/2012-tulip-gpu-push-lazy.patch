@@ -1,7 +1,7 @@
-tulip: surfaces are pushed out of the CPU cache at GPU submit only when a write unlock has not cleaned them already (lv_push_lazy=1, lv_push_ms=100; 0: as before), with a line on why pushes happen
+tulip: surfaces are pushed out of the CPU cache at GPU submit only when a write unlock has not cleaned them already, or (lv-gpuw) when a task other than the GPU writer has write-locked them (lv_push_lazy=1, lv_push_ms=100; 0: as before), with a line on why pushes happen
 
 diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
-index 540fbe1..3338a91 100644
+index 540fbe1..b36088b 100644
 --- a/iokit/Kernel/arm/RedwoodGPU.cpp
 +++ b/iokit/Kernel/arm/RedwoodGPU.cpp
 @@ -182,6 +182,18 @@ struct redwood_show {
@@ -27,7 +27,7 @@ index 540fbe1..3338a91 100644
  	uint64_t flushed;                       /* bytes sent out of the cache */
  	uint32_t lv_named, lv_pool, lv_pushed, lv_skipped;      /* lavender: surface buffers (mk_pushstat.py) */
  	uint64_t lv_pushed_bytes;
-+	uint32_t lv_why[4];                     /* lavender (mk_pushlazy.py): pushes for seen, seed (GPU-written or wrapped), seed, time */
++	uint32_t lv_why[4];                     /* lavender (mk_pushlazy.py): pushes for seen, seed (written by others or wrapped), seed, time */
 +	uint32_t lv_lazy;                       /* ... surfaces not pushed that the old rule pushed */
 +	uint64_t lv_big_bytes;                  /* ... the biggest surface pushed in the window */
 +	uint32_t lv_big_id, lv_big_w, lv_big_h, lv_big_why;
@@ -37,7 +37,23 @@ index 540fbe1..3338a91 100644
  	uint32_t submissions, commands, buffers, surfaces, waits, over;
  	uint32_t made, given_again;             /* buffers of their own made for programs, and of those kept ones given again */
  	uint64_t making;                        /* ... and the time it took to make the others */
-@@ -1228,6 +1247,8 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+@@ -545,6 +564,7 @@ struct gpu_buffer {
+ 	uint64_t                        pushed;         /* ... and when that was */
+ 	bool                            seen;           /* by the program: mapped, and from then on written by it */
+ 	uint32_t                        fence;          /* the last submission that names it (0: none has) */
++	uint32_t                        lv_other;       /* the surface's lvOtherWrites when last pushed (mk_pushlazy.py) */
+ };
+ 
+ /*
+@@ -856,6 +876,7 @@ RedwoodGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint
+ 	b->seed = 0;
+ 	b->pushed = 0;
+ 	b->seen = false;
++	b->lv_other = 0;
+ 	b->fence = 0;
+ 	b->surface = NULL;
+ 	fBufferCount++;
+@@ -1228,6 +1249,8 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
  	uint64_t addresses[GPU_SUBMIT_CMDS];
  	uint32_t words[GPU_SUBMIT_CMDS], count = 0;
  	uint64_t began, nanos, again;
@@ -46,7 +62,7 @@ index 540fbe1..3338a91 100644
  	IOReturn ret = kIOReturnBadArgument;
  
  	if (request->nr_cmds == 0 || request->nr_cmds > GPU_SUBMIT_CMDS || request->nr_bos == 0 || request->nr_bos > GPU_SUBMIT_BOS) {
-@@ -1259,6 +1280,11 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+@@ -1259,6 +1282,11 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
  	 */
  	began = mach_absolute_time();
  	nanoseconds_to_absolutetime(GPU_PUSH_AGAIN_MS * NSEC_PER_MSEC, &again);
@@ -58,13 +74,23 @@ index 540fbe1..3338a91 100644
  	for (uint32_t i = 0; i < request->nr_bos; i++) {
  		struct gpu_buffer * b = buffer(bos[i].handle);
  
-@@ -1275,10 +1301,35 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+@@ -1275,10 +1303,46 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
  		if (b->surface != NULL) {
  			uint32_t seed = *(volatile uint32_t *) ((uint8_t *) b->surface->state->getBytesNoCopy() + 0xc);
  
 -			if (seed == b->seed && !b->seen && began - b->pushed < again) {
 +			bool changed = seed != b->seed;
 +			bool self_clean = b->surface->gpuWriter == 0 && !b->surface->wrapped;   /* cleaned at write unlock */
++			uint32_t other = b->surface->lvOtherWrites;
++
++			/*
++			 * A surface the GPU draws into ("lv-gpuw") whose seed only its writer has moved since the
++			 * last push (eagl's lock after a frame, userland patch_gpuwrote.py) holds no CPU writes:
++			 * the frame came from the GPU. lv_push_lazy=1 counts that as clean; the time push stays.
++			 */
++			if (b->surface->gpuWriter != 0 && !b->surface->wrapped && other == b->lv_other) {
++				self_clean = true;
++			}
 +			uint32_t why;
 +
 +			if (b->seen) {
@@ -81,6 +107,7 @@ index 540fbe1..3338a91 100644
  				gGPUStat.lv_skipped++;
  				continue;
  			}
++			b->lv_other = other;
 +			gGPUStat.lv_why[why]++;
 +			if (b->size > gGPUStat.lv_big_bytes) {
 +				gGPUStat.lv_big_bytes = b->size;
@@ -95,7 +122,7 @@ index 540fbe1..3338a91 100644
  			gGPUStat.lv_pushed++;
  			gGPUStat.lv_pushed_bytes += b->size;
  			b->seed = seed;
-@@ -1397,6 +1448,11 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+@@ -1397,6 +1461,11 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
  		    fBufferBytes >> 20);
  		IOLog("RedwoodGPU: surfaces named %u (pool %u), pushed %u (%llu KB), skipped %u\n", gGPUStat.lv_named,
  		    gGPUStat.lv_pool, gGPUStat.lv_pushed, gGPUStat.lv_pushed_bytes >> 10, gGPUStat.lv_skipped);
@@ -108,10 +135,20 @@ index 540fbe1..3338a91 100644
  		lv_who_say();                   /* (mk_gpuwho.py) */
  	}
 diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
-index 8ca91b4..6b789af 100644
+index 8ca91b4..13e01d1 100644
 --- a/iokit/Kernel/arm/SweetSurface.cpp
 +++ b/iokit/Kernel/arm/SweetSurface.cpp
-@@ -2282,13 +2282,22 @@ extern "C" void sweet_dcache_clean(vm_offset_t addr, unsigned length);  /* osfmk
+@@ -2272,6 +2272,9 @@ IOSurfaceRootUserClient::trapLock(void *id, void *options, void *seedOut,
+ 		return kIOReturnNotFound;
+ 	}
+ 	lv_surface_fresh(s, ((uintptr_t)options & kIOSurfaceLockReadOnly) != 0);       /* lavender: mk_gpuwinval.py */
++	if (!((uintptr_t)options & kIOSurfaceLockReadOnly) && s->gpuWriter != proc_selfpid()) {
++		s->lvOtherWrites++;     /* lavender (mk_pushlazy.py): somebody else may write it with the CPU */
++	}
+ 	IOReturn ret = sweet_surface_seed_out(s, seedOut, false);
+ 	s->release();
+ 	return ret;
+@@ -2282,13 +2285,22 @@ extern "C" void sweet_dcache_clean(vm_offset_t addr, unsigned length);  /* osfmk
  static uint32_t lv_wclean_on = 99, lv_wclean_n;
  static uint64_t lv_wclean_abs, lv_wclean_said;
  
@@ -136,3 +173,18 @@ index 8ca91b4..6b789af 100644
  	if (!lv_wclean_on || s->gpuPool || s->wrapped || s->gpuWriter != 0) {
  		return;
  	}
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 426c14b..8e0f88e 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -55,8 +55,9 @@ public:
+ 	uint32_t                  showID;       /* lavender: IOSurface value "lv-show" - the surface shown in this one's place (mk_scanout.py) */
+ 	int                       gpuWriter;    /* lavender: pid of the task that has the GPU draw into it (value "lv-gpuw"), mk_gpuwinval.py */
+ 	uint32_t                  freshFence;   /* lavender: the "drawn" fence its CPU cache lines were last dropped for */
++	uint32_t                  lvOtherWrites; /* lavender: write locks by tasks other than gpuWriter (mk_pushlazy.py) */
+ 
+-	bool init() APPLE_KEXT_OVERRIDE { scanoutPhys = 0; scanoutSlot = -1; values = NULL; purgeable = 0; wrapDelta = 0; wrapped = false; drawn = 0; showID = 0; gpuWriter = 0; freshFence = 0; gpuPool = false; poolSize = 0; creator[0] = 0; arenaChunk = -1; arenaFirst = arenaUnits = 0; allNext = allPrev = NULL; return OSObject::init(); }
++	bool init() APPLE_KEXT_OVERRIDE { scanoutPhys = 0; scanoutSlot = -1; values = NULL; purgeable = 0; wrapDelta = 0; wrapped = false; drawn = 0; showID = 0; gpuWriter = 0; freshFence = 0; lvOtherWrites = 0; gpuPool = false; poolSize = 0; creator[0] = 0; arenaChunk = -1; arenaFirst = arenaUnits = 0; allNext = allPrev = NULL; return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+ 
+ 	/* Kernel address of the pixels (mapped on first use), or 0. */
