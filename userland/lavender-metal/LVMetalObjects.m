@@ -424,7 +424,16 @@ typedef struct {
 		if (!_gpuTried) {
 			_gpuTried = YES;
 			if (_iosurface != NULL) {
-				_gpu = g->texture_iosurface(IOSurfaceGetID(_iosurface), (unsigned)_pixelFormat);
+				/*
+				 * Extended range formats on an 8-bit 'BGRA' surface (tulip: the Astronomy poster draws BGR10_XR_sRGB into
+				 * PosterBoard's BGRA surfaces): the GPU must write what the surface holds, 8 bits a channel, or
+				 * CoreAnimation reads packed 10-bit values as bytes (wrapped rainbow colours). sRGB ones stay sRGB.
+				 */
+				unsigned gfmt = (unsigned)_pixelFormat;
+				if (gfmt >= 552 && gfmt <= 555 && IOSurfaceGetPixelFormat(_iosurface) == 'BGRA') {
+					gfmt = (gfmt == 553 || gfmt == 555) ? MTLPixelFormatBGRA8Unorm_sRGB : MTLPixelFormatBGRA8Unorm;
+				}
+				_gpu = g->texture_iosurface(IOSurfaceGetID(_iosurface), gfmt);
 				if (_gpu == NULL && _textureType == MTLTextureType2D && _pixelFormat == 540 &&
 				    IOSurfaceGetPlaneCount(_iosurface) == 2) {
 					/*
