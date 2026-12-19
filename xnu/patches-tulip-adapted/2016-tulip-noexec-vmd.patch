@@ -1,7 +1,7 @@
 tulip 2016: lv_noexec, programs that may not start; default vmd
 
-VisualVoicemail's vmd keeps 75-99 % of a core busy in Espresso (a neural network model on
-the CPU) all the time the phone is on, so the phone stays warm when idle. There is no visual
+VisualVoicemail's vmd keeps 75-99 % of a core busy (CoreFoundation, libobjc, malloc) all the
+time the phone is on, so the phone stays warm when idle. There is no visual
 voicemail here. lv_noexec=none lets it run again.
 
 --- a/bsd/kern/kern_exec.c
@@ -11,7 +11,7 @@ voicemail here. lv_noexec=none lets it run again.
  
  /*
 + * tulip 2016: lv_noexec=NAME[,NAME...] - programs (by file name) that may not start; default "vmd". VisualVoicemail's
-+ * vmd runs an Espresso (neural network) model on the CPU without end here (75-99 % of a core all the time the phone
++ * vmd spins here without end in CoreFoundation, libobjc and malloc (75-99 % of a core all the time the phone
 + * is on, the phone warm when idle), and there is no visual voicemail on this phone. lv_noexec=none (no such program) lets it run.
 + */
 +static TUNABLE_STR(tulip_noexec_names, 64, "lv_noexec", "vmd");

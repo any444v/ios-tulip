@@ -18,6 +18,7 @@ import sys
 import time
 
 TEMP = re.compile(r'temp: board: xo [\d.]+ msm ([\d.]+) [^\n]*?battery ([\d.]+)')
+DISPLAY = re.compile(r'SWEET FB: display (on|off)')
 CLPC = re.compile(r'pkg-avg-therm-power-target -?\d+ -> (\d+) mW')
 
 
@@ -38,7 +39,7 @@ def run(a):
     import usb.core
     d = device(180)
     log = open(a.out, 'wb')
-    state = {'buf': b'', 'temp': None}
+    state = {'buf': b'', 'temp': None, 'display': None}
 
     def pump(sec, until=None):
         t = time.time()
@@ -50,6 +51,8 @@ def run(a):
             log.write(b)
             state['buf'] = (state['buf'] + b)[-100000:]
             m = TEMP.findall(b.decode('latin-1'))
+            for s in DISPLAY.findall(b.decode('latin-1')):
+                state['display'] = s
             if m:
                 state['temp'] = float(m[-1][1])
             if until and until in state['buf']:
@@ -60,16 +63,25 @@ def run(a):
         d.write(0x01, c.encode())
         pump(sec)
 
+    def screen(want):
+        # lv:power toggles; the kernel says "SWEET FB: display on/off", so press until the panel is as wanted
+        for _ in range(3):
+            if state['display'] == want:
+                return True
+            cmd('lv:power', 4)
+        print(f'display not {want} (last: {state["display"]})', flush=True)
+        return state['display'] == want
+
     print('springboard', pump(240, b'exec SpringBoard'), flush=True)
     pump(60)
     # cool down with the screen off; temperature lines come only now and then, so a run with none is "unknown"
-    cmd('lv:power', 2)
+    screen('off')
     t = time.time()
     while time.time() - t < a.cool_wait and (state['temp'] is None or state['temp'] > a.cool):
         pump(10)
     print(f'battery {state["temp"]} C after {time.time() - t:.0f} s of cooling', flush=True)
     log.write(f'\n@@MARK cooled {state["temp"]}@@\n'.encode())
-    cmd('lv:power', 3)
+    screen('on')
     cmd('lv:swipe 540 2200 540 900 250', 4)
     log.write(b'\n@@MARK start@@\n')
     for i in range(24):
@@ -79,7 +91,7 @@ def run(a):
     if a.fastboot:
         d.write(0x01, b'lv:fastboot')
     else:
-        cmd('lv:power', 1)
+        screen('off')
     log.close()
 
 
