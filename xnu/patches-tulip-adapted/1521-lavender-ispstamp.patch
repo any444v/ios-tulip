@@ -1,0 +1,25 @@
+From 6d4d9743f3d4736ad2993ed5b7643815fd233082 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Sat, 19 Dec 2026 02:59:23 +0000
+Subject: [PATCH] lavender: a camera frame carries the time of its tick
+
+---
+ iokit/Kernel/arm/LavenderIsp.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/iokit/Kernel/arm/LavenderIsp.cpp b/iokit/Kernel/arm/LavenderIsp.cpp
+index a996b56..fadd58c 100644
+--- a/iokit/Kernel/arm/LavenderIsp.cpp
++++ b/iokit/Kernel/arm/LavenderIsp.cpp
+@@ -127,7 +127,7 @@ static thread_call_t s_isp_tc;
+ static volatile uint32_t s_isp_run;     /* streaming: sel 58 .. sel 59 */
+ static uint32_t s_isp_frames = 2;       /* lv_isp_frames: 2 the camera (mk_camlive.py), 1 test pattern, 0 off */
+ static uint32_t s_isp_fps = 30;
+-static uint32_t s_isp_stamp = 1;        /* lavender (mk_ispfast.py): lv_isp_stamp=0 stamps frames before the conversion */
++static uint32_t s_isp_stamp = 0;        /* lavender (mk_ispfast.py, mk_ispstamp.py): 1 stamps frames when they are ready */
+ static uint32_t s_isp_back;             /* buffers mediaserverd gave back */
+ static uint32_t s_isp_fno;
+ static uint32_t s_isp_sent;
+-- 
+2.53.0
+

@@ -1,0 +1,104 @@
+From 9c643254df7fafcbcc2133e68b52807b1390f46b Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Sat, 19 Dec 2026 06:38:21 +0000
+Subject: [PATCH] lavender: iOS gets the AE matrix and stops summing pixels
+
+---
+ iokit/Kernel/arm/LavenderIsp.cpp | 43 ++++++++++++++++++++++++++++++++
+ 1 file changed, 43 insertions(+)
+
+diff --git a/iokit/Kernel/arm/LavenderIsp.cpp b/iokit/Kernel/arm/LavenderIsp.cpp
+index d92ac1a..a1375f4 100644
+--- a/iokit/Kernel/arm/LavenderIsp.cpp
++++ b/iokit/Kernel/arm/LavenderIsp.cpp
+@@ -779,6 +779,29 @@ tone_log2(uint32_t v)                   /* 1/256 octaves */
+ 	return (int32_t)(e * 256 + f + (f * (255 - f) * 88 >> 16));
+ }
+ 
++/* lavender (mk_aematrix.py): the mean levels (green above black, x 32) of 16 x 16 parts of the picture */
++#define AEM_N           16
++static uint32_t s_aem_sum[AEM_N * AEM_N], s_aem_n[AEM_N * AEM_N];
++static uint16_t s_aem[2][AEM_N * AEM_N];        /* the last one, the one before */
++static bool s_aem_new;                          /* for the frame whose metadata comes next */
++static int32_t s_aem_on = -1;
++
++static void
++isp_aem(bool own)
++{
++	if (s_aem_on < 0) {
++		s_aem_on = 1;
++		PE_parse_boot_argn("lv_aematrix", &s_aem_on, sizeof(s_aem_on));
++	}
++	for (uint32_t i = 0; i < AEM_N * AEM_N; i++) {
++		const int32_t l = s_aem[0][i];
++		const int32_t v = own ? (int32_t)(s_aem_sum[i] * 32ull / (s_aem_n[i] ? s_aem_n[i] : 1)) : 2 * l - s_aem[1][i];
++		s_aem[1][i] = (uint16_t)l;
++		s_aem[0][i] = (uint16_t)(v < 0 ? 0 : v > 0xffff ? 0xffff : v);
++	}
++	s_aem_new = s_aem_on != 0;
++}
++
+ static void
+ isp_tone(bool front)
+ {
+@@ -1289,16 +1312,23 @@ isp_vfe_fill(const uint8_t *raw, uint32_t rw, uint32_t rh, uint32_t rs, uint32_t
+ 	s_vfe_lazy = pipe && (s_isp_fno & 1) != 0 && lw == W && lh == H;
+ 	lw = W;
+ 	lh = H;
++	if (s_vfe_lazy) {
++		isp_aem(false);
++	}
+ 	if (!s_vfe_lazy) {
+ 	int64_t dr0 = 0, dg0 = 0, db0 = 0;      /* (mk_awbdark.py) */
+ 	uint32_t tone[17], tonen[17];           /* (mk_ltm.py) */
+ 	bzero(s_tone_sum, sizeof(s_tone_sum));
+ 	bzero(s_tone_n, sizeof(s_tone_n));
++	bzero(s_aem_sum, sizeof(s_aem_sum));    /* (mk_aematrix.py) */
++	bzero(s_aem_n, sizeof(s_aem_n));
+ 	for (uint32_t ry = ry0; ry + 1 < ry0 + rhu && ry + 1 < rh; ry += 8) {
+ 		const uint8_t *r0 = raw + (uint64_t)ry * rs, *r1 = r0 + rs;
+ 		sweet_dcache_flush((vm_offset_t)r0, 2 * rs);
+ 		bzero(tone, sizeof(tone));
+ 		bzero(tonen, sizeof(tonen));
++		const uint32_t my = MIN((ry - ry0) * AEM_N / rhu, AEM_N - 1) * AEM_N;   /* (mk_aematrix.py) */
++		uint32_t mx = 0, mn = rwu / AEM_N;
+ 		uint32_t tn = (rx0 * 16 + rw / 2) / rw, tx = ((2 * tn + 1) * rw) / 32;  /* the node, where the next one's part starts */
+ 		for (uint32_t rx = rx0; rx + 1 < rx0 + rwu && rx + 1 < rw; rx += 8) {
+ 			const uint32_t b = (rx >> 2) * 5 + (rx & 3);
+@@ -1318,6 +1348,12 @@ isp_vfe_fill(const uint8_t *raw, uint32_t rw, uint32_t rh, uint32_t rs, uint32_t
+ 			}
+ 			tone[tn] += (uint32_t)(G > 64 ? G - 64 : 0);
+ 			tonen[tn]++;
++			if (rx - rx0 >= mn && mx < AEM_N - 1) { /* (mk_aematrix.py) */
++				mx++;
++				mn = (mx + 1) * rwu / AEM_N;
++			}
++			s_aem_sum[my + mx] += (uint32_t)(G > 64 ? G - 64 : 0);
++			s_aem_n[my + mx]++;
+ 			dg0 += G - 64;
+ 			db0 += B - 64;
+ 			if (G > 96 && G < 960 && R < 960 && B < 960) {
+@@ -1342,6 +1378,7 @@ isp_vfe_fill(const uint8_t *raw, uint32_t rw, uint32_t rh, uint32_t rs, uint32_t
+ 		}
+ 	}
+ 	isp_tone(front != 0);
++	isp_aem(true);
+ 	s_dark[0] = dr0;
+ 	s_dark[1] = dg0;
+ 	s_dark[2] = db0;
+@@ -2603,6 +2640,12 @@ isp_meta_fill(uint8_t *m, uint32_t size, uint32_t at, uint32_t wout, uint32_t ho
+ 			isp_put32(b, len, 0x020, 110);
+ 			isp_put32(b, len, 0x024, (uint32_t)lux);
+ 			isp_put16(b, len, 0x24c, 0x100);        /* exposure bias 0 */
++			if (s_aem_new) {                        /* (mk_aematrix.py) */
++				s_aem_new = false;
++				b[0x250] = b[0x251] = AEM_N;
++				isp_put16(b, len, 0x252, 1);
++				memcpy(b + 0x254, s_aem[0], sizeof(s_aem[0]));
++			}
+ 			isp_put32(b, len, 0x6a4, 0x100);
+ 			isp_put32(b, len, 0x1484, dg);
+ 			break;
+-- 
+2.53.0
+

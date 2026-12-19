@@ -1,0 +1,34 @@
+From 202f696bac08c84b298086de829ae244bdc2263a Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Sat, 19 Dec 2026 14:48:45 +0000
+Subject: [PATCH] lavender: the still is enlarged also past 4096 pixels
+
+---
+ iokit/Kernel/arm/LavenderNeon.cpp | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/iokit/Kernel/arm/LavenderNeon.cpp b/iokit/Kernel/arm/LavenderNeon.cpp
+index f08bbef..5d13f2c 100644
+--- a/iokit/Kernel/arm/LavenderNeon.cpp
++++ b/iokit/Kernel/arm/LavenderNeon.cpp
+@@ -96,13 +96,14 @@ lv_neon_turn(const uint8_t *const src[2], uint8_t *const dst[2], const uint32_t
+  * w, h; the destination's line bytes (luma, chroma), w (a multiple of 16), h. One caller at a time.
+  */
+ bool lv_neon_fit(const uint8_t *sy, const uint8_t *sc, uint8_t *dy, uint8_t *dc, const uint32_t g[8]);
++#define FIT_W   4608u                   /* (mk_wide.py) a time-lapse's still is 4224 wide */
+ bool
+ lv_neon_fit(const uint8_t *sy, const uint8_t *sc, uint8_t *dy, uint8_t *dc, const uint32_t g[8])
+ {
+-	static struct scn_h8 t[2][512];
++	static struct scn_h8 t[2][FIT_W / 8];
+ 	static uint32_t tsw, tdw;
+-	static uint8_t h[2][4096 + 16];
+-	if (g[2] < 32 || g[3] < 4 || g[6] < 16 || g[6] > 4096 || (g[6] & 15) != 0 || g[7] < 2) {
++	static uint8_t h[2][FIT_W + 16];
++	if (g[2] < 32 || g[3] < 4 || g[6] < 16 || g[6] > FIT_W || (g[6] & 15) != 0 || g[7] < 2) {
+ 		return false;
+ 	}
+ 	const struct scn_job j = { sy, sc, g[0], g[1], g[2], g[3], dy, dc, g[4], g[5], g[6], g[7], 0, 0, (g[2] << 16) / g[6],
+-- 
+2.53.0
+

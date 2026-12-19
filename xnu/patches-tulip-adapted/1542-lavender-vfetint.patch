@@ -1,0 +1,83 @@
+From 24c777c59ebf9273e40ee179a5273dbafeb25a36 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Sat, 19 Dec 2026 18:02:06 +0000
+Subject: [PATCH] lavender: the hardware ISP's greys without a green tint
+
+---
+ bsd/dev/sweet_cam.c                   | 16 +++++++++++++++-
+ iokit/Kernel/arm/SweetFramebuffer.cpp |  6 +++---
+ 2 files changed, 18 insertions(+), 4 deletions(-)
+
+diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
+index 3f2a881..211b759 100644
+--- a/bsd/dev/sweet_cam.c
++++ b/bsd/dev/sweet_cam.c
+@@ -1713,9 +1713,12 @@ vf_colour(void)
+ }
+ 
+ /* RGB -> YCbCr (COLOR bit 5): full range BT.601 or video range BT.709 (luma weights Q8, chroma (B - G), (R - G) Q8) */
++static uint32_t vf_tint = 1;                    /* lavender (mk_vfetint.py): lv_vfe_tint */
++
+ static void
+ vf_convert(uint32_t full)
+ {
++	(void)PE_parse_boot_argn("lv_vfe_tint", &vf_tint, sizeof(vf_tint));
+ 	if (full) {
+ 		wr(cr_vfe, 0x7f4, 0x4d);
+ 		wr(cr_vfe, 0x7f8, 0x96);
+@@ -1736,6 +1739,11 @@ vf_convert(uint32_t full)
+ 		wr(cr_vfe, 0x810, 0x0ff60ff6);
+ 	}
+ 	wr(cr_vfe, 0x814, 0x00800080);
++	if (vf_tint) {                          /* (mk_vfetint.py) the second weight is relative to the first; the fraction is dropped */
++		wr(cr_vfe, 0x808, full ? 0x0faa0faa : 0x0fc50fc5);      /* -86, -59 */
++		wr(cr_vfe, 0x810, full ? 0x0fd60fd6 : 0x0fe90fe9);      /* -42, -23 */
++		wr(cr_vfe, 0x814, 0x00810080);
++	}
+ }
+ 
+ static uint32_t
+@@ -2281,8 +2289,14 @@ lv_cam_vfe_colour(const int32_t m[9], uint32_t wr_, uint32_t wb_, uint32_t dg)
+ 	static const unsigned p[3] = { 1, 2, 0 };       /* the VFE's order G B R */
+ 	bool ch = false;
+ 	for (unsigned i = 0; i < 3; i++) {
++		const int32_t *row = m + 3 * p[i];
++		const int32_t sum = (int32_t)(((int64_t)(row[0] + row[1] + row[2]) * dg + 4096) >> 13);
+ 		for (unsigned j = 0; j < 3; j++) {
+ 			int32_t v = (int32_t)(((int64_t)m[3 * p[i] + p[j]] * dg + 4096) >> 13);
++			if (vf_tint && i == j) {        /* (mk_vfetint.py) the row's sum stays the same for all three */
++				const unsigned a = p[(j + 1) % 3], b = p[(j + 2) % 3];
++				v = sum - (int32_t)(((int64_t)row[a] * dg + 4096) >> 13) - (int32_t)(((int64_t)row[b] * dg + 4096) >> 13);
++			}
+ 			v = v < -2048 ? -2048 : v > 2047 ? 2047 : v;
+ 			if (vf_ccm[3 * i + j] != v) {
+ 				vf_ccm[3 * i + j] = v;
+@@ -2290,7 +2304,7 @@ lv_cam_vfe_colour(const int32_t m[9], uint32_t wr_, uint32_t wb_, uint32_t dg)
+ 			}
+ 		}
+ 	}
+-	uint32_t r = wr_ / 2, b = wb_ / 2;
++	uint32_t r = (wr_ + (vf_tint ? 1 : 0)) / 2, b = (wb_ + (vf_tint ? 1 : 0)) / 2;
+ 	if (r != vf_gain_r || b != vf_gain_b) {
+ 		vf_gain_r = r;
+ 		vf_gain_b = b;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index e51249f..e507103 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -292,9 +292,9 @@ sweet_fit_yuv(uint8_t *dst, uint32_t dstRowBytes, uint32_t pw, uint32_t ph, uint
+ 			if (!full) {
+ 				Y = ((Y - 16) * 298) >> 8;
+ 			}
+-			R = Y + ((k[0] * U + k[1] * V) >> 8);
+-			G = Y - ((k[2] * U + k[3] * V) >> 8);
+-			B = Y + ((k[4] * U + k[5] * V) >> 8);
++			R = Y + ((k[0] * U + k[1] * V + 128) >> 8);      /* (rounded: mk_vfetint.py) */
++			G = Y - ((k[2] * U + k[3] * V + 128) >> 8);
++			B = Y + ((k[4] * U + k[5] * V + 128) >> 8);
+ 			R = R < 0 ? 0 : R > 255 ? 255 : R;
+ 			G = G < 0 ? 0 : G > 255 ? 255 : G;
+ 			B = B < 0 ? 0 : B > 255 ? 255 : B;
+-- 
+2.53.0
+

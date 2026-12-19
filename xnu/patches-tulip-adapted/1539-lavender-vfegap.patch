@@ -1,0 +1,133 @@
+From 7656e30482107fd2e1f9262f290869be25a50893 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Sat, 19 Dec 2026 13:45:04 +0000
+Subject: [PATCH] lavender: space between the planes the hardware ISP writes
+
+---
+ bsd/dev/sweet_cam.c              | 23 +++++++++++++++++++----
+ iokit/Kernel/arm/LavenderIsp.cpp | 12 +++++++-----
+ 2 files changed, 26 insertions(+), 9 deletions(-)
+
+diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
+index cff9902..3f2a881 100644
+--- a/bsd/dev/sweet_cam.c
++++ b/bsd/dev/sweet_cam.c
+@@ -1571,7 +1571,8 @@ cam_live_linger(uint32_t res, uint32_t front)
+  * (lv_cam_vfe_frame). Configured before CAMIF starts, restarted for another size.
+  */
+ #define VF_NB           3
+-#define VF_BUF          (2048u * 1536u * 3u / 2u)
++#define VF_GAP          4096u                   /* (mk_vfegap.py) between the planes: the luma's writer goes past its end */
++#define VF_BUF          (2048u * 1536u * 3u / 2u + VF_GAP)
+ static uint32_t vf_en = 1;                      /* lv_vfe_pix */
+ static uint64_t vf_pa[VF_NB];
+ static vm_offset_t vf_va[VF_NB];
+@@ -1772,6 +1773,20 @@ vf_scaler(uint32_t b, uint32_t iw, uint32_t ih, uint32_t ow, uint32_t oh)
+ 	wr(cr_vfe, b + 0x64, oh / 2 - 1);
+ }
+ 
++/* lavender (mk_vfegap.py): where the chroma plane begins */
++uint32_t lv_cam_vfe_chroma(uint32_t w, uint32_t h);
++uint32_t
++lv_cam_vfe_chroma(uint32_t w, uint32_t h)
++{
++	static int gap = -1;
++	if (gap < 0) {
++		int v = 1;
++		(void)PE_parse_boot_argn("lv_vfe_gap", &v, sizeof(v));
++		gap = v != 0 ? (int)VF_GAP : 0;
++	}
++	return w * h + (uint32_t)gap;
++}
++
+ /* write master n: frame based, a w x h plane at pa (ping = pong) */
+ static void
+ vf_wm_addr(uint32_t n, uint64_t pa, uint32_t size)
+@@ -2054,7 +2069,7 @@ vf_start(void)
+ 	const uint32_t w = vf_want_w, h = vf_want_h, cx = vf_want_x & ~1u, cy = vf_want_y & ~1u;
+ 	const uint32_t cw = vf_want_cw & ~1u, ch = vf_want_ch & ~1u;
+ 	vf_gen = vf_want_gen;
+-	if (w < 64 || h < 64 || (w & 15) != 0 || (h & 1) != 0 || w * h * 3 / 2 > VF_BUF || cw < w / 4 || ch < h / 4 ||
++	if (w < 64 || h < 64 || (w & 15) != 0 || (h & 1) != 0 || w * h * 3 / 2 + VF_GAP > VF_BUF || cw < w / 4 || ch < h / 4 ||
+ 	    cx + cw > cr_w || cy + ch > cr_h) {
+ 		printf("LV VFE: pixel path: no %ux%u from %ux%u at %u,%u\n", w, h, cw, ch, cx, cy);
+ 		return;
+@@ -2125,7 +2140,7 @@ vf_start(void)
+ 	vf_latest = ~0u;
+ 	vf_hold = ~0u;
+ 	vf_wm(2, vf_pa[0], w, h, 0x0300017f);
+-	vf_wm(3, vf_pa[0] + w * h, w, h / 2, 0x048000ff);
++	vf_wm(3, vf_pa[0] + lv_cam_vfe_chroma(w, h), w, h / 2, 0x048000ff);
+ 	wr(cr_vfe, 0x094, 0x0035u << 16 | 0x0001);
+ 	wr(cr_vfe, 0x05c, rd(cr_vfe, 0x05c) | 0x0c13);
+ 	wr(cr_vfe, 0x060, 0xffffffffu);
+@@ -2189,7 +2204,7 @@ vf_irq(uint32_t s0)
+ 		vf_cur = vf_prog;
+ 		vf_prog = vf_next(vf_cur);
+ 		vf_wm_addr(2, vf_pa[vf_prog], vf_w * vf_h);
+-		vf_wm_addr(3, vf_pa[vf_prog] + vf_w * vf_h, vf_w * vf_h / 2);
++		vf_wm_addr(3, vf_pa[vf_prog] + lv_cam_vfe_chroma(vf_w, vf_h), vf_w * vf_h / 2);
+ 		if (vf_col_done != vf_col_gen) {
+ 			vf_col_done = vf_col_gen;
+ 			vf_colour();
+diff --git a/iokit/Kernel/arm/LavenderIsp.cpp b/iokit/Kernel/arm/LavenderIsp.cpp
+index a1375f4..40a0632 100644
+--- a/iokit/Kernel/arm/LavenderIsp.cpp
++++ b/iokit/Kernel/arm/LavenderIsp.cpp
+@@ -991,6 +991,7 @@ extern "C" int lv_cam_vfe_frame(uint64_t *pa, uint32_t *w, uint32_t *h, uint32_t
+ extern "C" uint32_t lv_cam_cpp_enabled(void);         /* lavender (mk_cpp.py): the camera post processor */
+ extern "C" bool lv_cam_cpp_begin(const uint64_t pl[4], const uint32_t st[2], uint32_t W, uint32_t H, uint32_t dg);
+ extern "C" bool lv_cam_cpp_end(void);
++extern "C" uint32_t lv_cam_vfe_chroma(uint32_t w, uint32_t h);  /* (mk_vfegap.py) the chroma plane's offset */
+ extern "C" void lv_cam_cpp_strength(uint32_t y, uint32_t cb, uint32_t cr);        /* (mk_cppstill.py) */
+ extern "C" uint64_t topaz_gpu_pool_alloc(uint64_t size, void **va);
+ extern "C" void *topaz_gpu_pool_cached(uint64_t pa);
+@@ -1258,7 +1259,7 @@ isp_vfe_fill(const uint8_t *raw, uint32_t rw, uint32_t rh, uint32_t rs, uint32_t
+ 		if (cv[i].pa == pa) {
+ 			src = cv[i].va;
+ 		} else if (cv[i].pa == 0) {
+-			IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(pa, 2048u * 1536u * 3u / 2u,
++			IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(pa, 2048u * 1536u * 3u / 2u + 4096u,
+ 			    kIODirectionInOut | (kIOCopybackCache << kIOMemoryBufferCacheShift), TASK_NULL);
+ 			IOMemoryMap *map = md != NULL ? md->map(kIOMapCopybackCache) : NULL;
+ 			if (map != NULL) {
+@@ -1274,7 +1275,8 @@ isp_vfe_fill(const uint8_t *raw, uint32_t rw, uint32_t rh, uint32_t rs, uint32_t
+ 	if (src == NULL) {
+ 		return false;
+ 	}
+-	const uint8_t *const srcc = src + (uint64_t)fw * fh;
++	const uint32_t coff = lv_cam_vfe_chroma(fw, fh);
++	const uint8_t *const srcc = src + coff;
+ 	const bool rot = front && s_front_rot != 0;
+ 	/* lavender (mk_cpp.py): the noise reduction, straight into the surface, or into a buffer when the picture is still
+ 	 * to be turned, enlarged or wanted twice. It works while the statistics below are gathered */
+@@ -1285,7 +1287,7 @@ isp_vfe_fill(const uint8_t *raw, uint32_t rw, uint32_t rh, uint32_t rs, uint32_t
+ 		direct = !pipe && !grow && !rot && s_job.va2 == NULL && d != NULL && d->gpuPool && d->scanoutPhys != 0 &&
+ 		    cp->bytesPerRow == yp->bytesPerRow;
+ 		if (direct) {
+-			const uint64_t pl[4] = { pa, pa + (uint64_t)fw * fh, d->scanoutPhys + yp->offset, d->scanoutPhys + cp->offset };
++			const uint64_t pl[4] = { pa, pa + coff, d->scanoutPhys + yp->offset, d->scanoutPhys + cp->offset };
+ 			const uint32_t st[2] = { fw, yp->bytesPerRow };
+ 			/* no line of it in the caches, else it would land on the new picture */
+ 			sweet_dcache_flush((vm_offset_t)(va + yp->offset), yp->bytesPerRow * H);
+@@ -1293,7 +1295,7 @@ isp_vfe_fill(const uint8_t *raw, uint32_t rw, uint32_t rh, uint32_t rs, uint32_t
+ 			cpp = lv_cam_cpp_begin(pl, st, sw, sh, s_cam_dg);
+ 		} else {
+ 			const uint32_t k = s_cpp_cur ^= 1;
+-			const uint64_t pl[4] = { pa, pa + (uint64_t)fw * fh, s_cpp_pa[k], s_cpp_pa[k] + (uint64_t)sw * sh };
++			const uint64_t pl[4] = { pa, pa + coff, s_cpp_pa[k], s_cpp_pa[k] + (uint64_t)sw * sh };
+ 			const uint32_t st[2] = { fw, sw };
+ 			cpp = s_cpp_va[k] != NULL && sw * sh * 3 / 2 <= ISP_CPP_BUF && lv_cam_cpp_begin(pl, st, sw, sh, s_cam_dg);
+ 			if (cpp && pipe) {
+@@ -1303,7 +1305,7 @@ isp_vfe_fill(const uint8_t *raw, uint32_t rw, uint32_t rh, uint32_t rs, uint32_t
+ 			}
+ 		}
+ 	}
+-	sweet_dcache_flush((vm_offset_t)src, cpp ? fw * fh : fw * fh * 3 / 2);
++	sweet_dcache_flush((vm_offset_t)src, cpp ? fw * fh : coff + fw * fh / 2);
+ 	/* the statistics, as the conversion gathers them: G above black, the white balance's mid-tone and near-grey cells */
+ 	uint64_t gsum = 0, gn = 0, wr = 0, wg = 0, wb = 0, wn = 0, nr = 0, ng = 0, nb = 0, nn = 0;
+ 	const int64_t awr = s_cam_wb_r, awb = s_cam_wb_b;
+-- 
+2.53.0
+

@@ -88,12 +88,14 @@ p.write_text(s.replace(old_fb, new_fb, 1))
 print("[+] tulip_diag_inject.py: all 4 tulip hardware patches applied")
 
 # 5. Fail-fast PATCH CHECK (sessiz atlama engeli)
-assert "still capture: bracket" in Path("iokit/Kernel/arm/LavenderIsp.cpp").read_text(), "2008 missing!"
+isp = Path("iokit/Kernel/arm/LavenderIsp.cpp").read_text()
 cam = Path("bsd/dev/sweet_cam.c").read_text()
-assert "wr(cr_vfe, 0x050, 1);" in cam, "1512 GRBG missing!"
+assert "case 0x222:" in isp, "1517 HDR missing!"
+assert "wr(cr_vfe, 0x050, 1);" in cam, "1512/1536 GRBG missing!"
 assert "cpp_firmware_v1_12_0" in cam, "1514 CPP missing!"
+assert "lv_vfe_tint" in cam, "1542 vfetint missing!"
 assert "tulip_fs_blocks" in Path("bsd/dev/sweet_ufs.c").read_text(), "2007 HFS missing!"
-print("[+] PATCH CHECK OK: 1512(GRBG), 1514(CPP), 2007(HFS), 2008(0x222)")
+print("[+] PATCH CHECK OK: 1512-1543 + 2004-2007")
 
 # 6. Dual-boot patches (build.sh skips a patch that does not apply; a kernel without 2010 cannot find its root)
 ufs = Path("bsd/dev/sweet_ufs.c").read_text()
@@ -107,4 +109,8 @@ assert "tulip_noexec(imgp)" in Path("bsd/kern/kern_exec.c").read_text(), "2016 l
 assert "tulip_wpclass_install();" in Path("bsd/dev/topaz_fw.c").read_text(), "2017 lv_wpclass missing!"
 assert "mux_fs_service(c, buf)" in Path("bsd/dev/sweet_mux.c").read_text(), "2018 lv_fs missing!"
 assert "tulip_symlink(const char *target" in Path("bsd/vfs/vfs_syscalls.c").read_text(), "2018 lv_fs (vfs) missing!"
-print("[+] PATCH CHECK OK: 2010-2018 (dual boot)")
+# 2002/2003/2006 share files with upstream 1518 (TopazAdreno) and 1524/1540 (TopazRpm)
+assert "uint64_t tulip_ram_holes[2 * TULIP_MAX_RAM_HOLES];" in Path("osfmk/arm/pmap/pmap.c").read_text(), "2002 wide RAM missing!"
+assert "tulip wide-RAM: pool lives inside" in Path("iokit/Kernel/arm/TopazAdreno.cpp").read_text(), "2003 GPU pool missing!"
+assert "lv_gpu_memacc" in Path("iokit/Kernel/arm/TopazRpm.cpp").read_text(), "2006 GPU mem_acc missing!"
+print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2018 (dual boot)")

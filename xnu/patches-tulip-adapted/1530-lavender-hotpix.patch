@@ -1,0 +1,124 @@
+From 1baed109fe0cc34efde14b25cbe3cdcd79d80c50 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Sat, 19 Dec 2026 06:38:21 +0000
+Subject: [PATCH] lavender: hot pixels
+
+---
+ bsd/dev/sweet_cam.c                | 31 +++++++++++++++++++++++++++++-
+ iokit/Kernel/arm/LavenderIspNeon.h | 13 ++++++++++++-
+ iokit/Kernel/arm/LavenderNeon.cpp  |  2 ++
+ 3 files changed, 44 insertions(+), 2 deletions(-)
+
+diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
+index 1d5e5e1..e750489 100644
+--- a/bsd/dev/sweet_cam.c
++++ b/bsd/dev/sweet_cam.c
+@@ -1666,10 +1666,39 @@ vf_gamma(void)
+ }
+ 
+ /* white balance (demosaic gains, Q7: G B | R, twice) and the colour matrix (Q7, 12-bit fields, G B R order) */
++static uint32_t vf_hot = ~0u;           /* lavender (mk_hotpix.py) */
++
++static bool
++vf_hot_on(void)
++{
++	if (vf_hot == ~0u) {
++		vf_hot = 1;
++		(void)PE_parse_boot_argn("lv_hotpix", &vf_hot, sizeof(vf_hot));
++	}
++	return vf_hot != 0;
++}
++
++/* how far a raw sample may stand out for the photos' conversion; 0: no look */
++uint32_t lv_cam_hot(void);
++uint32_t
++lv_cam_hot(void)
++{
++	return vf_hot_on() && cam_live_want_gain >= 0x100 ? 40 : 0;
++}
++
+ static void
+ vf_colour(void)
+ {
+ 	const uint32_t gb = vf_gain_b << 16 | vf_gain_g;
++	if (vf_hot_on() && vf_gain_g != 0 && vf_gain_r != 0 && vf_gain_b != 0) {        /* (mk_hotpix.py) the ratios, Q12 */
++		wr(cr_vfe, 0x5c4, 0x384);
++		wr(cr_vfe, 0x5c8, vf_gain_r * 4096 / vf_gain_g);
++		wr(cr_vfe, 0x5cc, vf_gain_b * 4096 / vf_gain_g);
++		wr(cr_vfe, 0x5d0, vf_gain_g * 4096 / vf_gain_r);
++		wr(cr_vfe, 0x5d4, vf_gain_g * 4096 / vf_gain_b);
++		wr(cr_vfe, 0x5d8, 0x01000100);
++		wr(cr_vfe, 0x5dc, 0x01002040);
++	}
+ 	wr(cr_vfe, 0x6fc, gb);
+ 	wr(cr_vfe, 0x700, vf_gain_r);
+ 	wr(cr_vfe, 0x70c, gb);
+@@ -2069,7 +2098,7 @@ vf_start(void)
+ 	vf_col_done = vf_col_gen;
+ 	vf_convert(vf_want_full);
+ 	/* modules: linearization, demux, demosaic + its colour; matrix, gamma, YCbCr; the viewfinder scaler and crop */
+-	wr(cr_vfe, 0x040, vf_lsc(true) ? 0x706 : 0x606);      /* (mk_lsc.py) lens shading */
++	wr(cr_vfe, 0x040, (vf_lsc(true) ? 0x706 : 0x606) | (vf_hot_on() ? 0x40 : 0));      /* (mk_lsc.py) lens shading */
+ 	wr(cr_vfe, 0x048, 0x2a);
+ 	wr(cr_vfe, 0x04c, 0x19);
+ 	static const uint32_t ct[8] = { 0x400, 0, 0x4000000, 0, 0, 0x400, 0xffffff, 0 };    /* the output's transform: none */
+diff --git a/iokit/Kernel/arm/LavenderIspNeon.h b/iokit/Kernel/arm/LavenderIspNeon.h
+index ce50e36..56a2f46 100755
+--- a/iokit/Kernel/arm/LavenderIspNeon.h
++++ b/iokit/Kernel/arm/LavenderIspNeon.h
+@@ -29,6 +29,7 @@ struct ispn_job {
+ 	uint32_t gain[3];                       /* R G B: digital gain x white balance, 1.0 = 65536 */
+ 	uint32_t ax0, ax1, ay0, ay1;            /* the AF window, output samples */
+ 	uint32_t awr, awb;                      /* the white balance in force / 256 (the near-grey test) */
++	uint32_t hot;                           /* (mk_hotpix.py) a sample this far above both its neighbours is no light; 0: no look */
+ 	const uint16_t *lsc;                    /* (mk_lsc.py) R, Gr, Gb, B: 17 x 13 gains over the raw frame, 1024 = 1.0; or NULL */
+ 	/* set by ispn_prepare */
+ 	int16_t gm[3];
+@@ -245,13 +246,23 @@ ispn_code(const struct ispn_job *j, uint8_t *d, const uint8_t *s, uint32_t r, bo
+ 	const uint32_t n = j->rw;
+ 	uint32x4_t gs = vdupq_n_u32(0);
+ 	uint8_t tail[32];
++	const uint16x8_t far = vdupq_n_u16((uint16_t)j->hot);
++	uint16x8_t last = vdupq_n_u16(1023);    /* (the first two samples are not looked at) */
+ 	for (uint32_t x = 0; x < n; x += 16, s += 20) {
+ 		const uint8_t *q = s;
+ 		if (x + 16 == n) {                      /* 20 bytes left, 26 are read */
+ 			memcpy(tail, s, 20);
+ 			q = tail;
+ 		}
+-		const uint16x8_t p0 = vqsubq_u16(ispn_unp8(q, &un), black), p1 = vqsubq_u16(ispn_unp8(q + 10, &un), black);
++		uint16x8_t p0 = vqsubq_u16(ispn_unp8(q, &un), black), p1 = vqsubq_u16(ispn_unp8(q + 10, &un), black);
++		if (j->hot != 0) {                      /* (mk_hotpix.py) */
++			const uint16x8_t next = x + 16 < n ? vqsubq_u16(ispn_unp8(s + 20, &un), black) : vdupq_n_u16(1023);
++			const uint16x8_t m0 = vmaxq_u16(vextq_u16(last, p0, 6), vextq_u16(p0, p1, 2));
++			const uint16x8_t m1 = vmaxq_u16(vextq_u16(p0, p1, 6), vextq_u16(p1, next, 2));
++			last = p1;
++			p0 = vbslq_u16(vcgtq_u16(p0, vaddq_u16(m0, far)), m0, p0);
++			p1 = vbslq_u16(vcgtq_u16(p1, vaddq_u16(m1, far)), m1, p1);
++		}
+ 		if (gsum != NULL) {
+ 			gs = vpadalq_u16(vpadalq_u16(gs, vandq_u16(p0, green)), vandq_u16(p1, green));
+ 		}
+diff --git a/iokit/Kernel/arm/LavenderNeon.cpp b/iokit/Kernel/arm/LavenderNeon.cpp
+index eb1087a..f08bbef 100644
+--- a/iokit/Kernel/arm/LavenderNeon.cpp
++++ b/iokit/Kernel/arm/LavenderNeon.cpp
+@@ -17,6 +17,7 @@ bool lv_ispn_begin(const uint8_t *raw, const uint32_t *geo, const uint32_t *gain
+     uint32_t awb, bool front, bool full, const int16_t *col, const int16_t *nr);
+ void lv_ispn_colour(const int32_t *m, bool full, bool m709, int16_t *col);
+ const uint16_t *lv_cam_lsc(unsigned front);             /* lavender (mk_lsc.py) */
++uint32_t lv_cam_hot(void);                              /* (mk_hotpix.py) */
+ void
+ lv_ispn_colour(const int32_t *m, bool full, bool m709, int16_t *col)            /* lavender (mk_ispccm.py) */
+ {
+@@ -57,6 +58,7 @@ lv_ispn_begin(const uint8_t *raw, const uint32_t *geo, const uint32_t *gain, con
+ 	j->ay1 = af[3];
+ 	j->awr = awr;
+ 	j->awb = awb;
++	j->hot = lv_cam_hot();                  /* (mk_hotpix.py) */
+ 	j->lsc = lv_cam_lsc(front);             /* (mk_lsc.py) */
+ 	ispn_prepare(j);
+ 	return true;
+-- 
+2.53.0
+

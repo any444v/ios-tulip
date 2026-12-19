@@ -1,0 +1,42 @@
+From dfe21e4adcd44d359fee6d70a6fee8785f1b087e Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Sat, 19 Dec 2026 02:59:23 +0000
+Subject: [PATCH] lavender: the GPU pool in chunks of 32 MB
+
+---
+ bsd/dev/sweet_cam.c              | 4 ++--
+ iokit/Kernel/arm/TopazAdreno.cpp | 2 +-
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
+index 8ba4139..5b372a5 100644
+--- a/bsd/dev/sweet_cam.c
++++ b/bsd/dev/sweet_cam.c
+@@ -2031,9 +2031,9 @@ static uint32_t sh_w, sh_h, sh_stride;
+ static uint64_t
+ sh_pa(void)
+ {
+-	extern unsigned long gPhysBase;         /* iOS's RAM starts here; the GPU pool below it has whole 64 MB chunks */
++	extern unsigned long gPhysBase;         /* iOS's RAM starts here; the GPU pool below it has whole 32 MB chunks */
+ 	const uint64_t pool = 0xA1000000ull, base = (uint64_t)gPhysBase;
+-	if (base < pool || base > 0xC0000000ull || ((base - pool) & ((64u << 20) - 1)) < SH_BUF) {
++	if (base < pool || base > 0xC0000000ull || ((base - pool) & ((32u << 20) - 1)) < SH_BUF) {
+ 		return 0;
+ 	}
+ 	return base - SH_BUF;
+diff --git a/iokit/Kernel/arm/TopazAdreno.cpp b/iokit/Kernel/arm/TopazAdreno.cpp
+index 1e3aea7..100bafa 100644
+--- a/iokit/Kernel/arm/TopazAdreno.cpp
++++ b/iokit/Kernel/arm/TopazAdreno.cpp
+@@ -178,7 +178,7 @@ kbuf_pa(struct kbuf *b, uint64_t off)
+ #define GPU_POOL_BASE       0xA1000000ull       /* lavender: free low RAM after pstore (0xa0400000) */
+ #define GPU_POOL_MAX        0x40000000ull       /* 1 GB at most */
+ #define GPU_POOL_UNIT       0x10000ull          /* 64 KB */
+-#define GPU_POOL_CHUNK      0x4000000ull        /* 64 MB: mapped on first use (1 GB at once is more IO space than there is) */
++#define GPU_POOL_CHUNK      0x2000000ull        /* 32 MB (mk_pool32.py): mapped on first use (1 GB at once is more IO space than there is) */
+ #define GPU_POOL_CHUNKS     (GPU_POOL_MAX / GPU_POOL_CHUNK)
+ #define GPU_POOL_SIZE       gpu_pool_size()
+ 
+-- 
+2.53.0
+

@@ -1,16 +1,16 @@
-From f20fbec64bef44f14a407db574c338db535f5fa1 Mon Sep 17 00:00:00 2001
+From a41e5950e4964ea5e0dd1501baf627b4927c94e0 Mon Sep 17 00:00:00 2001
 From: lv <lv@localhost>
-Date: Fri, 18 Dec 2026 21:06:07 +0000
+Date: Fri, 18 Dec 2026 23:15:05 +0000
 Subject: [PATCH] lavender: the camera post processor (CPP): power, firmware,
  messages
 
 ---
- bsd/dev/sweet_cam.c              | 522 ++++++++++++++++++++++++++++++-
- iokit/Kernel/arm/LavenderIsp.cpp |  54 +++-
- 2 files changed, 570 insertions(+), 6 deletions(-)
+ bsd/dev/sweet_cam.c              | 594 ++++++++++++++++++++++++++++++-
+ iokit/Kernel/arm/LavenderIsp.cpp |  98 ++++-
+ 2 files changed, 679 insertions(+), 13 deletions(-)
 
 diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
-index dfb61a7..6e1d77c 100644
+index dfb61a7..2f84800 100644
 --- a/bsd/dev/sweet_cam.c
 +++ b/bsd/dev/sweet_cam.c
 @@ -15,6 +15,7 @@
@@ -113,7 +113,7 @@ index dfb61a7..6e1d77c 100644
  	/* everything back */
  	for (unsigned i = CAM_FIRST_RESET; i < CAM_NPINS; i++) {
  		wr(cam_pins[i].va, 4, 0);
-@@ -2467,6 +2527,466 @@ lv_cam_live_stop(void)
+@@ -2467,6 +2527,538 @@ lv_cam_live_stop(void)
  	cam_live_on = 0;
  }
  
@@ -197,7 +197,7 @@ index dfb61a7..6e1d77c 100644
 +	for (unsigned i = 5; i-- > 0;) {
 +		(void)cam_branch(cp_br[i].off, false, cp_br[i].name);
 +	}
-+	wr(cam_mmcc, 0x36d4, rd(cam_mmcc, 0x36d4) | 1);
++	wr(cam_mmcc, 0x36d4, (rd(cam_mmcc, 0x36d4) & ~2u) | 1);
 +	(void)cam_rcg(0x3640, 0, "cpp");
 +}
 +
@@ -206,7 +206,7 @@ index dfb61a7..6e1d77c 100644
 +cp_rx_empty(void)
 +{
 +	for (int i = 0; i < 4000; i++) {
-+		if ((rd(cp_mc, 0x1c) & 2) == 0) {
++		if (rd(cp_mc, 0x1c) & 1) {
 +			return true;
 +		}
 +		delay(5);
@@ -257,6 +257,22 @@ index dfb61a7..6e1d77c 100644
 +	return true;
 +}
 +
++/* the core's power domain in the hands of the firmware, which switches it between frames (bit 1), or on for good */
++static bool
++cp_domain(bool hw)
++{
++	uint32_t v = rd(cam_mmcc, 0x36d4) & ~2u;
++	wr(cam_mmcc, 0x36d4, hw ? v | 2 : v);
++	delay(2);
++	for (int i = 0; i < 500 && !hw; i++) {
++		if (rd(cam_mmcc, 0x36d4) & (1u << 31)) {
++			return true;
++		}
++		delay(20);
++	}
++	return hw;
++}
++
 +static bool
 +cp_boot(void)
 +{
@@ -273,6 +289,7 @@ index dfb61a7..6e1d77c 100644
 +		return false;
 +	}
 +	wr(cp_hw, 0x00c, 0);
++	cp_domain(true);
 +	if (!cp_expect(0x0a0a4b4f, "the firmware's check") || !cp_expect(CP_CMD, "the prompt after it") || !cp_rx_empty() ||
 +	    !cp_push(jump, 2) || !cp_expect(CP_CMD, "the start") || !cp_expect(1, "the start's length") ||
 +	    !cp_expect(1, "the start's answer") || !cp_expect(CP_TRAILER, "the start's end")) {
@@ -313,10 +330,10 @@ index dfb61a7..6e1d77c 100644
 +		}
 +	}
 +	uint64_t t0 = mach_absolute_time(), ns;
-+	uint32_t clk = 0x504;                           /* GPLL0 / 2.5: 240 MHz */
++	uint32_t clk = 0x503;                           /* GPLL0 / 2: 300 MHz, as the VFE; 240 is too slow for 60 frames/s */
 +	(void)PE_parse_boot_argn("lv_cpp_clk", &clk, sizeof(clk));
 +	bool ok = cam_rcg(0x3640, clk, "cpp");
-+	wr(cam_mmcc, 0x36d4, rd(cam_mmcc, 0x36d4) & ~1u);
++	wr(cam_mmcc, 0x36d4, rd(cam_mmcc, 0x36d4) & ~3u);
 +	for (int i = 0; i < 500 && !(rd(cam_mmcc, 0x36d4) & (1u << 31)); i++) {
 +		delay(20);
 +	}
@@ -346,19 +363,28 @@ index dfb61a7..6e1d77c 100644
 +	return true;
 +}
 +
++static bool cp_answer(uint32_t want, uint32_t ms);
++static bool cp_flight;                  /* a message is out, its answer not yet taken */
++
 +static void
 +cp_off(void)
 +{
 +	if (!cp_up) {
 +		return;
 +	}
++	if (cp_flight) {                                /* the frame at work ends first */
++		cp_flight = false;
++		(void)cp_answer(2, 50);
++	}
 +	wr(cp_mc, 0x00c, 0);
++	if (cp_domain(false)) {                         /* (its registers do not answer without power) */
 +	wr(cp_hw, 0x00c, 0);
 +	wr(cp_hw, 0x014, 0xfffff);
 +	wr(cp_hw, 0x16c, 1);                            /* its bus transfers stop */
 +	delay(1000);
 +	wr(cp_hw, 0x008, 0x3df77);
 +	delay(1000);
++	}
 +	wr(cp_mc, 0x030, 0);
 +	cp_power_off();
 +	cp_up = false;
@@ -366,30 +392,46 @@ index dfb61a7..6e1d77c 100644
 +}
 +
 +static uint32_t cp_frames, cp_odd, cp_fails, cp_us;
-+
-+/* a message (id: its command, w: from CP_CMD to the trailer) and the answer `want`; false: refused or none */
-+static bool
-+cp_message(uint32_t id, const uint32_t *w, uint32_t n, uint32_t want, uint32_t ms)
++static void
++cp_state(const char *what)
 +{
-+	uint32_t v = 0;
++	const uint32_t pd = rd(cam_mmcc, 0x36d4);
++	printf("LV CPP: %s: IRQ 0x%08x, RX 0x%08x, TX 0x%08x, domain 0x%08x, core 0x%08x\n", what, rd(cp_mc, 0x004),
++	    rd(cp_mc, 0x01c), rd(cp_mc, 0x014), pd, cp_domain(false) ? rd(cp_hw, 0x010) : 0);
++}
++
++/* a message: id: its command, w: from CP_CMD to the trailer */
++static bool
++cp_send(uint32_t id, const uint32_t *w, uint32_t n)
++{
 +	for (int i = 0; i < 32 && (rd(cp_mc, 0x14) & 2); i++) {
 +		(void)rd(cp_mc, 0x10);                  /* (an answer nobody read) */
 +	}
-+	wr(cp_mc, 0x008, 0xffffffffu);
 +	if (!cp_rx_empty()) {
++		cp_state("the FIFO stays full before a message");
 +		return false;
 +	}
 +	wr(cp_mc, 0x18, id);
 +	for (uint32_t i = 0; i < n; i++) {
-+		if ((i & 511) == 511 && !cp_rx_empty()) {
++		if (((i + 1) & 511) == 0 && !cp_rx_empty()) {
++			cp_state("the FIFO stays full in a message");
 +			return false;
 +		}
 +		wr(cp_mc, 0x18, w[i]);
 +	}
++	return true;
++}
++
++/* its answer; false: another one than want, or none within ms */
++static bool
++cp_answer(uint32_t want, uint32_t ms)
++{
++	uint32_t v = 0;
 +	for (int k = 0; k < 4; k++) {
 +		uint32_t len = 0, st = 0;
 +		if (!cp_word(&v, ms) || v != CP_CMD || !cp_word(&len, 5) || len == 0 || len > 16) {
-+			printf("LV CPP: no answer (0x%08x %u; IRQ 0x%08x, core 0x%08x)\n", v, len, rd(cp_mc, 0x004), rd(cp_hw, 0x010));
++			printf("LV CPP: 0x%08x %u\n", v, len);
++			cp_state("no answer");
 +			return false;
 +		}
 +		for (uint32_t i = 0; i < len; i++) {
@@ -403,6 +445,7 @@ index dfb61a7..6e1d77c 100644
 +			return false;
 +		}
 +		if (st == want) {
++			wr(cp_mc, 0x008, rd(cp_mc, 0x004));
 +			return true;
 +		}
 +		if (st != 9) {
@@ -517,7 +560,7 @@ index dfb61a7..6e1d77c 100644
 +	return r;
 +}
 +
-+static uint32_t cp_want = 1, cp_y = 12, cp_c = 20, cp_wy = 16, cp_wc = 16;
++static uint32_t cp_want = 1, cp_y = 12, cp_c = 14, cp_wy = 16, cp_wc = 16;
 +
 +uint32_t lv_cam_cpp_enabled(void);
 +uint32_t
@@ -537,10 +580,14 @@ index dfb61a7..6e1d77c 100644
 +	return cp_want != 0 && !cp_bad;
 +}
 +
-+/* a W x H picture (pl, st: see cp_packet) through the noise reduction, dg: the digital gain in it (256: none) */
-+bool lv_cam_cpp_run(const uint64_t pl[4], const uint32_t st[2], uint32_t W, uint32_t H, uint32_t dg);
++static uint64_t cp_t0;
++static uint32_t cp_cur[4];              /* the frame in work: size, widths */
++
++/* a W x H picture (pl, st: see cp_packet) into the noise reduction, dg: the digital gain in it (256: none). true: it is
++ * at work, and lv_cam_cpp_end says how it went (one frame at a time) */
++bool lv_cam_cpp_begin(const uint64_t pl[4], const uint32_t st[2], uint32_t W, uint32_t H, uint32_t dg);
 +bool
-+lv_cam_cpp_run(const uint64_t pl[4], const uint32_t st[2], uint32_t W, uint32_t H, uint32_t dg)
++lv_cam_cpp_begin(const uint64_t pl[4], const uint32_t st[2], uint32_t W, uint32_t H, uint32_t dg)
 +{
 +	if (!lv_cam_cpp_enabled() || (W & 15) != 0 || (H & 3) != 0 || W < 320 || W > 2560 || H < 64 || H > 2160) {
 +		return false;
@@ -550,28 +597,53 @@ index dfb61a7..6e1d77c 100644
 +			return false;
 +		}
 +	}
-+	bool ok = false;
 +	cp_take();
-+	if (cam_live_up && cp_on()) {
++	if (!cp_flight && cam_live_up && cp_on()) {
 +		const uint32_t g = cp_sqrt((uint32_t)MIN((uint64_t)cam_live_want_gain * dg / 0x20, 1u << 20));       /* 16: 1x */
 +		const uint32_t wy = MAX(MIN(cp_y * g / 16, 400), 1), wc = MAX(MIN(cp_c * g / 16, 800), 1);
 +		const uint32_t n = cp_packet(pl, st, W, H, wy, wc, cp_wy, cp_wc);
-+		uint64_t t0 = mach_absolute_time(), ns;
++		cp_t0 = mach_absolute_time();
++		cp_cur[0] = W;
++		cp_cur[1] = H;
++		cp_cur[2] = wy;
++		cp_cur[3] = wc;
 +		if (n != 0) {
-+			ok = cp_message(6, cp_msg, n, 2, 100);
-+			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
-+			cp_us = (uint32_t)(ns / 1000);
-+			if (ok) {
-+				if (cp_frames++ % 300 == 0) {
-+					printf("LV CPP: frame %u: %ux%u in %u us, widths %u %u (gain %u/16), odd answers %u, failures %u\n",
-+					    cp_frames, W, H, cp_us, wy, wc, g * g / 16, cp_odd, cp_fails);
-+				}
-+			} else {
-+				printf("LV CPP: frame %u (%ux%u) failed after %u us\n", cp_frames, W, H, cp_us);
-+				cp_off();                       /* the next frame starts it anew */
-+				cp_bad = ++cp_fails >= 5;
++			if (cp_send(6, cp_msg, n)) {
++				cp_flight = true;
++				cp_give();
++				return true;
 +			}
++			cp_off();
++			cp_bad = ++cp_fails >= 5;
 +		}
++	}
++	cp_give();
++	return false;
++}
++
++bool lv_cam_cpp_end(void);
++bool
++lv_cam_cpp_end(void)
++{
++	uint64_t ns;
++	cp_take();
++	if (!cp_flight) {                               /* (the camera went off meanwhile) */
++		cp_give();
++		return false;
++	}
++	cp_flight = false;
++	const bool ok = cp_answer(2, 100);
++	absolutetime_to_nanoseconds(mach_absolute_time() - cp_t0, &ns);
++	cp_us = (uint32_t)(ns / 1000);
++	if (ok) {
++		if (cp_frames++ % 1800 == 0) {
++			printf("LV CPP: frame %u: %ux%u in %u us, widths %u %u, odd answers %u, failures %u\n", cp_frames, cp_cur[0],
++			    cp_cur[1], cp_us, cp_cur[2], cp_cur[3], cp_odd, cp_fails);
++		}
++	} else {
++		printf("LV CPP: frame %u (%ux%u) failed after %u us\n", cp_frames, cp_cur[0], cp_cur[1], cp_us);
++		cp_off();                               /* the next frame starts it anew */
++		cp_bad = ++cp_fails >= 5;
 +	}
 +	cp_give();
 +	return ok;
@@ -581,81 +653,135 @@ index dfb61a7..6e1d77c 100644
   * lavender (mk_jpeghw.py): the JPEG encoder block. One encode at a time (LavenderJpeg.cpp holds its lock).
   * y/c: physical plane addresses (the Venus bank's 1:1 part, below 3 GB), ylen/clen their bytes; q: 128 16-bit
 diff --git a/iokit/Kernel/arm/LavenderIsp.cpp b/iokit/Kernel/arm/LavenderIsp.cpp
-index ff7e2c6..7e6bb79 100644
+index ff7e2c6..f9187ec 100644
 --- a/iokit/Kernel/arm/LavenderIsp.cpp
 +++ b/iokit/Kernel/arm/LavenderIsp.cpp
-@@ -868,6 +868,12 @@ extern "C" uint32_t lv_cam_vfe_enabled(void);
+@@ -868,6 +868,20 @@ extern "C" uint32_t lv_cam_vfe_enabled(void);
  extern "C" void lv_cam_vfe_want(uint32_t w, uint32_t h, uint32_t x, uint32_t y, uint32_t cw, uint32_t ch, uint32_t full);
  extern "C" void lv_cam_vfe_colour(const int32_t m[9], uint32_t wr, uint32_t wb, uint32_t dg);
  extern "C" int lv_cam_vfe_frame(uint64_t *pa, uint32_t *w, uint32_t *h, uint32_t *seq);
 +extern "C" uint32_t lv_cam_cpp_enabled(void);         /* lavender (mk_cpp.py): the camera post processor */
-+extern "C" bool lv_cam_cpp_run(const uint64_t pl[4], const uint32_t st[2], uint32_t W, uint32_t H, uint32_t dg);
++extern "C" bool lv_cam_cpp_begin(const uint64_t pl[4], const uint32_t st[2], uint32_t W, uint32_t H, uint32_t dg);
++extern "C" bool lv_cam_cpp_end(void);
 +extern "C" uint64_t topaz_gpu_pool_alloc(uint64_t size, void **va);
 +extern "C" void *topaz_gpu_pool_cached(uint64_t pa);
 +static SweetSurface *s_cpp_dst;         /* the surface being filled */
 +static uint32_t s_cpp_frames;
++/* two buffers for pictures that do not go straight into the surface; above 30 frames/s the CPP works on a frame while the
++ * CPU copies the one before, from the other buffer */
++#define ISP_CPP_BUF     (3584u << 10)
++static uint64_t s_cpp_pa[2];
++static const uint8_t *s_cpp_va[2];
++static uint32_t s_cpp_cur, s_cpp_geo[2];
++static uint64_t s_cpp_when;             /* when the frame at work began, 0: none */
  extern "C" bool lv_neon_fit(const uint8_t *sy, const uint8_t *sc, uint8_t *dy, uint8_t *dc, const uint32_t g[8]);
  static uint32_t s_vfe_frames, s_vfe_neon;
  static uint32_t s_vfe_video = 1;        /* lv_vfe_video=0: video range ('420v') by NEON */
-@@ -938,17 +944,53 @@ isp_vfe_fill(const uint8_t *raw, uint32_t rw, uint32_t rh, uint32_t rs, uint32_t
+@@ -906,6 +920,24 @@ isp_vfe_fill(const uint8_t *raw, uint32_t rw, uint32_t rh, uint32_t rs, uint32_t
+ 	}
+ 	lv_cam_vfe_want(sw, sh + spare, rx0, ry0, grow ? sw : rwu, rhu, full);
+ 	lv_cam_vfe_colour(s_isp_m, s_cam_wb_r, s_cam_wb_b, s_cam_dg);
++	/* lavender (mk_cpp.py): the frame the CPP began at the last call ends first: the VFE gets its buffer back now */
++	const bool pipe = s_isp_fps > 30;
++	bool before = false;
++	if (s_cpp_when != 0) {
++		uint64_t ns = 0;
++		absolutetime_to_nanoseconds(mach_absolute_time() - s_cpp_when, &ns);
++		s_cpp_when = 0;
++		before = lv_cam_cpp_end() && pipe && ns < 150000000ull && s_cpp_geo[0] == sw && s_cpp_geo[1] == sh;
++	}
++	static bool bufs;
++	if (!bufs && lv_cam_cpp_enabled()) {    /* at the first frame, while the pool has room */
++		bufs = true;
++		for (unsigned i = 0; i < 2; i++) {
++			void *v = NULL;
++			s_cpp_pa[i] = topaz_gpu_pool_alloc(ISP_CPP_BUF, &v);
++			s_cpp_va[i] = s_cpp_pa[i] != 0 ? (const uint8_t *)topaz_gpu_pool_cached(s_cpp_pa[i]) : NULL;
++		}
++	}
+ 	uint64_t pa = 0;
+ 	uint32_t fw = 0, fh = 0, seq = 0;
+ 	if (lv_cam_vfe_frame(&pa, &fw, &fh, &seq) != 0 || fw != sw || fh != sh + spare) {
+@@ -938,20 +970,35 @@ isp_vfe_fill(const uint8_t *raw, uint32_t rw, uint32_t rh, uint32_t rs, uint32_t
  		return false;
  	}
  	const uint8_t *const srcc = src + (uint64_t)fw * fh;
 -	sweet_dcache_flush((vm_offset_t)src, fw * fh * 3 / 2);
  	const bool rot = front && s_front_rot != 0;
 -	for (int k = 0; k < (s_job.va2 != NULL ? 2 : 1); k++) {
+-		uint8_t *dva = k ? s_job.va2 : va;
+-		const struct sweet_surface_plane *dy = k ? s_job.yp2 : yp, *dc = k ? s_job.cp2 : cp;
+-		if (!grow) {
+-			isp_vfe_copy(dva, dy, dc, src, srcc, W, H, rot);
+-			continue;
+-		}
+-		const uint32_t g[8] = { sw, sw, sw, sh, dy->bytesPerRow, dc->bytesPerRow, W, H };
+-		if (!lv_neon_fit(src, srcc, dva + dy->offset, dva + dc->offset, g)) {
+-			return false;
 +	/* lavender (mk_cpp.py): the noise reduction, straight into the surface, or into a buffer when the picture is still
-+	 * to be turned, enlarged or wanted twice. Without it the frame as it is */
++	 * to be turned, enlarged or wanted twice. It works while the statistics below are gathered */
 +	const uint8_t *py = src, *pc = srcc;
-+	bool direct = false;
++	bool direct = false, cpp = false;
 +	if (lv_cam_cpp_enabled()) {
 +		SweetSurface *const d = s_cpp_dst;
-+		direct = !grow && !rot && s_job.va2 == NULL && d != NULL && d->gpuPool && d->scanoutPhys != 0;
++		direct = !pipe && !grow && !rot && s_job.va2 == NULL && d != NULL && d->gpuPool && d->scanoutPhys != 0 &&
++		    cp->bytesPerRow == yp->bytesPerRow;
 +		if (direct) {
 +			const uint64_t pl[4] = { pa, pa + (uint64_t)fw * fh, d->scanoutPhys + yp->offset, d->scanoutPhys + cp->offset };
 +			const uint32_t st[2] = { fw, yp->bytesPerRow };
-+			direct = cp->bytesPerRow == yp->bytesPerRow;
-+			if (direct) {                   /* no line of it in the caches, else it would land on the new picture */
-+				sweet_dcache_flush((vm_offset_t)(va + yp->offset), yp->bytesPerRow * H);
-+				sweet_dcache_flush((vm_offset_t)(va + cp->offset), cp->bytesPerRow * H / 2);
-+				direct = lv_cam_cpp_run(pl, st, sw, sh, s_cam_dg);
-+			}
++			/* no line of it in the caches, else it would land on the new picture */
++			sweet_dcache_flush((vm_offset_t)(va + yp->offset), yp->bytesPerRow * H);
++			sweet_dcache_flush((vm_offset_t)(va + cp->offset), cp->bytesPerRow * H / 2);
++			cpp = lv_cam_cpp_begin(pl, st, sw, sh, s_cam_dg);
 +		} else {
-+			static uint64_t bpa;
-+			static const uint8_t *bva;
-+			if (bpa == 0) {
-+				void *v = NULL;
-+				bpa = topaz_gpu_pool_alloc(2048u * 1536u * 3u / 2u, &v);
-+				bva = bpa != 0 ? (const uint8_t *)topaz_gpu_pool_cached(bpa) : NULL;
-+				bpa = bva != NULL ? bpa : 1;
-+			}
-+			const uint64_t pl[4] = { pa, pa + (uint64_t)fw * fh, bpa, bpa + (uint64_t)sw * sh };
++			const uint32_t k = s_cpp_cur ^= 1;
++			const uint64_t pl[4] = { pa, pa + (uint64_t)fw * fh, s_cpp_pa[k], s_cpp_pa[k] + (uint64_t)sw * sh };
 +			const uint32_t st[2] = { fw, sw };
-+			if (bva != NULL && lv_cam_cpp_run(pl, st, sw, sh, s_cam_dg)) {
-+				py = bva;
-+				pc = bva + (uint64_t)sw * sh;
-+				sweet_dcache_flush((vm_offset_t)py, sw * sh * 3 / 2);
-+				s_cpp_frames++;
++			cpp = s_cpp_va[k] != NULL && sw * sh * 3 / 2 <= ISP_CPP_BUF && lv_cam_cpp_begin(pl, st, sw, sh, s_cam_dg);
++			if (cpp && pipe) {
++				s_cpp_when = mach_absolute_time();
++				s_cpp_geo[0] = sw;
++				s_cpp_geo[1] = sh;
 +			}
-+		}
-+		s_cpp_frames += direct ? 1 : 0;
-+	}
-+	sweet_dcache_flush((vm_offset_t)src, direct || py != src ? fw * fh : fw * fh * 3 / 2);
-+	for (int k = 0; !direct && k < (s_job.va2 != NULL ? 2 : 1); k++) {
- 		uint8_t *dva = k ? s_job.va2 : va;
- 		const struct sweet_surface_plane *dy = k ? s_job.yp2 : yp, *dc = k ? s_job.cp2 : cp;
- 		if (!grow) {
--			isp_vfe_copy(dva, dy, dc, src, srcc, W, H, rot);
-+			isp_vfe_copy(dva, dy, dc, py, pc, W, H, rot);
- 			continue;
- 		}
- 		const uint32_t g[8] = { sw, sw, sw, sh, dy->bytesPerRow, dc->bytesPerRow, W, H };
--		if (!lv_neon_fit(src, srcc, dva + dy->offset, dva + dc->offset, g)) {
-+		if (!lv_neon_fit(py, pc, dva + dy->offset, dva + dc->offset, g)) {
- 			return false;
  		}
  	}
-@@ -1425,6 +1467,7 @@ isp_fill_camera(SweetSurface *s)
++	sweet_dcache_flush((vm_offset_t)src, cpp ? fw * fh : fw * fh * 3 / 2);
+ 	/* the statistics, as the conversion gathers them: G above black, the white balance's mid-tone and near-grey cells */
+ 	uint64_t gsum = 0, gn = 0, wr = 0, wg = 0, wb = 0, wn = 0, nr = 0, ng = 0, nb = 0, nn = 0;
+ 	const int64_t awr = s_cam_wb_r, awb = s_cam_wb_b;
+@@ -1023,6 +1070,31 @@ isp_vfe_fill(const uint8_t *raw, uint32_t rw, uint32_t rh, uint32_t rs, uint32_t
+ 	s_band_out[0].ng = ng;
+ 	s_band_out[0].nb = nb;
+ 	s_band_out[0].nn = nn * 16;
++	if (pipe ? before : cpp && lv_cam_cpp_end()) {          /* (mk_cpp.py) */
++		s_cpp_frames++;
++		if (!direct) {
++			py = s_cpp_va[pipe ? s_cpp_cur ^ 1 : s_cpp_cur];        /* (s_cpp_cur: the one just begun) */
++			pc = py + (uint64_t)sw * sh;
++			sweet_dcache_flush((vm_offset_t)py, sw * sh * 3 / 2);
++		}
++	} else {
++		direct = false;                 /* the frame as it is */
++		if (cpp) {
++			sweet_dcache_flush((vm_offset_t)srcc, fw * fh / 2);
++		}
++	}
++	for (int k = 0; !direct && k < (s_job.va2 != NULL ? 2 : 1); k++) {
++		uint8_t *dva = k ? s_job.va2 : va;
++		const struct sweet_surface_plane *dy = k ? s_job.yp2 : yp, *dc = k ? s_job.cp2 : cp;
++		if (!grow) {
++			isp_vfe_copy(dva, dy, dc, py, pc, W, H, rot);
++			continue;
++		}
++		const uint32_t g[8] = { sw, sw, sw, sh, dy->bytesPerRow, dc->bytesPerRow, W, H };
++		if (!lv_neon_fit(py, pc, dva + dy->offset, dva + dc->offset, g)) {
++			return false;
++		}
++	}
+ 	s_job.bands = 1;
+ 	s_vfe_frames++;
+ 	return true;
+@@ -1425,6 +1497,7 @@ isp_fill_camera(SweetSurface *s)
  		    s_isp_nr);
  	}
  	/* lavender (mk_vfepix.py): the hardware ISP's picture when it has one of this size */
@@ -663,7 +789,7 @@ index ff7e2c6..7e6bb79 100644
  	const bool hw = isp_vfe_fill(raw, rw, rh, rs, W, H, rx0, ry0, rwu, rhu, front != 0, full, va, yp, cp);
  	uint32_t workers = hw ? 0 : s_band_threads;
  	if (workers != 0) {
-@@ -1517,7 +1560,8 @@ isp_fill_camera(SweetSurface *s)
+@@ -1517,7 +1590,8 @@ isp_fill_camera(SweetSurface *s)
  		const uint8_t *cm = va + cp->offset + (uint64_t)(H / 4) * cp->bytesPerRow + (W / 2 & ~1u);
  		LOG("camera bands: %u %u %u %u %u us", s_band_us[0], s_band_us[1], s_band_us[2], s_band_us[3],
  		    s_band_us[4]);          /* (mk_ispwait.py) */

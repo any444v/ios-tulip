@@ -1,0 +1,117 @@
+From 77776af07179a8254ce3810e08916422b5e30e27 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Sat, 19 Dec 2026 02:59:23 +0000
+Subject: [PATCH] lavender: the video preview without the trip to P3 and the
+ packed copy
+
+---
+ iokit/Kernel/arm/LavenderM2Scaler.cpp | 35 ++++++++++++++++++++++++---
+ iokit/Kernel/arm/SweetSurface.cpp     |  9 +++++++
+ iokit/Kernel/arm/SweetSurface.h       |  1 +
+ 3 files changed, 42 insertions(+), 3 deletions(-)
+
+diff --git a/iokit/Kernel/arm/LavenderM2Scaler.cpp b/iokit/Kernel/arm/LavenderM2Scaler.cpp
+index 9955d21..ca93183 100644
+--- a/iokit/Kernel/arm/LavenderM2Scaler.cpp
++++ b/iokit/Kernel/arm/LavenderM2Scaler.cpp
+@@ -305,6 +305,7 @@ m2s_twin(SweetSurface *p)
+ 	}
+ 	t->retain();
+ 	sweet_surface_tags(t, p);               /* lavender (mk_fbmatrix.py) */
++	sweet_surface_709(t);                   /* (mk_m2slazy.py) */
+ 	p->showID = t->id;
+ 	return t;
+ }
+@@ -366,10 +367,17 @@ m2s_p3_pack(SweetSurface *p, const struct m2pic *d, bool p3)
+ 	    (uint64_t)pcp->offset + (uint64_t)(d->h / 2) * pcp->bytesPerRow <= p->allocSize;
+ 	const int ka = d->full ? -64 : -63, kb = d->full ? -119 : -116;         /* video range: luma 219 / chroma 224 */
+ 	const int lo = d->full ? 0 : 16, hi = d->full ? 255 : 235;
+-	for (uint32_t cy = 0; cy < d->h / 2; cy++) {
++	static uint8_t line[3][4096];           /* (mk_m2slazy.py) a row pair, the picture itself stays as it is; s_m2s_lock held */
++	for (uint32_t cy = 0; fits && d->w <= sizeof(line[0]) && cy < d->h / 2; cy++) {
+ 		uint8_t *c = d->va + cp->offset + (uint64_t)cy * cp->bytesPerRow;
+ 		uint8_t *y0 = d->va + yp->offset + (uint64_t)(2 * cy) * yp->bytesPerRow, *y1 = y0 + yp->bytesPerRow;
+ 		if (p3) {
++			memcpy(line[0], y0, d->w);
++			memcpy(line[1], y1, d->w);
++			memcpy(line[2], c, d->w);
++			y0 = line[0];
++			y1 = line[1];
++			c = line[2];
+ 			for (uint32_t cx = s_m2s_neon ? lv_neon_row_p3(y0, y1, c, d->w, ka, kb, lo, hi) / 2 : 0; cx < d->w / 2; cx++) {
+ 				int cb = (int)c[2 * cx] - 128, cr = (int)c[2 * cx + 1] - 128;
+ 				int dl = (ka * cb + kb * cr) >> 12;
+@@ -800,7 +808,9 @@ m2s_transfer(const uint8_t *rq, const char *who, uint32_t n)
+ 		    d.s->memory->getLength() < (1ull << 31)) {
+ 			uint8_t *tv = (uint8_t *)topaz_gpu_pool_cached(d.s->scanoutPhys);
+ 			if (tv != NULL) {
+-				sweet_dcache_flush((vm_offset_t)tv, d.s->allocSize);    /* no stale lines over what is kept */
++				if (dx != 0 || dy != 0 || dw != d.w || dh != d.h) {     /* (mk_m2slazy.py) */
++					sweet_dcache_flush((vm_offset_t)tv, d.s->allocSize);    /* no stale lines over what is kept */
++				}
+ 				dva = tv;
+ 				/* (mk_m2sshown.py) on the panel: drawn in M2S's buffer, copied in at the end */
+ 				if (!(s_m2s_shown && (lv_fb_holds(d.s) & 7) != 0 && ++s_m2s_shown_n != 0)) {
+@@ -909,7 +919,26 @@ m2s_transfer(const uint8_t *rq, const char *who, uint32_t n)
+ 				p3 = 1;
+ 				PE_parse_boot_argn("lv_m2s_p3", &p3, sizeof(p3));
+ 			}
+-			m2s_p3_pack(pk, &d, p3 != 0);
++			static int lazy = -1;           /* (mk_m2slazy.py) */
++			static uint32_t packed, left;
++			if (lazy < 0) {
++				lazy = 1;
++				PE_parse_boot_argn("lv_m2s_lazy", &lazy, sizeof(lazy));
++			}
++			bool shown = false;
++			for (int i = 0; lazy != 0 && i < M2S_RING; i++) {
++				shown = shown || (s_ring[i] != NULL && s_ring[i] != d.s && (lv_fb_holds(s_ring[i]) & 7) != 0);
++			}
++			if (shown) {
++				left++;
++				sweet_surface_touch(pk);
++			} else {
++				packed++;
++				m2s_p3_pack(pk, &d, p3 != 0);
++			}
++			if ((packed + left) % 600 == 0) {
++				IOLog("LV M2S: packed copies: %u written, %u left out (the display shows the 8-bit picture)\n", packed, left);
++			}
+ 		}
+ 		uint64_t t2 = mach_absolute_time();
+ 		if (d.va != dva) {
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 8ca91b4..62da299 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -660,6 +660,15 @@ sweet_surface_tags(SweetSurface *to, SweetSurface *from)
+ 	}
+ }
+ 
++/* lavender (mk_m2slazy.py): the pixels have BT.709's primaries */
++void
++sweet_surface_709(SweetSurface *s)
++{
++	if (s->state != NULL) {
++		((uint8_t *)s->state->getBytesNoCopy())[SWEET_SURFACE_STATE_BULK + 0x3b] = 1;
++	}
++}
++
+ /* lavender: a device wrote the pixels (Venus, xnu/src/mk_venus4.py): a new seed, as an unlock after a write */
+ void
+ sweet_surface_touch(SweetSurface *s)
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 426c14b..0dcd1aa 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -69,6 +69,7 @@ SweetSurface *sweet_surface_copy(uint32_t id);
+ /* lavender (mk_fbmatrix.py): a 4:2:0 surface's colours: +1 BT.709's matrix (else BT.601's), +2 P3 primaries; its tags for another */
+ uint32_t sweet_surface_colour(SweetSurface *s);
+ void sweet_surface_tags(SweetSurface *to, SweetSurface *from);
++void sweet_surface_709(SweetSurface *s);        /* (mk_m2slazy.py) */
+ /* lavender (mk_vidsolo.py): to holds from's samples, not converted: from's colour tags, if it has any */
+ void sweet_surface_label(SweetSurface *to, SweetSurface *from);
+ 
+-- 
+2.53.0
+

@@ -1,0 +1,81 @@
+From 4dc3ad1f721b197a744936c0ed005c87e754b744 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Sat, 19 Dec 2026 06:38:21 +0000
+Subject: [PATCH] lavender: sharpness from the CPP
+
+---
+ bsd/dev/sweet_cam.c | 44 ++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 44 insertions(+)
+
+diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
+index 23390bb..fd626e3 100644
+--- a/bsd/dev/sweet_cam.c
++++ b/bsd/dev/sweet_cam.c
+@@ -3424,6 +3424,39 @@ cp_stripe_w(uint32_t pw)
+ 	return ((pw + n - 1) / n + 7) & ~7u;
+ }
+ 
++/*
++ * lavender (mk_sharp.py): the sharpening's words: gain 0..64 (32: 1.0) of the high pass
++ */
++static void
++cp_sharp(uint32_t *m, uint32_t gain)
++{
++	static const int16_t high[16] = { 0, 0, 0, 0, 0, 0, -1, -4, -5, -7, -20, -28, -57, -80, 908, 0 };
++	static const int16_t low[16] = { 0, 0, 0, 0, 0, 4, 8, 12, 16, 16, 24, 32, 36, 48, 64, 0 };
++	for (uint32_t i = 0; i < 64; i++) {             /* by brightness: nothing at black, whole from 32 of 255 on */
++		uint32_t w = 0;
++		for (uint32_t k = 0; k < 4; k++) {
++			w |= gain * MIN(4 * i + k, 32) / 32 << (8 * k);
++		}
++		m[139 + i] = w;                         /* lighter */
++		m[331 + i] = w;                         /* darker */
++	}
++	m[636] = 0x00ff0050;
++	m[637] = 0x00800005;
++	m[638] = 64;
++	m[639] = 96;
++	m[640] = 0x31e8;                                /* on */
++	for (uint32_t i = 0; i < 8; i++) {
++		m[671 + i] = ((uint32_t)low[2 * i] & 0xfff) | ((uint32_t)low[2 * i + 1] & 0xfff) << 16;
++		m[679 + i] = ((uint32_t)high[2 * i] & 0xfff) | ((uint32_t)high[2 * i + 1] & 0xfff) << 16;
++	}
++	for (uint32_t i = 706; i < 709; i++) {
++		m[i] = 0x100;
++		m[i + 6] = 2;
++	}
++}
++
++static uint32_t cp_gain;                /* the sharpening of the frame that is put together */
++
+ #define CP_STRIPES      12
+ static uint32_t cp_msg[790 + 63 * CP_STRIPES + 1];
+ 
+@@ -3434,6 +3467,9 @@ cp_packet(const uint64_t pl[4], const uint32_t st[2], uint32_t W, uint32_t H, ui
+ 	uint32_t *m = cp_msg, n = 0, cnt[2] = { 0, 0 };
+ 	bzero(m, sizeof(cp_msg));
+ 	cp_nr(m + 395, wy, ky);
++	if (cp_gain != 0) {
++		cp_sharp(m, cp_gain);           /* (mk_sharp.py) */
++	}
+ 	cp_nr(m + 475, wc[0], kc);
+ 	cp_nr(m + 555, wc[1], kc);
+ 	for (uint32_t p = 0; p < 2; p++) {
+@@ -3556,6 +3592,14 @@ lv_cam_cpp_begin(const uint64_t pl[4], const uint32_t st[2], uint32_t W, uint32_
+ 		const uint32_t wy = MAX(MIN(cp_y * g / 16 * cp_pct[0] / 100, 400), 1);
+ 		const uint32_t wc[2] = { MAX(MIN(cp_c * g / 16 * cp_pct[1] / 100, 2000), 1),
+ 			                 MAX(MIN(cp_c * g / 16 * cp_pct[2] / 100, 2000), 1) };
++		static uint32_t sharp = ~0u;            /* (mk_sharp.py) */
++		if (sharp == ~0u) {
++			sharp = 100;
++			(void)PE_parse_boot_argn("lv_sharp", &sharp, sizeof(sharp));
++			sharp = MIN(sharp, 250);
++		}
++		/* g: 16 x the root of the total gain: 32 at 4x, 128 at 64x */
++		cp_gain = g >= 128 ? 0 : 24 * sharp / 100 * (g <= 32 ? 96 : 128 - g) / 96;
+ 		const uint32_t n = cp_packet(pl, st, W, H, wy, wc, cp_wy, cp_wc);
+ 		cp_t0 = mach_absolute_time();
+ 		cp_cur[0] = W;
+-- 
+2.53.0
+

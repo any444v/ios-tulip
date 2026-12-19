@@ -1,0 +1,83 @@
+From 346ff6669454f7ff37d6c6643e333ca613e835cf Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Sat, 19 Dec 2026 02:59:23 +0000
+Subject: [PATCH] lavender: less CPU work for a hardware ISP frame
+
+---
+ iokit/Kernel/arm/LavenderIsp.cpp | 21 +++++++++++++++++++--
+ 1 file changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/iokit/Kernel/arm/LavenderIsp.cpp b/iokit/Kernel/arm/LavenderIsp.cpp
+index 003a041..a996b56 100644
+--- a/iokit/Kernel/arm/LavenderIsp.cpp
++++ b/iokit/Kernel/arm/LavenderIsp.cpp
+@@ -1087,6 +1087,8 @@ isp_vfe_copy(uint8_t *va, const struct sweet_surface_plane *yp, const struct swe
+ 	}
+ }
+ 
++static bool s_vfe_lazy;                 /* (mk_isplean.py) the last picture came without new statistics */
++
+ static bool
+ isp_vfe_fill(const uint8_t *raw, uint32_t rw, uint32_t rh, uint32_t rs, uint32_t W, uint32_t H, uint32_t rx0, uint32_t ry0,
+     uint32_t rwu, uint32_t rhu, bool front, bool full, uint8_t *va, const struct sweet_surface_plane *yp,
+@@ -1185,8 +1187,15 @@ isp_vfe_fill(const uint8_t *raw, uint32_t rw, uint32_t rh, uint32_t rs, uint32_t
+ 	/* the statistics, as the conversion gathers them: G above black, the white balance's mid-tone and near-grey cells */
+ 	uint64_t gsum = 0, gn = 0, wr = 0, wg = 0, wb = 0, wn = 0, nr = 0, ng = 0, nb = 0, nn = 0;
+ 	const int64_t awr = s_cam_wb_r, awb = s_cam_wb_b;
++	/* lavender (mk_isplean.py): not for every second frame of a fast video: s_band_out[0] keeps the last one's */
++	static uint32_t lw, lh;
++	s_vfe_lazy = pipe && (s_isp_fno & 1) != 0 && lw == W && lh == H;
++	lw = W;
++	lh = H;
++	if (!s_vfe_lazy) {
+ 	for (uint32_t ry = ry0; ry + 1 < ry0 + rhu && ry + 1 < rh; ry += 8) {
+ 		const uint8_t *r0 = raw + (uint64_t)ry * rs, *r1 = r0 + rs;
++		sweet_dcache_flush((vm_offset_t)r0, 2 * rs);
+ 		for (uint32_t rx = rx0; rx + 1 < rx0 + rwu && rx + 1 < rw; rx += 8) {
+ 			const uint32_t b = (rx >> 2) * 5 + (rx & 3);
+ 			int p00 = r0[b] << 2, p01 = r0[b + 1] << 2, p10 = r1[b] << 2, p11 = r1[b + 1] << 2;
+@@ -1253,6 +1262,7 @@ isp_vfe_fill(const uint8_t *raw, uint32_t rw, uint32_t rh, uint32_t rs, uint32_t
+ 	s_band_out[0].ng = ng;
+ 	s_band_out[0].nb = nb;
+ 	s_band_out[0].nn = nn * 16;
++	}
+ 	if (pipe ? before : cpp && lv_cam_cpp_end()) {          /* (mk_cpp.py) */
+ 		s_cpp_frames++;
+ 		if (!direct) {
+@@ -1547,9 +1557,13 @@ isp_fill_camera(SweetSurface *s)
+ 			break;
+ 		}
+ 	}
++	bool stale = false;                     /* (mk_isplean.py) the caches may have an older frame's lines */
+ 	if (cview != NULL && (uint64_t)rs * rh <= (4u << 20)) {
+-		sweet_dcache_flush((vm_offset_t)cview, (unsigned)((uint64_t)rs * rh));
+ 		raw = cview;
++		stale = true;
++		if (s_shot.raw != NULL) {
++			sweet_dcache_flush((vm_offset_t)raw, (unsigned)((uint64_t)rs * rh));
++		}
+ 	}
+ 	/* lavender (mk_shot12.py): the photo's own raw frame, as bright as the preview's last one */
+ 	const bool shot = s_shot.raw != NULL;
+@@ -1728,6 +1742,9 @@ isp_fill_camera(SweetSurface *s)
+ 	/* lavender (mk_vfepix.py): the hardware ISP's picture when it has one of this size */
+ 	s_cpp_dst = s;                          /* (mk_cpp.py) */
+ 	const bool hw = !still && !shot && isp_vfe_fill(raw, rw, rh, rs, W, H, rx0, ry0, rwu, rhu, front != 0, full, va, yp, cp);
++	if (!hw && stale && !shot) {            /* (mk_isplean.py) the CPU converts: the whole raw frame */
++		sweet_dcache_flush((vm_offset_t)raw, (unsigned)((uint64_t)rs * rh));
++	}
+ 	uint32_t workers = hw ? 0 : s_band_threads;
+ 	if (workers != 0) {
+ 		s_job_done = 0;
+@@ -1775,7 +1792,7 @@ isp_fill_camera(SweetSurface *s)
+ 		gsum += s_band_out[k].gsum;
+ 		gn += s_band_out[k].gn;
+ 	}
+-	const bool learn = !shot && !s_series.on;
++	const bool learn = !shot && !s_series.on && !(hw && s_vfe_lazy);
+ 	if (learn && an != 0 && asumY != 0) {
+ 		uint64_t my = asumY / an + 1;           /* (mk_af.py) per sample, at mean luma 128 */
+ 		s_af_sharp = (uint32_t)MIN(asum * 16384 / (my * my) / an * 64, 0xffffffffull);
+-- 
+2.53.0
+

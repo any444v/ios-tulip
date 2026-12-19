@@ -1,0 +1,210 @@
+From 880215b8e4063ee0b35cf25876c16d069ce96646 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Sat, 19 Dec 2026 02:59:23 +0000
+Subject: [PATCH] lavender: the HDR photo's series of frames
+
+---
+ iokit/Kernel/arm/LavenderIsp.cpp | 110 ++++++++++++++++++++++++++++---
+ 1 file changed, 102 insertions(+), 8 deletions(-)
+
+diff --git a/iokit/Kernel/arm/LavenderIsp.cpp b/iokit/Kernel/arm/LavenderIsp.cpp
+index c025b10..003a041 100644
+--- a/iokit/Kernel/arm/LavenderIsp.cpp
++++ b/iokit/Kernel/arm/LavenderIsp.cpp
+@@ -945,6 +945,15 @@ isp_still_out(uint32_t w, uint32_t h, uint8_t *va, const struct sweet_surface_pl
+ extern "C" bool lv_cam_shot(uint32_t n, const int32_t *ev, uint64_t *pa, uint32_t *w, uint32_t *h, uint32_t *stride);
+ extern "C" bool lv_cam_shot_next(uint64_t *pa, uint32_t *w, uint32_t *h, uint32_t *stride);
+ extern "C" void lv_cam_shot_done(void);
++/* lavender (mk_isphdr.py): a series asked for: n frames, the first at the metered exposure; i, on: while it is taken */
++extern "C" void lv_cam_live_bias(int32_t ev);
++#define ISP_SERIES      9
++static struct {
++	volatile uint32_t n;
++	int32_t ev[ISP_SERIES];
++	uint32_t i, of;
++	bool on, full;                  /* being taken; from the 12 megapixel frames */
++} s_series;
+ static struct {
+ 	const uint8_t *raw;             /* NULL: none */
+ 	uint32_t w, h, stride;
+@@ -1547,7 +1556,7 @@ isp_fill_camera(SweetSurface *s)
+ 	uint32_t dgain = s_cam_dg;
+ 	if (shot) {
+ 		const uint32_t a = isp_raw_mean(raw, rw, rh, rs), b = isp_raw_mean(s_shot.raw, s_shot.w, s_shot.h, s_shot.stride);
+-		if (a >= 16 && b >= 16) {
++		if (a >= 16 && b >= 16 && !s_series.on) {
+ 			const uint64_t g = (uint64_t)s_cam_dg * a / b;
+ 			dgain = (uint32_t)MAX(MIN(g, s_cam_dg * 4ull), 256ull);
+ 		}
+@@ -1714,7 +1723,7 @@ isp_fill_camera(SweetSurface *s)
+ 		isp_colours(front != 0, full);          /* (mk_ispccm.py) */
+ 		static const int16_t nonr[2] = { 0, 0 };        /* (mk_cppstill.py) the CPP does it */
+ 		s_job.neon = s_cam_neon != 0 && lv_ispn_begin(raw, geo, g3, af, s_cam_wb_r, s_cam_wb_b, front != 0, full, s_isp_col,
+-		    still || (shot && lv_cam_cpp_enabled()) ? nonr : s_isp_nr);
++		    still || (shot && lv_cam_cpp_enabled() && !s_series.on) ? nonr : s_isp_nr);
+ 	}
+ 	/* lavender (mk_vfepix.py): the hardware ISP's picture when it has one of this size */
+ 	s_cpp_dst = s;                          /* (mk_cpp.py) */
+@@ -1766,16 +1775,17 @@ isp_fill_camera(SweetSurface *s)
+ 		gsum += s_band_out[k].gsum;
+ 		gn += s_band_out[k].gn;
+ 	}
+-	if (!shot && an != 0 && asumY != 0) {
++	const bool learn = !shot && !s_series.on;
++	if (learn && an != 0 && asumY != 0) {
+ 		uint64_t my = asumY / an + 1;           /* (mk_af.py) per sample, at mean luma 128 */
+ 		s_af_sharp = (uint32_t)MIN(asum * 16384 / (my * my) / an * 64, 0xffffffffull);
+ 	}
+-	if (!shot && gn != 0) {
++	if (learn && gn != 0) {
+ 		s_cam_lin16 = (uint32_t)(gsum * 4 / gn);        /* 10-bit above black / 4 = 8-bit, x16 */
+ 	}
+ 	/* lavender (mk_camawb.py): the white balance: the near-grey cells when there are enough, else grey world */
+ 	bool awb_grey = false;
+-	if (!shot && s_cam_awb && awn >= 256) {
++	if (learn && s_cam_awb && awn >= 256) {
+ 		awb_grey = ann * 50 >= awn && ann >= 64;
+ 		uint64_t sr = awb_grey ? anr : awr, sg = awb_grey ? ang : awg, sb = awb_grey ? anb : awb;
+ 		if (sr != 0 && sb != 0 && sg != 0) {
+@@ -1792,7 +1802,7 @@ isp_fill_camera(SweetSurface *s)
+ 		}
+ 	}
+ 	const int mean = (int)(ysum / ((uint64_t)W * H));
+-	if (shot) {                             /* (mk_shot12.py) */
++	if (shot && !s_series.on) {             /* (mk_shot12.py) */
+ 		isp_shot_clean(va, yp, cp, W, H, dgain);
+ 	}
+ 	if (still) {                            /* (mk_cppstill.py) */
+@@ -1919,7 +1929,16 @@ isp_still(const struct isp_buf *bi, const struct isp_buf *bm)
+ 	if (si != NULL) {
+ 		w = si->width;
+ 		h = si->height;
+-		if (s_isp_frames == 2) {
++		if (s_isp_frames == 2 && s_series.on) {         /* (mk_isphdr.py) */
++			const bool first = s_series.i == 0;
++			if (first || s_series.full) {
++				isp_shot_take(w, h, first ? s_series.of : 0, s_series.ev);
++				s_series.full = s_shot.raw != NULL;
++			}
++			if (!s_series.full) {
++				lv_cam_live_bias(s_series.ev[s_series.i]);
++			}
++		} else if (s_isp_frames == 2) {
+ 			static const int32_t even = 0;
+ 			isp_shot_take(w, h, 1, &even);  /* (mk_shot12.py) */
+ 		}
+@@ -1928,7 +1947,9 @@ isp_still(const struct isp_buf *bi, const struct isp_buf *bm)
+ 		}
+ 		if (s_shot.raw != NULL) {
+ 			s_shot.raw = NULL;
+-			lv_cam_shot_done();
++			if (!s_series.on || s_series.i + 1 == s_series.of) {
++				lv_cam_shot_done();
++			}
+ 		}
+ 		s_shot_last = mach_absolute_time();
+ 	}
+@@ -1955,6 +1976,22 @@ isp_still(const struct isp_buf *bi, const struct isp_buf *bm)
+ 		m[sec2 + 0xd] = 1;                      /* count */
+ 		m[sec2 + 0xe] = 1;                      /* last */
+ 		m[sec2 + 0xf] = 0;                      /* pre-bracketing */
++		if (s_series.on) {                      /* (mk_isphdr.py) the frame's place in the series */
++			const uint32_t i = s_series.i;
++			const int16_t ev = (int16_t)s_series.ev[i];
++			m[sec2 + 0xc] = i != 0;
++			m[sec2 + 0xd] = (uint8_t)i;
++			m[sec2 + 0xe] = i + 1 == s_series.of;
++			m[sec2 + 0xf] = i == 0;
++			if (offs[0] != 0) {
++				uint32_t us = 0;
++				memcpy(m + sec2 + 0x6b4, &ev, 2);
++				memcpy(&us, m + sec2, 4);       /* the exposure time with it */
++				us = ev < 0 ? us >> (-ev >> 8) : us << (ev >> 8);
++				us = us != 0 ? us : 1;
++				memcpy(m + sec2, &us, 4);
++			}
++		}
+ 		/* lavender (mk_ispflash.py): taken with the display flash: the flash fired (H10ISP takes its layer
+ 		 * off the display for this) */
+ 		if (s_isp_flash_still && offs[0] != 0) {
+@@ -1982,6 +2019,33 @@ isp_still(const struct isp_buf *bi, const struct isp_buf *bm)
+ 	    bi->pool, bm->sid, bm->pool, r, ns / 1000000);
+ }
+ 
++/* lavender (mk_isphdr.py): the series, all its frames now */
++static bool isp_take_pair(uint32_t pi, uint32_t pm, struct isp_buf *bi, struct isp_buf *bm);
++static void
++isp_series(void)
++{
++	struct isp_buf bi, bm;
++	const uint64_t t0 = mach_absolute_time();
++	s_series.of = s_series.n;
++	s_series.n = 0;
++	s_series.i = 0;
++	s_series.full = false;
++	s_series.on = true;
++	while (s_series.i < s_series.of && isp_take_pair(2, 3, &bi, &bm)) {
++		isp_still(&bi, &bm);
++		s_series.i++;
++	}
++	if (s_series.i < s_series.of) {
++		lv_cam_shot_done();
++	}
++	s_series.on = false;
++	lv_cam_live_bias(0);
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	LOG("t=%u series: %u of %u frames%s in %llu ms", isp_ms(), s_series.i, s_series.of, s_series.full ? " of 12 megapixels" : "",
++	    ns / 1000000);
++}
++
+ /* lavender (mk_ispwait.py): lv_isp_wait = how long (ms) the first frame waits for the sensor's first one */
+ static uint32_t s_isp_wait = 3000, s_isp_seen, s_isp_waited;
+ 
+@@ -2010,6 +2074,10 @@ isp_frame_tick(thread_call_param_t, thread_call_param_t)
+ 	struct isp_buf bi, bm;
+ 	/* (mk_ispstill.py) a still asked for (pools 2 + 3) goes first; lavender (mk_ispstillreq.py): once H10ISP sent
+ 	 * the capture command - the front camera's buffers come on the prepare command, before it */
++	if (s_series.n != 0 && isp_has_pair(2, 3)) {    /* (mk_isphdr.py) */
++		s_isp_still_since = 0;
++		isp_series();
++	}
+ 	bool still = s_isp_still_wait == 0 || s_isp_still_req != 0;
+ 	if (!still && isp_has_pair(2, 3)) {
+ 		uint64_t now = mach_absolute_time(), ns = 0;
+@@ -2548,6 +2616,32 @@ isp_command(const char *who, uint64_t uaddr, uint64_t ulen)
+ 			what = "still capture: one still, display flash";
+ 		}
+ 		break;
++	case 0x222: {
++		/* lavender (mk_isphdr.py): an exposure bracket */
++		static int hdr = -1;
++		uint16_t n = 0;
++		if (hdr < 0) {
++			hdr = 1;
++			PE_parse_boot_argn("lv_isp_hdr", &hdr, sizeof(hdr));
++		}
++		if (len >= 0x10) {
++			memcpy(&n, buf + 0xc, 2);
++		}
++		if (hdr != 0 && n != 0 && n < ISP_SERIES && len >= 0xeu + 2u * n) {
++			s_series.ev[0] = 0;
++			for (uint32_t i = 0; i < n; i++) {
++				int16_t ev;
++				memcpy(&ev, buf + 0xe + 2 * i, 2);
++				s_series.ev[i + 1] = ev;
++			}
++			LOG("t=%u series of %u: %d %d %d %d (1/256 stops)", isp_ms(), n, s_series.ev[1], n > 1 ? s_series.ev[2] : 0,
++			    n > 2 ? s_series.ev[3] : 0, n > 3 ? s_series.ev[4] : 0);
++			OSMemoryBarrier();
++			s_series.n = n + 1u;
++			what = "a series of stills";
++		}
++		break;
++	}
+ 	case 0x12a:
+ 		/* lavender (mk_isptlcap.py): Time-lapse's capture command for its next frame (a still) */
+ 		{
+-- 
+2.53.0
+

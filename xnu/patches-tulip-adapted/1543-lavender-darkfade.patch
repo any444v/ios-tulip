@@ -1,0 +1,142 @@
+From 0d6a46435ee94b52ef6ff8735ec3672b308870d4 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Sat, 19 Dec 2026 18:41:06 +0000
+Subject: [PATCH] lavender: no purple in the dark tones of dim previews and
+ video
+
+---
+ bsd/dev/sweet_cam.c               |  8 +++++
+ iokit/Kernel/arm/LavenderIsp.cpp  | 52 +++++++++++++++++++++++++++++++
+ iokit/Kernel/arm/LavenderNeon.cpp | 27 ++++++++++++++++
+ 3 files changed, 87 insertions(+)
+
+diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
+index 211b759..0326dc9 100644
+--- a/bsd/dev/sweet_cam.c
++++ b/bsd/dev/sweet_cam.c
+@@ -1687,6 +1687,14 @@ lv_cam_hot(void)
+ 	return vf_hot_on() && cam_live_want_gain >= 0x100 ? 40 : 0;
+ }
+ 
++/* lavender (mk_darkfade.py): the sensor's analog gain, 32 = 1x */
++uint32_t lv_cam_gain32(void);
++uint32_t
++lv_cam_gain32(void)
++{
++	return cam_live_want_gain;
++}
++
+ static void
+ vf_colour(void)
+ {
+diff --git a/iokit/Kernel/arm/LavenderIsp.cpp b/iokit/Kernel/arm/LavenderIsp.cpp
+index 40a0632..bc5de0a 100644
+--- a/iokit/Kernel/arm/LavenderIsp.cpp
++++ b/iokit/Kernel/arm/LavenderIsp.cpp
+@@ -1210,6 +1210,51 @@ isp_vfe_copy(uint8_t *va, const struct sweet_surface_plane *yp, const struct swe
+ 
+ static bool s_vfe_lazy;                 /* (mk_isplean.py) the last picture came without new statistics */
+ 
++/* lavender (mk_darkfade.py): the hardware picture's dark tones lose the noise's colour. y, c: w x h, w a line's bytes */
++extern "C" uint32_t lv_cam_gain32(void);
++extern "C" void lv_neon_darkfade(const uint8_t *y0, const uint8_t *y1, uint8_t *c, uint32_t w, uint32_t lo, uint32_t hi);
++
++static void
++isp_darkfade(const uint8_t *y, uint8_t *c, uint32_t w, uint32_t h, bool full)
++{
++	static uint32_t pc = ~0u, n;
++	static uint64_t took;
++	if (pc == ~0u) {
++		uint32_t v = 100;
++		(void)PE_parse_boot_argn("lv_vfe_fade", &v, sizeof(v));
++		pc = v > 200 ? 200 : v;
++	}
++	const uint32_t g = (uint32_t)(((uint64_t)lv_cam_gain32() * s_cam_dg) >> 8);     /* 32 = 1x */
++	if (pc == 0 || g < 256) {
++		return;
++	}
++	uint32_t hi = 32 + (MIN(g, 1024u) - 256) / 12;          /* 32 at 8x .. 96 at 32x */
++	hi = hi * pc / 100;
++	uint32_t lo = hi / 6;
++	if (hi < lo + 8) {
++		return;
++	}
++	if (!full) {
++		lo = 16 + lo * 220 / 256;
++		hi = 16 + hi * 220 / 256;
++	}
++	const uint64_t t0 = mach_absolute_time();
++	sweet_dcache_flush((vm_offset_t)y, w * h);
++	sweet_dcache_flush((vm_offset_t)c, w * h / 2);
++	for (uint32_t r = 0; r + 1 < h; r += 2) {
++		lv_neon_darkfade(y + (uint64_t)r * w, y + (uint64_t)(r + 1) * w, c + (uint64_t)(r / 2) * w, w, lo, hi);
++	}
++	sweet_dcache_flush((vm_offset_t)c, w * h / 2);
++	took += mach_absolute_time() - t0;
++	if (++n % 300 == 1) {
++		uint64_t ns = 0;
++		absolutetime_to_nanoseconds(took, &ns);
++		printf("LV ISP: dark tones: frame %u, gain %u/32, chroma whole from %u on, %llu us a frame\n", n, g, hi,
++		    ns / (n == 1 ? 1 : 300) / 1000);
++		took = 0;
++	}
++}
++
+ static bool
+ isp_vfe_fill(const uint8_t *raw, uint32_t rw, uint32_t rh, uint32_t rs, uint32_t W, uint32_t H, uint32_t rx0, uint32_t ry0,
+     uint32_t rwu, uint32_t rhu, bool front, bool full, uint8_t *va, const struct sweet_surface_plane *yp,
+@@ -1278,6 +1323,13 @@ isp_vfe_fill(const uint8_t *raw, uint32_t rw, uint32_t rh, uint32_t rs, uint32_t
+ 	const uint32_t coff = lv_cam_vfe_chroma(fw, fh);
+ 	const uint8_t *const srcc = src + coff;
+ 	const bool rot = front && s_front_rot != 0;
++	static uint64_t faded_pa;               /* (mk_darkfade.py) a frame taken twice is done once */
++	static uint32_t faded_seq;
++	if (faded_pa != pa || faded_seq != seq) {
++		faded_pa = pa;
++		faded_seq = seq;
++		isp_darkfade(src, (uint8_t *)(uintptr_t)srcc, fw, sh, full);
++	}
+ 	/* lavender (mk_cpp.py): the noise reduction, straight into the surface, or into a buffer when the picture is still
+ 	 * to be turned, enlarged or wanted twice. It works while the statistics below are gathered */
+ 	const uint8_t *py = src, *pc = srcc;
+diff --git a/iokit/Kernel/arm/LavenderNeon.cpp b/iokit/Kernel/arm/LavenderNeon.cpp
+index 5d13f2c..fe22a0e 100644
+--- a/iokit/Kernel/arm/LavenderNeon.cpp
++++ b/iokit/Kernel/arm/LavenderNeon.cpp
+@@ -186,6 +186,33 @@ lv_jpgn_row(struct lvj_out *o, const uint8_t *y, uint32_t ybpr, const uint8_t *c
+ 	return jpgn_row(o, y, ybpr, c, cbpr, mcus, tl, tc, pred);
+ }
+ 
++/*
++ * lavender (mk_darkfade.py): a chroma row c (w bytes, pairs) towards 128 with the mean luma of its four pixels (rows y0, y1;
++ * w a multiple of 16): nothing of it left at lo, all from hi on.
++ */
++void lv_neon_darkfade(const uint8_t *y0, const uint8_t *y1, uint8_t *c, uint32_t w, uint32_t lo, uint32_t hi);
++void
++lv_neon_darkfade(const uint8_t *y0, const uint8_t *y1, uint8_t *c, uint32_t w, uint32_t lo, uint32_t hi)
++{
++	const uint16_t span = (uint16_t)(4 * (hi - lo)), k = (uint16_t)(32767u / span);
++	const uint16x8_t l = vdupq_n_u16((uint16_t)(4 * lo)), s = vdupq_n_u16(span);
++	const uint8x16_t grey = vdupq_n_u8(128);
++	for (uint32_t x = 0; x < w; x += 16) {
++		const uint16x8_t sum = vpadalq_u8(vpaddlq_u8(vld1q_u8(y0 + x)), vld1q_u8(y1 + x));
++		const uint16x8_t d = vminq_u16(vqsubq_u16(sum, l), s);
++		if (vminvq_u16(d) == span) {
++			continue;                       /* bright: nothing written */
++		}
++		const int16x8_t f = vreinterpretq_s16_u16(vmulq_n_u16(d, k));
++		const uint8x16_t v = vld1q_u8(c + x);
++		const int16x8_t a = vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(v), vget_low_u8(grey)));
++		const int16x8_t b = vreinterpretq_s16_u16(vsubl_high_u8(v, grey));
++		const int8x16_t r = vqmovn_high_s16(vqmovn_s16(vqrdmulhq_s16(a, vzip1q_s16(f, f))),
++		    vqrdmulhq_s16(b, vzip2q_s16(f, f)));
++		vst1q_u8(c + x, veorq_u8(vreinterpretq_u8_s8(r), grey));
++	}
++}
++
+ uint32_t lv_neon_row_pack10(uint32_t *dst, const uint8_t *src, uint32_t n, bool full);
+ uint32_t lv_neon_row_p3(uint8_t *y0, uint8_t *y1, uint8_t *c, uint32_t w, int ka, int kb, int lo, int hi);
+ 
+-- 
+2.53.0
+

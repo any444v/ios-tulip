@@ -1,0 +1,249 @@
+From 66071b8a9e0532d42ee73db733bf033c7b57c56f Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Sat, 19 Dec 2026 00:09:27 +0000
+Subject: [PATCH] lavender: photos through the CPP's noise reduction
+
+---
+ bsd/dev/sweet_cam.c              |  24 +++++--
+ iokit/Kernel/arm/LavenderIsp.cpp | 115 +++++++++++++++++++++++++++----
+ 2 files changed, 121 insertions(+), 18 deletions(-)
+
+diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
+index 2f84800..246182c 100644
+--- a/bsd/dev/sweet_cam.c
++++ b/bsd/dev/sweet_cam.c
+@@ -2898,13 +2898,13 @@ static uint32_t cp_msg[790 + 63 * CP_STRIPES + 1];
+ 
+ /* the message of a frame; pl: in y, in c, out y, out c (physical), st: the strides in, out. Its length, 0: not possible */
+ static uint32_t
+-cp_packet(const uint64_t pl[4], const uint32_t st[2], uint32_t W, uint32_t H, uint32_t wy, uint32_t wc, uint32_t ky, uint32_t kc)
++cp_packet(const uint64_t pl[4], const uint32_t st[2], uint32_t W, uint32_t H, uint32_t wy, const uint32_t wc[2], uint32_t ky, uint32_t kc)
+ {
+ 	uint32_t *m = cp_msg, n = 0, cnt[2] = { 0, 0 };
+ 	bzero(m, sizeof(cp_msg));
+ 	cp_nr(m + 395, wy, ky);
+-	cp_nr(m + 475, wc, kc);
+-	cp_nr(m + 555, wc, kc);
++	cp_nr(m + 475, wc[0], kc);
++	cp_nr(m + 555, wc[1], kc);
+ 	for (uint32_t p = 0; p < 2; p++) {
+ 		const uint32_t pw = W >> p, h = H >> p, sw0 = cp_stripe_w(pw), bpp = 1 + p;
+ 		const uint32_t ex = p ? 0 : 4, pad = 22 + ex;           /* the filter's reach; luma: 4 more for the scaler */
+@@ -2995,6 +2995,18 @@ static uint32_t cp_cur[4];              /* the frame in work: size, widths */
+ 
+ /* a W x H picture (pl, st: see cp_packet) into the noise reduction, dg: the digital gain in it (256: none). true: it is
+  * at work, and lv_cam_cpp_end says how it went (one frame at a time) */
++static uint32_t cp_pct[3] = { 100, 100, 100 };
++
++/* (mk_cppstill.py) the widths of the frames that follow: Y, Cb, Cr, percent */
++void lv_cam_cpp_strength(uint32_t y, uint32_t cb, uint32_t cr);
++void
++lv_cam_cpp_strength(uint32_t y, uint32_t cb, uint32_t cr)
++{
++	cp_pct[0] = y;
++	cp_pct[1] = cb;
++	cp_pct[2] = cr;
++}
++
+ bool lv_cam_cpp_begin(const uint64_t pl[4], const uint32_t st[2], uint32_t W, uint32_t H, uint32_t dg);
+ bool
+ lv_cam_cpp_begin(const uint64_t pl[4], const uint32_t st[2], uint32_t W, uint32_t H, uint32_t dg)
+@@ -3010,13 +3022,15 @@ lv_cam_cpp_begin(const uint64_t pl[4], const uint32_t st[2], uint32_t W, uint32_
+ 	cp_take();
+ 	if (!cp_flight && cam_live_up && cp_on()) {
+ 		const uint32_t g = cp_sqrt((uint32_t)MIN((uint64_t)cam_live_want_gain * dg / 0x20, 1u << 20));       /* 16: 1x */
+-		const uint32_t wy = MAX(MIN(cp_y * g / 16, 400), 1), wc = MAX(MIN(cp_c * g / 16, 800), 1);
++		const uint32_t wy = MAX(MIN(cp_y * g / 16 * cp_pct[0] / 100, 400), 1);
++		const uint32_t wc[2] = { MAX(MIN(cp_c * g / 16 * cp_pct[1] / 100, 2000), 1),
++			                 MAX(MIN(cp_c * g / 16 * cp_pct[2] / 100, 2000), 1) };
+ 		const uint32_t n = cp_packet(pl, st, W, H, wy, wc, cp_wy, cp_wc);
+ 		cp_t0 = mach_absolute_time();
+ 		cp_cur[0] = W;
+ 		cp_cur[1] = H;
+ 		cp_cur[2] = wy;
+-		cp_cur[3] = wc;
++		cp_cur[3] = wc[0];
+ 		if (n != 0) {
+ 			if (cp_send(6, cp_msg, n)) {
+ 				cp_flight = true;
+diff --git a/iokit/Kernel/arm/LavenderIsp.cpp b/iokit/Kernel/arm/LavenderIsp.cpp
+index f9187ec..2540fc5 100644
+--- a/iokit/Kernel/arm/LavenderIsp.cpp
++++ b/iokit/Kernel/arm/LavenderIsp.cpp
+@@ -871,13 +871,14 @@ extern "C" int lv_cam_vfe_frame(uint64_t *pa, uint32_t *w, uint32_t *h, uint32_t
+ extern "C" uint32_t lv_cam_cpp_enabled(void);         /* lavender (mk_cpp.py): the camera post processor */
+ extern "C" bool lv_cam_cpp_begin(const uint64_t pl[4], const uint32_t st[2], uint32_t W, uint32_t H, uint32_t dg);
+ extern "C" bool lv_cam_cpp_end(void);
++extern "C" void lv_cam_cpp_strength(uint32_t y, uint32_t cb, uint32_t cr);        /* (mk_cppstill.py) */
+ extern "C" uint64_t topaz_gpu_pool_alloc(uint64_t size, void **va);
+ extern "C" void *topaz_gpu_pool_cached(uint64_t pa);
+ static SweetSurface *s_cpp_dst;         /* the surface being filled */
+ static uint32_t s_cpp_frames;
+ /* two buffers for pictures that do not go straight into the surface; above 30 frames/s the CPP works on a frame while the
+  * CPU copies the one before, from the other buffer */
+-#define ISP_CPP_BUF     (3584u << 10)
++#define ISP_CPP_BUF     (5u << 20)      /* (mk_cppstill.py) the front sensor whole: 2112 x 1568 */
+ static uint64_t s_cpp_pa[2];
+ static const uint8_t *s_cpp_va[2];
+ static uint32_t s_cpp_cur, s_cpp_geo[2];
+@@ -886,6 +887,60 @@ extern "C" bool lv_neon_fit(const uint8_t *sy, const uint8_t *sc, uint8_t *dy, u
+ static uint32_t s_vfe_frames, s_vfe_neon;
+ static uint32_t s_vfe_video = 1;        /* lv_vfe_video=0: video range ('420v') by NEON */
+ 
++/* the CPP's buffers: at the first frame, while the pool has room */
++static void
++isp_cpp_bufs(void)
++{
++	static bool bufs;
++	if (!bufs && lv_cam_cpp_enabled()) {
++		bufs = true;
++		for (unsigned i = 0; i < 2; i++) {
++			void *v = NULL;
++			s_cpp_pa[i] = topaz_gpu_pool_alloc(ISP_CPP_BUF, &v);
++			s_cpp_va[i] = s_cpp_pa[i] != 0 ? (const uint8_t *)topaz_gpu_pool_cached(s_cpp_pa[i]) : NULL;
++		}
++	}
++}
++
++/*
++ * lavender (mk_cppstill.py): the picture of a still, w x h in the first buffer, through the noise reduction into the second
++ * one, then enlarged into the surface
++ */
++static bool
++isp_still_out(uint32_t w, uint32_t h, uint8_t *va, const struct sweet_surface_plane *yp, const struct sweet_surface_plane *cp)
++{
++	const uint32_t n = w * h, st[2] = { w, w };
++	const uint64_t pl[4] = { s_cpp_pa[0], s_cpp_pa[0] + n, s_cpp_pa[1], s_cpp_pa[1] + n };
++	uint64_t t0 = mach_absolute_time(), t1, ns, ns1;
++	sweet_dcache_flush((vm_offset_t)s_cpp_va[0], n * 3 / 2);
++	sweet_dcache_flush((vm_offset_t)s_cpp_va[1], n * 3 / 2);
++	static uint32_t pct[3];
++	if (pct[1] == 0) {
++		pct[0] = 50;
++		pct[1] = 200;
++		pct[2] = 150;
++		PE_parse_boot_argn("lv_cpp_sty", &pct[0], sizeof(pct[0]));
++		PE_parse_boot_argn("lv_cpp_stb", &pct[1], sizeof(pct[1]));
++		PE_parse_boot_argn("lv_cpp_str", &pct[2], sizeof(pct[2]));
++	}
++	lv_cam_cpp_strength(pct[0], pct[1], pct[2]);
++	const bool ok = lv_cam_cpp_begin(pl, st, w, h, s_cam_dg) && lv_cam_cpp_end();
++	lv_cam_cpp_strength(100, 100, 100);
++	const uint8_t *p = s_cpp_va[ok ? 1 : 0];
++	if (ok) {
++		sweet_dcache_flush((vm_offset_t)p, n * 3 / 2);
++	}
++	t1 = mach_absolute_time();
++	const uint32_t W = yp->width & ~1u, H = yp->height & ~1u;
++	const uint32_t g[8] = { w, w, w, h, yp->bytesPerRow, cp->bytesPerRow, W, H };
++	const bool fit = lv_neon_fit(p, p + n, va + yp->offset, va + cp->offset, g);
++	absolutetime_to_nanoseconds(t1 - t0, &ns);
++	absolutetime_to_nanoseconds(mach_absolute_time() - t1, &ns1);
++	LOG("still %ux%u: %s the CPP in %llu us, to %ux%u in %llu us%s", w, h, ok ? "through" : "WITHOUT", ns / 1000, W, H,
++	    ns1 / 1000, fit ? "" : ": FAILED");
++	return fit;
++}
++
+ static void
+ isp_vfe_copy(uint8_t *va, const struct sweet_surface_plane *yp, const struct sweet_surface_plane *cp, const uint8_t *src,
+     const uint8_t *sc, uint32_t W, uint32_t H, bool rot)
+@@ -929,15 +984,7 @@ isp_vfe_fill(const uint8_t *raw, uint32_t rw, uint32_t rh, uint32_t rs, uint32_t
+ 		s_cpp_when = 0;
+ 		before = lv_cam_cpp_end() && pipe && ns < 150000000ull && s_cpp_geo[0] == sw && s_cpp_geo[1] == sh;
+ 	}
+-	static bool bufs;
+-	if (!bufs && lv_cam_cpp_enabled()) {    /* at the first frame, while the pool has room */
+-		bufs = true;
+-		for (unsigned i = 0; i < 2; i++) {
+-			void *v = NULL;
+-			s_cpp_pa[i] = topaz_gpu_pool_alloc(ISP_CPP_BUF, &v);
+-			s_cpp_va[i] = s_cpp_pa[i] != 0 ? (const uint8_t *)topaz_gpu_pool_cached(s_cpp_pa[i]) : NULL;
+-		}
+-	}
++	isp_cpp_bufs();
+ 	uint64_t pa = 0;
+ 	uint32_t fw = 0, fh = 0, seq = 0;
+ 	if (lv_cam_vfe_frame(&pa, &fw, &fh, &seq) != 0 || fw != sw || fh != sh + spare) {
+@@ -1396,6 +1443,36 @@ isp_fill_camera(SweetSurface *s)
+ 		rwu = (uint32_t)((uint64_t)rh * W / H);
+ 	}
+ 	const uint32_t rx0 = ((rw - rwu) / 2) & ~1u, ry0 = ((rh - rhu) / 2) & ~1u;
++	/* lavender (mk_cppstill.py): a still: first at the sensor's size, into the CPP's buffer */
++	static int cppStill = -1;
++	if (cppStill < 0) {
++		cppStill = 1;
++		PE_parse_boot_argn("lv_cpp_still", &cppStill, sizeof(cppStill));
++	}
++	uint8_t *const fva = va;
++	const struct sweet_surface_plane *const fyp = yp, *const fcp = cp;
++	struct sweet_surface_plane np[2];
++	bool still = cppStill != 0 && W > 2560 && W > rwu && H > rhu && (W & 15) == 0 && s_cam_neon != 0 && lv_cam_cpp_enabled();
++	if (still) {
++		const uint32_t nw = rwu & ~15u, nh = rhu & ~3u;
++		isp_cpp_bufs();
++		still = s_cpp_va[0] != NULL && s_cpp_va[1] != NULL && nw * nh * 3 / 2 <= ISP_CPP_BUF && nw >= 320;
++		if (still) {
++			if (s_cpp_when != 0) {          /* a frame of a 60 frames/s video still in there */
++				s_cpp_when = 0;
++				(void)lv_cam_cpp_end();
++			}
++			bzero(np, sizeof(np));
++			np[0].width = np[0].bytesPerRow = np[1].bytesPerRow = W = nw;
++			np[0].height = H = nh;
++			np[1].width = nw / 2;
++			np[1].height = nh / 2;
++			np[1].offset = nw * nh;
++			yp = &np[0];
++			cp = &np[1];
++			va = (uint8_t *)(uintptr_t)s_cpp_va[0];
++		}
++	}
+ 	if (colw != W || colk != (rx0 << 16 | rwu) || s_colb[W - 1] == 0) {
+ 		colk = rx0 << 16 | rwu;
+ 		for (uint32_t x = 0; x < W; x++) {
+@@ -1493,12 +1570,13 @@ isp_fill_camera(SweetSurface *s)
+ 		const uint32_t g3[3] = { (uint32_t)gr, (uint32_t)gg, (uint32_t)gb };
+ 		const uint32_t af[4] = { s_job.ax0, s_job.ax1, s_job.ay0, s_job.ay1 };
+ 		isp_colours(front != 0, full);          /* (mk_ispccm.py) */
++		static const int16_t nonr[2] = { 0, 0 };        /* (mk_cppstill.py) the CPP does it */
+ 		s_job.neon = s_cam_neon != 0 && lv_ispn_begin(raw, geo, g3, af, s_cam_wb_r, s_cam_wb_b, front != 0, full, s_isp_col,
+-		    s_isp_nr);
++		    still ? nonr : s_isp_nr);
+ 	}
+ 	/* lavender (mk_vfepix.py): the hardware ISP's picture when it has one of this size */
+ 	s_cpp_dst = s;                          /* (mk_cpp.py) */
+-	const bool hw = isp_vfe_fill(raw, rw, rh, rs, W, H, rx0, ry0, rwu, rhu, front != 0, full, va, yp, cp);
++	const bool hw = !still && isp_vfe_fill(raw, rw, rh, rs, W, H, rx0, ry0, rwu, rhu, front != 0, full, va, yp, cp);
+ 	uint32_t workers = hw ? 0 : s_band_threads;
+ 	if (workers != 0) {
+ 		s_job_done = 0;
+@@ -1571,6 +1649,17 @@ isp_fill_camera(SweetSurface *s)
+ 			s_awb_b[front ? 1 : 0] = s_cam_wb_b;
+ 		}
+ 	}
++	const int mean = (int)(ysum / ((uint64_t)W * H));
++	if (still) {                            /* (mk_cppstill.py) */
++		if (!isp_still_out(W, H, fva, fyp, fcp)) {
++			return -1;
++		}
++		va = fva;
++		yp = fyp;
++		cp = fcp;
++		W = yp->width & ~1u;
++		H = yp->height & ~1u;
++	}
+ 	sweet_dcache_flush((vm_offset_t)(va + yp->offset), (unsigned)(cp->offset + (uint64_t)cp->bytesPerRow * cp->height - yp->offset));
+ 	sweet_surface_touch(s);
+ 	if (s_job.va2 != NULL) {                        /* (mk_ispdual.py) */
+@@ -1601,7 +1690,7 @@ isp_fill_camera(SweetSurface *s)
+ 		LOG("camera frame %u: white balance R %u/256 B %u/256 (%s, %llu of %llu cells near grey)", n, s_cam_wb_r,
+ 		    s_cam_wb_b, !s_cam_awb ? "fixed" : awb_grey ? "grey cells" : "grey world", ann, awn);
+ 	}
+-	return (int)(ysum / ((uint64_t)W * H));
++	return mean;
+ }
+ 
+ /* (mk_ispstill.py) one image of pool pi and one metadata buffer of pool pm out of the queue */
+-- 
+2.53.0
+

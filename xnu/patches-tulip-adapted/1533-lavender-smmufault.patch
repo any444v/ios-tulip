@@ -1,0 +1,78 @@
+From 05cd6e317eb35bf392409a8852b7898f462f2e02 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Sat, 19 Dec 2026 06:38:21 +0000
+Subject: [PATCH] lavender: a fault of the video core does not stop the camera
+
+---
+ iokit/Kernel/arm/LavenderVenus.cpp | 35 ++++++++++++++++++++++++++++--
+ 1 file changed, 33 insertions(+), 2 deletions(-)
+
+diff --git a/iokit/Kernel/arm/LavenderVenus.cpp b/iokit/Kernel/arm/LavenderVenus.cpp
+index 556a2a4..16a81a1 100644
+--- a/iokit/Kernel/arm/LavenderVenus.cpp
++++ b/iokit/Kernel/arm/LavenderVenus.cpp
+@@ -544,14 +544,14 @@ iommu_enable(uint32_t cbp)
+ 	sw(cbp + 0x3c, 0);
+ 	iommu_tlb_flush();
+ 	sw(cbp + 0x58, 0xffffffff);             /* FSR clear */
+-	sw(cbp + 0x0, 0x67);                    /* SCTLR: M, TRE, AFE, CFRE, CFIE; CFCFG 0: faults terminate */
++	sw(cbp + 0x0, 0x167);                   /* SCTLR: M, TRE, AFE, CFRE, CFIE, HUPCF (mk_smmufault.py); CFCFG 0: faults terminate */
+ 	uint32_t sctlr = sr(cbp);
+ 	LOG("IOMMU: tables at %#llx; SCTLR %#x TTBR0 %#llx TCR %#x TCR2 %#x MAIR0 %#x CBAR %#x", pt_l1_pa, sctlr,
+ 	    sr64(cbp + 0x20), sr(cbp + 0x30), sr(cbp + 0x10), sr(cbp + 0x38), sr(0x1000 + 4 * cb));
+ 	iommu_ats(0x96200000u);                 /* identity: ok */
+ 	iommu_ats(IOVA_WIN);                    /* window, nothing mapped yet: fault */
+ 	sw(cbp + 0x58, 0xffffffff);
+-	return sctlr == 0x67;
++	return sctlr == 0x167;
+ }
+ 
+ /* clear the window PTEs of [iova, iova + total) and give its granules back */
+@@ -650,6 +650,36 @@ iommu_fault_log(const char *when)
+ 	    sr(0x54), sr(s_cbp + 0x58), sr(s_cbp + 0x64), sr(s_cbp + 0x60), sr(s_cbp + 0x68));
+ }
+ 
++/* lavender (mk_smmufault.py): a recorded fault is logged with the table's view of the address, and cleared */
++static void
++iommu_fault_check(void)
++{
++	static uint32_t seen;
++	if (!s_iommu) {
++		return;
++	}
++	const uint32_t fsr = sr(s_cbp + 0x58);
++	if ((fsr & 0xc00001fe) == 0) {
++		return;
++	}
++	const uint32_t far = sr(s_cbp + 0x60);
++	if (seen++ < 16) {
++		uint64_t l2 = 0, l3 = 0, before = 0, after = 0;
++		if (far >= IOVA_WIN) {
++			const uint32_t i2 = (far - IOVA_WIN) >> 21, i3 = (far >> 12) & 511;
++			l2 = pt_l2[i2];
++			if (pt_l3[i2] != NULL) {
++				l3 = pt_l3[i2][i3];
++				before = i3 > 0 ? pt_l3[i2][i3 - 1] : 0;
++				after = i3 < 511 ? pt_l3[i2][i3 + 1] : 0;
++			}
++		}
++		LOG("t=%u SMMU fault %u: FSR %#x FAR %#x FSYNR0 %#x FSYNR1 %#x; level 2 %#llx, level 3 %#llx (before %#llx, after %#llx)",
++		    ms(), seen, fsr, far, sr(s_cbp + 0x68), sr(s_cbp + 0x6c), l2, l3, before, after);
++	}
++	sw(s_cbp + 0x58, fsr);
++}
++
+ /* ---------------------------------------------------------------- MMSS SMMU */
+ 
+ static const uint16_t venus_sids[] = {
+@@ -2335,6 +2365,7 @@ d5_pump(void *arg __unused, wait_result_t wr_ __unused)
+ 	}
+ 	for (;;) {
+ 		s_irq_pending = 0;
++		iommu_fault_check();            /* (mk_smmufault.py) */
+ 		drain();
+ 		s_pump_wakes++;
+ 		if (s_irq_id != 0 && s_irq_storm != 0) {
+-- 
+2.53.0
+

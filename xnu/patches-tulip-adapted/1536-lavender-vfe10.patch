@@ -1,0 +1,24 @@
+From 36d70b74c4d31aecd18c70a8e6354325bb7e4dfd Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Sat, 19 Dec 2026 06:38:21 +0000
+Subject: [PATCH] lavender: the pixel path gets all ten bits of the raw samples
+
+---
+ bsd/dev/sweet_cam.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
+index a1575b0..cff9902 100644
+--- a/bsd/dev/sweet_cam.c
++++ b/bsd/dev/sweet_cam.c
+@@ -2080,6 +2080,7 @@ vf_start(void)
+ 	wr(cr_vfe, 0x050, 1);           /* Bayer order: main GRBG, front BGGR */
+ 	/* demux: two pixels a period, gain 1.0 (Q10), the colours of even and odd lines */
+ 	wr(cr_vfe, 0x560, 1);
++	wr(cr_vfe, 0x088, (rd(cr_vfe, 0x088) & ~0x3000u) | 0x1000);     /* (mk_vfe10.py) 10-bit samples */
+ 	wr(cr_vfe, 0x564, 0x04000400);
+ 	wr(cr_vfe, 0x568, 0x04000400);
+ 	wr(cr_vfe, 0x56c, 0);
+-- 
+2.53.0
+

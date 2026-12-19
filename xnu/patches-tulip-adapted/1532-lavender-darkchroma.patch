@@ -1,0 +1,32 @@
+From 879e1e75a7722d2de82808286ff33b9d58dc1988 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Sat, 19 Dec 2026 06:38:21 +0000
+Subject: [PATCH] lavender: no colour in the blackest tones of a dark photo
+
+---
+ iokit/Kernel/arm/LavenderIspNeon.h | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/iokit/Kernel/arm/LavenderIspNeon.h b/iokit/Kernel/arm/LavenderIspNeon.h
+index 56a2f46..2df13fd 100755
+--- a/iokit/Kernel/arm/LavenderIspNeon.h
++++ b/iokit/Kernel/arm/LavenderIspNeon.h
+@@ -327,8 +327,13 @@ ispn_row(const struct ispn_job *j, const uint8_t *u0, const uint8_t *u1, const u
+ 			const int16x8_t g2 = vreinterpretq_s16_u16(vrshrq_n_u16(vpaddlq_u8(G), 1));
+ 			const int16x8_t r2 = vshlq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vrshrq_n_u16(vpaddlq_u8(R), 1)), g2), 3);
+ 			const int16x8_t b2 = vshlq_n_s16(vsubq_s16(vreinterpretq_s16_u16(vrshrq_n_u16(vpaddlq_u8(B), 1)), g2), 3);
+-			const int16x8_t pb = vaddq_s16(vqrdmulhq_n_s16(r2, k[3]), vqrdmulhq_n_s16(b2, k[4]));
+-			const int16x8_t pr = vaddq_s16(vqrdmulhq_n_s16(r2, k[5]), vqrdmulhq_n_s16(b2, k[6]));
++			int16x8_t pb = vaddq_s16(vqrdmulhq_n_s16(r2, k[3]), vqrdmulhq_n_s16(b2, k[4]));
++			int16x8_t pr = vaddq_s16(vqrdmulhq_n_s16(r2, k[5]), vqrdmulhq_n_s16(b2, k[6]));
++			if (j->hot != 0) {              /* (mk_darkchroma.py) */
++				const int16x8_t f = vqshlq_n_s16(vmulq_n_s16(vminq_s16(g2, vdupq_n_s16(40)), 102), 3);
++				pb = vqrdmulhq_s16(pb, f);
++				pr = vqrdmulhq_s16(pr, f);
++			}
+ 			vst1_u8(cb + x / 2, vqmovun_s16(vaddq_s16(pb, vdupq_n_s16(128))));
+ 			vst1_u8(cr + x / 2, vqmovun_s16(vaddq_s16(pr, vdupq_n_s16(128))));
+ 		}
+-- 
+2.53.0
+

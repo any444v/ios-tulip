@@ -1,0 +1,24 @@
+From 1c17d03b96225dfbd39e21be666e066abf3946e2 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Sat, 19 Dec 2026 06:38:21 +0000
+Subject: [PATCH] lavender: the first frame of a photo goes to its own buffer
+
+---
+ bsd/dev/sweet_cam.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
+index 33c16ff..a1575b0 100644
+--- a/bsd/dev/sweet_cam.c
++++ b/bsd/dev/sweet_cam.c
+@@ -2334,6 +2334,7 @@ cam_wm0(uint64_t pa)
+ {
+ 	wr(cr_vfe, 0x0a4, (uint32_t)pa);
+ 	wr(cr_vfe, 0x0ac, (uint32_t)pa);
++	wr(cr_vfe, 0x080, 1);                   /* (mk_shotreload.py) at once: the stream is off */
+ 	wr(cr_vfe, 0x4ac, 2);
+ }
+ 
+-- 
+2.53.0
+

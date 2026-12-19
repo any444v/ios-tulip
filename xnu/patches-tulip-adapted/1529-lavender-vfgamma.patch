@@ -1,0 +1,25 @@
+From 8da7dfcc7eee5d3fc9d28691a4031007fec25a9f Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Sat, 19 Dec 2026 06:38:21 +0000
+Subject: [PATCH] lavender: no step in the darkest tones of the hardware path
+
+---
+ bsd/dev/sweet_cam.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
+index 569a133..1d5e5e1 100644
+--- a/bsd/dev/sweet_cam.c
++++ b/bsd/dev/sweet_cam.c
+@@ -1642,7 +1642,7 @@ vf_gamma(void)
+ 		for (uint32_t i = 0; i <= 512; i++) {
+ 			uint32_t x = i * 16383 / 512, y;
+ 			if (x < 256) {
+-				y = x * 4;
++				y = x * 8;              /* (mk_vfgamma.py) the root's value at 256: 2048 */
+ 			} else {
+ 				uint32_t r = 0;
+ 				while ((r + 1) * (r + 1) <= x * 16383) {
+-- 
+2.53.0
+

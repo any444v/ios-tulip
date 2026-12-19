@@ -1,0 +1,39 @@
+From e11d3370b037ddc9e46497192982ee460ba6dc2a Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Sat, 19 Dec 2026 09:33:38 +0000
+Subject: [PATCH] lavender: the GPU takes mediaserverd's two-plane surfaces as
+ they are
+
+---
+ iokit/Kernel/arm/RedwoodGPU.cpp | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index 540fbe1..a971aae 100644
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -1114,7 +1114,20 @@ RedwoodGPUUserClient::surfaceBuffer(struct redwood_surface * request)
+ 	}
+ 	bool bpe_ok = s->bytesPerElement == 4 || (surf_bpe && (s->bytesPerElement == 1 || s->bytesPerElement == 2 ||
+ 	    s->bytesPerElement == 8));
+-	if (!s->gpuPool && (!bpe_ok || s->planeCount > 1 || (s->bytesPerRow & 63) != 0)) {
++	/* lavender (mk_surfplanes.py) */
++	static uint32_t surf_planes = 99;
++	if (surf_planes == 99) {
++		surf_planes = 1;
++		(void)PE_parse_boot_argn("lv_surf_planes", &surf_planes, sizeof(surf_planes));
++	}
++	bool two_ok = false;
++	if (surf_planes != 0 && !s->gpuPool && s->planeCount == 2 && (s->pixelFormat == 0x34323066u || s->pixelFormat == 0x34323076u) &&
++	    (s->planes[0].bytesPerRow & 63) == 0 && (s->planes[1].bytesPerRow & 63) == 0) {
++		char who[32];
++		proc_selfname(who, sizeof(who));
++		two_ok = strcmp(who, "mediaserverd") == 0;
++	}
++	if (!s->gpuPool && !two_ok && (!bpe_ok || s->planeCount > 1 || (s->bytesPerRow & 63) != 0)) {
+ 		s->release();
+ 		return kIOReturnUnsupported;
+ 	}
+-- 
+2.53.0
+

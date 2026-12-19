@@ -1,0 +1,82 @@
+From c03330bf91d3986df9d7744efa09a3685410c109 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Sat, 19 Dec 2026 14:16:14 +0000
+Subject: [PATCH] lavender: the DRAM clock stays up while the camera runs
+
+---
+ iokit/Kernel/arm/TopazRpm.cpp | 40 +++++++++++++++++++++++++++++------
+ 1 file changed, 33 insertions(+), 7 deletions(-)
+
+diff --git a/iokit/Kernel/arm/TopazRpm.cpp b/iokit/Kernel/arm/TopazRpm.cpp
+index 9d699e5..2b4916e 100644
+--- a/iokit/Kernel/arm/TopazRpm.cpp
++++ b/iokit/Kernel/arm/TopazRpm.cpp
+@@ -1403,6 +1403,24 @@ volatile uint32_t lv_gpu_ios_hot;
+ extern "C" int lv_pmic_byte(int write, unsigned addr, uint8_t *val);    /* bsd/dev/sweet_usb.c */
+ 
+ extern "C" bool lv_cam_powered(void);             /* bsd/dev/sweet_cam.c (mk_camcx.py) */
++static volatile UInt32 lv_ddr_waits;    /* lavender (mk_camddr.py): the display went off over a running camera */
++static volatile UInt32 lv_ddr_loop;     /* the loop that looks after it runs */
++
++static uint32_t lv_cx_mv(void);
++
++static void
++lv_ddr_vote(bool on)
++{
++	uint32_t khz = 0, off_khz = 200000;
++	PE_parse_boot_argn("lv_ddr_khz", &khz, sizeof(khz));
++	PE_parse_boot_argn("lv_ddr_off_khz", &off_khz, sizeof(off_khz));
++	if (khz == 0 || off_khz == 0) {
++		return;
++	}
++	const uint32_t want = on ? khz : off_khz;
++	const bool ok = topaz_rpm_write(0, RPM_MEM_CLK, 0, RPM_KEY_KHZ, want);
++	LOG("LVDDR screen %s: %u kHz -> %s, CX %u mV", on ? "on" : "off", want, ok ? "acked" : "FAILED", lv_cx_mv());
++}
+ 
+ /* CX's set point: PM660L S3 (the RPM's regulator: read only), mV; 0 = unreadable */
+ static uint32_t
+@@ -1486,8 +1504,17 @@ lv_gpu_dvfs_loop(void)
+ 	uint32_t ups = 0, downs = 0;
+ 	LOG("LVDVFS on: %u ms, up above %u %% at 300, down below %u %% at %u MHz (%s)", period, up, down,
+ 	    lv_gpu_pll_ok ? lv_gpu_hi_mhz : 600, lv_gpu_pll_ok ? "GPU PLL0" : "GPLL0");
++	lv_ddr_loop = 1;                        /* (mk_camddr.py) */
+ 	for (;;) {
+ 		IOSleep(period);
++		if (lv_ddr_waits != 0 && !lv_cam_powered() && OSCompareAndSwap(1, 0, &lv_ddr_waits)) {  /* (mk_camddr.py) */
++			if (lv_gpu_scr_off != 0) {
++				lv_ddr_vote(false);
++			}
++			if (lv_gpu_scr_off == 0) {      /* it came on meanwhile */
++				lv_ddr_vote(true);
++			}
++		}
+ 		/* mk_gpurail.py: one look at the display a round; the clock goes up only with the votes up */
+ 		const bool scr_off = lv_gpu_off != 0 && lv_gpu_boot_lvl >= 0x180 && lv_gpu_scr_off != 0 &&
+ 		    !lv_cam_powered();              /* (mk_camcx.py) its blocks are on this rail */
+@@ -1600,16 +1627,15 @@ lavender_gpu_dvfs_start(void)
+ extern "C" void
+ lavender_ddr_screen(bool on)
+ {
+-	uint32_t khz = 0, off_khz = 200000;
+ 	lv_gpu_scr_off = on ? 0 : 1;            /* (mk_gpurail.py: the GPU governor's loop does the rest) */
+-	PE_parse_boot_argn("lv_ddr_khz", &khz, sizeof(khz));
+-	PE_parse_boot_argn("lv_ddr_off_khz", &off_khz, sizeof(off_khz));
+-	if (khz == 0 || off_khz == 0) {
++	if (on) {                               /* (mk_camddr.py) */
++		lv_ddr_waits = 0;
++	} else if (lv_ddr_loop != 0 && lv_cam_powered()) {
++		lv_ddr_waits = 1;
++		LOG("LVDDR screen off: the camera runs, the clock waits for it");
+ 		return;
+ 	}
+-	uint32_t want = on ? khz : off_khz;
+-	bool ok = topaz_rpm_write(0, RPM_MEM_CLK, 0, RPM_KEY_KHZ, want);
+-	LOG("LVDDR screen %s: %u kHz -> %s, CX %u mV", on ? "on" : "off", want, ok ? "acked" : "FAILED", lv_cx_mv());
++	lv_ddr_vote(on);
+ }
+ 
+ extern "C" void
+-- 
+2.53.0
+

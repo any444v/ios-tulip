@@ -1,0 +1,24 @@
+From 1d3be3929177b92baba5f3f1a0987a9dae93969a Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Sat, 19 Dec 2026 06:38:21 +0000
+Subject: [PATCH] lavender: the focus settles on a scene with less detail
+
+---
+ iokit/Kernel/arm/LavenderIsp.cpp | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/iokit/Kernel/arm/LavenderIsp.cpp b/iokit/Kernel/arm/LavenderIsp.cpp
+index 559a89f..9ac099c 100644
+--- a/iokit/Kernel/arm/LavenderIsp.cpp
++++ b/iokit/Kernel/arm/LavenderIsp.cpp
+@@ -463,6 +463,7 @@ isp_af_climb(uint32_t v, uint32_t mean, unsigned bits)
+ 	if (stop) {
+ 		if (s_afs.bestv * 10 < s_afs.lockv * 3) {
+ 			/* far below what was locked before: the subject is elsewhere, the whole range */
++			s_afs.lockv = 0;                /* (mk_afhunt.py) not compared with it again */
+ 			isp_af_scan("climb found little", mean);
+ 			return true;
+ 		}
+-- 
+2.53.0
+

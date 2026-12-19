@@ -1,0 +1,81 @@
+From 1adba6004dac7cc112efc520e09ac1350713e015 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Sat, 19 Dec 2026 06:38:21 +0000
+Subject: [PATCH] lavender: the white balance of a very dark picture
+
+---
+ iokit/Kernel/arm/LavenderIsp.cpp | 22 +++++++++++++++++++---
+ 1 file changed, 19 insertions(+), 3 deletions(-)
+
+diff --git a/iokit/Kernel/arm/LavenderIsp.cpp b/iokit/Kernel/arm/LavenderIsp.cpp
+index 9ac099c..e6f7295 100644
+--- a/iokit/Kernel/arm/LavenderIsp.cpp
++++ b/iokit/Kernel/arm/LavenderIsp.cpp
+@@ -654,6 +654,7 @@ extern "C" uint64_t lv_cam_live_pa(void);       /* (mk_ispfast.py) the raw buffe
+ static uint32_t s_cam_wb_r = 346, s_cam_wb_b = 561;     /* 1/256: the grey-world gains of run cr1212c */
+ /* lavender (mk_camawb.py): automatic white balance (lv_cam_awb), each camera's gains (0 back, 1 front) */
+ static uint32_t s_cam_awb = 1;
++static int64_t s_dark[4];              /* lavender (mk_awbdark.py): R, G, B above black over all cells of a hardware frame, cells */
+ static uint32_t s_awb_r[2] = { 346, 346 }, s_awb_b[2] = { 561, 561 };
+ static int s_awb_cam = -1;
+ static uint8_t s_cam_gamma[256];
+@@ -1195,6 +1196,7 @@ isp_vfe_fill(const uint8_t *raw, uint32_t rw, uint32_t rh, uint32_t rs, uint32_t
+ 	lw = W;
+ 	lh = H;
+ 	if (!s_vfe_lazy) {
++	int64_t dr0 = 0, dg0 = 0, db0 = 0;      /* (mk_awbdark.py) */
+ 	for (uint32_t ry = ry0; ry + 1 < ry0 + rhu && ry + 1 < rh; ry += 8) {
+ 		const uint8_t *r0 = raw + (uint64_t)ry * rs, *r1 = r0 + rs;
+ 		sweet_dcache_flush((vm_offset_t)r0, 2 * rs);
+@@ -1209,6 +1211,9 @@ isp_vfe_fill(const uint8_t *raw, uint32_t rw, uint32_t rh, uint32_t rs, uint32_t
+ 			}
+ 			gsum += (uint32_t)(G > 64 ? G - 64 : 0);
+ 			gn++;
++			dr0 += R - 64;
++			dg0 += G - 64;
++			db0 += B - 64;
+ 			if (G > 96 && G < 960 && R < 960 && B < 960) {
+ 				int64_t lr0 = R > 64 ? R - 64 : 0, lg0 = G - 64, lb0 = B > 64 ? B - 64 : 0;
+ 				wr += (uint64_t)lr0;
+@@ -1225,6 +1230,10 @@ isp_vfe_fill(const uint8_t *raw, uint32_t rw, uint32_t rh, uint32_t rs, uint32_t
+ 			}
+ 		}
+ 	}
++	s_dark[0] = dr0;
++	s_dark[1] = dg0;
++	s_dark[2] = db0;
++	s_dark[3] = (int64_t)gn;
+ 	/* luma (without the video range's foot) and the AF window's sharpness from the picture */
+ 	uint64_t ysum = 0, yn = 0, asum = 0, asumY = 0, an = 0;
+ 	const uint32_t yoff = full ? 0 : 16;
+@@ -1804,9 +1813,16 @@ isp_fill_camera(SweetSurface *s)
+ 	}
+ 	/* lavender (mk_camawb.py): the white balance: the near-grey cells when there are enough, else grey world */
+ 	bool awb_grey = false;
+-	if (learn && s_cam_awb && awn >= 256) {
+-		awb_grey = ann * 50 >= awn && ann >= 64;
++	/* (mk_awbdark.py) (a cell counts 16 here) */
++	const bool dark = hw && s_dark[3] != 0 && (int64_t)awn < s_dark[3] && s_dark[0] > s_dark[3] && s_dark[1] > s_dark[3] && s_dark[2] > s_dark[3] / 2;
++	if (learn && s_cam_awb && (dark || (awn >= 256 && (!hw || (int64_t)awn >= s_dark[3])))) {
++		awb_grey = !dark && ann * 50 >= awn && ann >= 64;
+ 		uint64_t sr = awb_grey ? anr : awr, sg = awb_grey ? ang : awg, sb = awb_grey ? anb : awb;
++		if (dark) {
++			sr = (uint64_t)s_dark[0];
++			sg = (uint64_t)s_dark[1];
++			sb = (uint64_t)s_dark[2];
++		}
+ 		if (sr != 0 && sb != 0 && sg != 0) {
+ 			int64_t tr = (int64_t)(sg * 256 / sr), tb = (int64_t)(sg * 256 / sb);
+ 			tr = tr < 160 ? 160 : tr > 1000 ? 1000 : tr;
+@@ -1862,7 +1878,7 @@ isp_fill_camera(SweetSurface *s)
+ 		    cp->bytesPerRow);
+ 		/* lavender (mk_camawb.py) */
+ 		LOG("camera frame %u: white balance R %u/256 B %u/256 (%s, %llu of %llu cells near grey)", n, s_cam_wb_r,
+-		    s_cam_wb_b, !s_cam_awb ? "fixed" : awb_grey ? "grey cells" : "grey world", ann, awn);
++		    s_cam_wb_b, !s_cam_awb ? "fixed" : dark ? "whole picture, dark" : awb_grey ? "grey cells" : "grey world", ann, awn);
+ 	}
+ 	return mean;
+ }
+-- 
+2.53.0
+

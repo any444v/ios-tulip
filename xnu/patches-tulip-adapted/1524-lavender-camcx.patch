@@ -1,0 +1,54 @@
+From ab73b1c5bef96524b57586cf66cf060a31731a28 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Sat, 19 Dec 2026 06:38:20 +0000
+Subject: [PATCH] lavender: CX keeps its level while the camera runs
+
+---
+ bsd/dev/sweet_cam.c           | 7 +++++++
+ iokit/Kernel/arm/TopazRpm.cpp | 5 ++++-
+ 2 files changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
+index b8ed4ca..23390bb 100644
+--- a/bsd/dev/sweet_cam.c
++++ b/bsd/dev/sweet_cam.c
+@@ -2155,6 +2155,13 @@ vf_service(void)
+ 	}
+ }
+ 
++bool lv_cam_powered(void);              /* lavender (mk_camcx.py) */
++bool
++lv_cam_powered(void)
++{
++	return cam_busy != 0;                   /* from the power-up to the power-down, the standby included */
++}
++
+ uint32_t lv_cam_vfe_enabled(void);
+ uint32_t
+ lv_cam_vfe_enabled(void)
+diff --git a/iokit/Kernel/arm/TopazRpm.cpp b/iokit/Kernel/arm/TopazRpm.cpp
+index 6fc0e08..9d699e5 100644
+--- a/iokit/Kernel/arm/TopazRpm.cpp
++++ b/iokit/Kernel/arm/TopazRpm.cpp
+@@ -1402,6 +1402,8 @@ volatile uint32_t lv_gpu_ios_hot;
+ /* ---- lavender (mk_gpurail.py) ---- */
+ extern "C" int lv_pmic_byte(int write, unsigned addr, uint8_t *val);    /* bsd/dev/sweet_usb.c */
+ 
++extern "C" bool lv_cam_powered(void);             /* bsd/dev/sweet_cam.c (mk_camcx.py) */
++
+ /* CX's set point: PM660L S3 (the RPM's regulator: read only), mV; 0 = unreadable */
+ static uint32_t
+ lv_cx_mv(void)
+@@ -1487,7 +1489,8 @@ lv_gpu_dvfs_loop(void)
+ 	for (;;) {
+ 		IOSleep(period);
+ 		/* mk_gpurail.py: one look at the display a round; the clock goes up only with the votes up */
+-		const bool scr_off = lv_gpu_off != 0 && lv_gpu_boot_lvl >= 0x180 && lv_gpu_scr_off != 0;
++		const bool scr_off = lv_gpu_off != 0 && lv_gpu_boot_lvl >= 0x180 && lv_gpu_scr_off != 0 &&
++		    !lv_cam_powered();              /* (mk_camcx.py) its blocks are on this rail */
+ 		if (scr_off && !lv_gpu_rail_low) {
+ 			if (high) {
+ 				lv_gpu_clock(false);
+-- 
+2.53.0
+

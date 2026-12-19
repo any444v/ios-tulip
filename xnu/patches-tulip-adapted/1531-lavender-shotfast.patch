@@ -1,0 +1,50 @@
+From 6845fa80ebd57cc6a19fc9c6519a1429c0ba12ce Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Sat, 19 Dec 2026 06:38:21 +0000
+Subject: [PATCH] lavender: a shorter pause around a 12 megapixel photo
+
+---
+ bsd/dev/sweet_cam.c | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
+index e750489..33c16ff 100644
+--- a/bsd/dev/sweet_cam.c
++++ b/bsd/dev/sweet_cam.c
+@@ -1796,6 +1796,8 @@ vf_wm(uint32_t n, uint64_t pa, uint32_t w, uint32_t h, uint32_t ub)
+ 	wr(cr_vfe, b + 0x28, 0xffffffffu);
+ }
+ 
++static bool vf_empty;                   /* lavender (mk_shotfast.py): no frame is in the path */
++
+ static void
+ vf_stop(void)
+ {
+@@ -1804,7 +1806,7 @@ vf_stop(void)
+ 	}
+ 	wr(cr_ispif, 0x248, 0xfffffffcu);               /* PIX0 off at the frame boundary */
+ 	wr(cr_vfe, 0x478, 0);                           /* CAMIF off at the frame boundary */
+-	delay(70000);
++	delay(vf_empty ? 2000 : 70000);                 /* (mk_shotfast.py) the sensor is off already */
+ 	wr(cr_vfe, 0x478, 6);
+ 	wr(cr_vfe, 0xcec, 1u << 4);                     /* write masters 2, 3 off */
+ 	wr(cr_vfe, 0xcec, 1u << 6);
+@@ -2409,11 +2411,13 @@ cam_shot(uint32_t lres, uint32_t exp, uint32_t gain, uint64_t back)
+ 	int bad = 0;
+ 
+ 	(void)PE_parse_boot_argn("lv_shot_skip", &skip, sizeof(skip));
++	bad += cam_write_table(&cam_stop, "stop");      /* (mk_shotfast.py) the sensor first */
++	cam_quiet(60);
++	vf_empty = true;
+ 	vf_stop();
++	vf_empty = false;
+ 	vf_want_w = 0;                          /* starts again when LavenderIsp asks */
+ 	vf_gen = ~vf_want_gen;
+-	bad += cam_write_table(&cam_stop, "stop");
+-	cam_quiet(60);
+ 	const uint8_t *o = cam_data + 0xae238;
+ 	sh_w = le16(o);
+ 	sh_h = le16(o + 2);
+-- 
+2.53.0
+

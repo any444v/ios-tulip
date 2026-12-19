@@ -1,0 +1,134 @@
+From 0d6a24b99cb97c5f313e44a12192773389a6e4c9 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Sat, 19 Dec 2026 06:38:20 +0000
+Subject: [PATCH] lavender: the camera module's maker, the sensors at 400 kHz
+
+---
+ bsd/dev/sweet_cam.c | 54 +++++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 47 insertions(+), 7 deletions(-)
+
+diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
+index e345898..b8ed4ca 100644
+--- a/bsd/dev/sweet_cam.c
++++ b/bsd/dev/sweet_cam.c
+@@ -129,9 +129,27 @@ cam_rcg(uint32_t off, uint32_t cfg, const char *name)
+ 	return false;
+ }
+ 
++/* (mk_cammod.py) bus 1: 400 kHz for the sensors and the modules' memories, 100 kHz for the lens actuator */
++static bool cci_slow = true;
++
++static void
++cci_speed(unsigned m, unsigned addr)
++{
++	const bool slow = m != 1 || (addr != 0x10 && addr != 0x36 && addr != 0x50 && addr != 0x51);
++	if (m != 1 || slow == cci_slow) {
++		return;
++	}
++	wr(cam_cci, CCI_M(1, 0x00), slow ? 0x00c900ae : 0x00260038);
++	wr(cam_cci, CCI_M(1, 0x04), slow ? 0x00cc00e7 : 0x00280028);
++	wr(cam_cci, CCI_M(1, 0x08), slow ? 0x001600a2 : 0x00160023);
++	wr(cam_cci, CCI_M(1, 0x0c), slow ? 0xe3 : 0x3e);
++	cci_slow = slow;
++}
++
+ static void
+ cci_timing(void)
+ {
++	cci_slow = true;
+ 	for (unsigned m = 0; m < 2; m++) {      /* 100 kHz at 37.5 MHz */
+ 		wr(cam_cci, CCI_M(m, 0x00), 0x00c900ae);
+ 		wr(cam_cci, CCI_M(m, 0x04), 0x00cc00e7);
+@@ -194,6 +212,7 @@ cci_write(unsigned m, unsigned addr, const uint8_t *data, unsigned n)
+ 		return 2;
+ 	}
+ 	memcpy(b + 1, data, n);
++	cci_speed(m, addr);
+ 	wr(cam_cci, CCI_Q(m, 0, 0x10), 1 | (addr << 4));
+ 	for (unsigned i = 0; i < n + 1; i += 4) {
+ 		wr(cam_cci, CCI_Q(m, 0, 0x10), b[i] | (uint32_t)b[i + 1] << 8 | (uint32_t)b[i + 2] << 16 | (uint32_t)b[i + 3] << 24);
+@@ -205,6 +224,7 @@ cci_write(unsigned m, unsigned addr, const uint8_t *data, unsigned n)
+ static int
+ cci_read(unsigned m, unsigned addr, uint8_t *out, unsigned n)
+ {
++	cci_speed(m, addr);
+ 	wr(cam_cci, CCI_Q(m, 1, 0x10), 1 | (addr << 4));
+ 	wr(cam_cci, CCI_Q(m, 1, 0x10), 10 | (n << 4));
+ 	int r = cci_run(m, 1, 1u << (12 * m));
+@@ -657,6 +677,8 @@ lv_cam_ccm(unsigned front, uint32_t wr, uint32_t wb, int32_t m[9], uint32_t *kel
+ 	return true;
+ }
+ 
++static const char *cam_lib_name;         /* lavender (mk_cammod.py) */
++
+ static bool
+ cam_lib_load(void)
+ {
+@@ -672,7 +694,7 @@ cam_lib_load(void)
+ 		cam_lib = ce_file(names[i], &cam_lib_size);
+ 		if (cam_lib != NULL) {
+ 			printf("LV CAM: %s from the vendor partition, %llu bytes\n", names[i], cam_lib_size);
+-			cam_cc_load(names[i]);          /* (mk_ispccm.py) */
++			cam_lib_name = names[i];        /* (mk_cammod.py: the colour matrices when the maker is known) */
+ 		}
+ 	}
+ 	if (cam_lib == NULL) {
+@@ -1836,6 +1858,29 @@ lv_cam_lsc_light(uint32_t lin16, uint32_t total)
+ 	return (uint32_t)((uint64_t)lin16 * (1024 * 200 + (cam_lsc_mean[f] - 1024) * lsc_pct) / (1024 * 200));
+ }
+ 
++/* lavender (mk_cammod.py): the module's maker, from its memory; then that maker's colour matrices */
++static void
++cam_maker(void)
++{
++	static const char *const sunny[2] = { "libmmcamera_lavender_s5kgm1_sunny_ii.so", "libmmcamera_lavender_ov13855_sunny_ii.so" };
++	static const char *const ofilm[2] = { "libmmcamera_lavender_s5kgm1_ofilm_i.so", "libmmcamera_lavender_ov13855_ofilm_i.so" };
++	const unsigned f = cam_front & 1;
++	uint32_t id = 0;
++
++	if (cam_cc[f].state != 0 || cam_lib_name == NULL) {
++		return;
++	}
++	if (cam_reg(1, f ? 0x50 : 0x51, 1, 2, 1, &id) != 0) {
++		id = 0;
++	}
++	printf("LV CAM: the %s module's maker: %u (%s)\n", f ? "front" : "main", id, id == 1 ? "Sunny" : id == 7 ? "O-Film" : "not known");
++	cam_cc_load(cam_lib_name);
++	if (cam_cc[f].state != 1 && (id == 1 || id == 7)) {     /* no such file: the first one found, as before */
++		cam_cc[f].state = 0;
++		cam_cc_load(cam_lib_name);
++	}
++}
++
+ static void
+ cam_lsc_load(void)
+ {
+@@ -1855,17 +1900,11 @@ cam_lsc_load(void)
+ 	}
+ 	lsc_day = MIN(lsc_day, 100);
+ 	lsc_pct = lsc_day;
+-	/* 400 kHz for this memory */
+-	wr(cam_cci, CCI_M(1, 0x00), 0x0014001c);
+-	wr(cam_cci, CCI_M(1, 0x04), 0x00150015);
+-	wr(cam_cci, CCI_M(1, 0x08), 0x000d0012);
+-	wr(cam_cci, CCI_M(1, 0x0c), 0x20);
+ 	for (uint32_t i = 0; i < LSC_LEN && bad == 0; i += 12) {
+ 		const uint32_t at = LSC_AT + i, n = LSC_LEN - i < 12 ? LSC_LEN - i : 12;
+ 		const uint8_t a[2] = { (uint8_t)(at >> 8), (uint8_t)at };
+ 		bad = cci_write(1, addr, a, 2) != 0 || cci_read(1, addr, b + i, n) != 0;
+ 	}
+-	cci_timing();
+ 	for (uint32_t i = 1; i < LSC_LEN - 1; i++) {
+ 		sum += b[i];
+ 	}
+@@ -2508,6 +2547,7 @@ cam_live_run(void)
+ 		return;
+ 	}
+ 	int bad = cam_write_table(&cam_init, "init") + cam_write_table(&cam_mode_tab, "mode");
++	cam_maker();                            /* (mk_cammod.py) */
+ 	cam_lsc_load();                         /* (mk_lsc.py) */
+ 	uint32_t exp = cam_live_want_exp, gain = cam_live_want_gain, ae = 1, e0 = 0, g0 = 0, e1 = 0, g1 = 0;
+ 	(void)PE_parse_boot_argn("lv_cam_ae", &ae, sizeof(ae));
+-- 
+2.53.0
+
