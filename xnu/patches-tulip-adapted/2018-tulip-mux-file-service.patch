@@ -1,0 +1,453 @@
+tulip: lv_fs - a file service inside the USB multiplexer (port 6)
+
+With lv_usb_mux=1 the host can open port 6 of the multiplexer and write, read, link and
+rename files on the iOS root as root (no daemon of ours needed): the way the bootstrap for
+Sileo and TrollStore reaches the phone. PC side: tools/lvmux_linux.py. lv_fs=0 turns it off.
+
+diff -ruN a/bsd/dev/sweet_mux.c b/bsd/dev/sweet_mux.c
+--- a/bsd/dev/sweet_mux.c	2026-12-19 18:35:20.918562961 +0500
++++ b/bsd/dev/sweet_mux.c	2026-12-19 18:39:31.112384136 +0500
+@@ -13,6 +13,21 @@
+  * Every connection has a 64 KiB buffer for what the host sent and the socket has not taken yet; the
+  * window we tell the host is the room in it. Towards the host a connection stops reading its socket
+  * while the host has not acknowledged 128 KiB (the window usbmuxd announces).
++ *
++ * tulip 2018 (lv_fs, default 1): port 6 is a file service inside the multiplexer, like the echo port: no
++ * socket, the kernel itself writes and reads files on the root (as root, no sandbox). It is how files reach
++ * the iOS root without a daemon of ours (tools/lvmux_linux.py fs ...). Requests, little endian:
++ *   u32 op, u32 mode, u32 uid, u32 gid, u32 path length, u32 data length; the path (absolute, no NUL);
++ *   then the data (for op 1 the file's bytes, streamed; for op 3 and 5 at most 1023 bytes).
++ *   1 WRITE: replace the file (a symlink or file there is removed first), then chown, chmod
++ *   2 MKDIR: create it if missing, then chown, chmod
++ *   3 SYMLINK: data = the target; a file or symlink already there is removed first; then lchown
++ *   4 READ: the answer's length is the file's size, the bytes follow the answer
++ *   5 RENAME: data = the new path
++ *   6 UNLINK: a file or a symlink
++ *   7 SYNC: everything to disk
++ * Every request gets an answer: u32 errno, u32 length (then for READ the bytes). Requests may be sent
++ * without waiting for the answers; they run in order.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+@@ -27,6 +42,12 @@
+ #include <kern/clock.h>
+ #include <kern/kalloc.h>
+ #include <pexpert/pexpert.h>
++#include <sys/vnode.h>
++#include <sys/vnode_internal.h>
++#include <sys/fcntl.h>
++#include <sys/proc.h>
++#include <sys/uio.h>
++#include <kern/startup.h>
+ 
+ extern void thread_set_thread_name(struct thread *th, const char *name);
+ extern void sweet_usb_kick(void);               /* bsd/dev/sweet_usb.c */
+@@ -46,6 +67,9 @@
+ #define MUX_INBUF       0x10000u        /* per connection: from the host, not yet in the socket */
+ #define MUX_CHUNK       8000u           /* data in one packet to the host */
+ #define MUX_ECHO_PORT   7
++#define MUX_FS_PORT     6               /* tulip 2018: the file service */
++#define MUX_FS_PATH     1024
++static TUNABLE(uint32_t, tulip_lv_fs, "lv_fs", 1);    /* tulip 2018: lv_fs=0 turns the file service off */
+ #define MUX_F_SYN       0x02
+ #define MUX_F_RST       0x04
+ #define MUX_F_ACK       0x10
+@@ -64,6 +88,14 @@
+ 	uint32_t  in_len, in_off;
+ 	int       carry;                /* a byte held back so that no packet is a multiple of 512 long */
+ 	bool      echo;                 /* port 7: answered here, every byte goes back (a test of the cable path) */
++	bool      fs;                   /* port 6: the file service (tulip 2018) */
++	char      *fs_path;             /* MUX_FS_PATH bytes: the request's path, then MUX_FS_PATH for its data */
++	vnode_t   fs_vp;                /* the file being written or read */
++	uint32_t  fs_op, fs_mode, fs_uid, fs_gid;
++	uint64_t  fs_left, fs_off;      /* bytes still to come (WRITE) or to send (READ), where they go */
++	int       fs_err;               /* the first error while writing */
++	uint32_t  fs_files;
++	uint64_t  fs_bytes;
+ 	bool      ack_owed;
+ 	uint64_t  t0, to_dev, to_host;
+ };
+@@ -289,6 +321,13 @@
+ 	if (c->in != NULL) {
+ 		kfree_data(c->in, MUX_INBUF);
+ 	}
++	if (c->fs_vp != NULLVP) {
++		vnode_close(c->fs_vp, c->fs_op == 1 ? FWRITE : FREAD, vfs_context_kernel());
++	}
++	if (c->fs_path != NULL) {
++		kfree_data(c->fs_path, 2 * MUX_FS_PATH);
++		printf("LV FS: %u requests, %llu bytes written\n", c->fs_files, c->fs_bytes);
++	}
+ 	if (mux_said < 200) {
+ 		mux_said++;
+ 		printf("LV MUX: port %u (host %u) closed, %s: %llu bytes to the phone, %llu to the host, %llu ms\n", c->dport,
+@@ -340,6 +379,17 @@
+ 	c->carry = -1;
+ 	c->t0 = mach_absolute_time();
+ 	c->in = kalloc_data(MUX_INBUF, Z_WAITOK);
++	if (dport == MUX_FS_PORT && c->in != NULL && tulip_lv_fs != 0) {
++		c->fs_path = kalloc_data(2 * MUX_FS_PATH, Z_WAITOK);
++		if (c->fs_path != NULL) {
++			c->fs = true;
++			c->state = 2;
++			mux_active++;
++			(void)mux_tcp(c, MUX_F_SYN | MUX_F_ACK, NULL, 0);
++			c->seq++;
++			return;
++		}
++	}
+ 	if (dport == MUX_ECHO_PORT && c->in != NULL) {
+ 		c->echo = true;
+ 		c->state = 2;
+@@ -451,6 +501,305 @@
+ 	}
+ }
+ 
++/* ---- tulip 2018 (lv_fs): the file service on port 6 ---- */
++extern int sweet_mkdir(const char *path, int mode);
++extern int sweet_rename(const char *from, const char *to);
++extern int unlink1(vfs_context_t, vnode_t, user_addr_t, enum uio_seg, int);
++extern int tulip_symlink(const char *target, const char *path);
++extern int tulip_lchown(const char *path, uid_t uid, gid_t gid);
++extern int tulip_lchmod(const char *path, int mode);
++extern int sync_internal(void);
++
++static inline uint32_t
++le32(const uint8_t *p)
++{
++	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
++}
++
++/* the kind of what is at path without following a symlink: 0 nothing, else VREG, VDIR, VLNK ... */
++static int
++mux_fs_kind(const char *path)
++{
++	vnode_t vp = NULLVP;
++	int kind;
++
++	if (vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, vfs_context_kernel()) != 0) {
++		return 0;
++	}
++	kind = vnode_vtype(vp);
++	vnode_put(vp);
++	return kind;
++}
++
++static int
++mux_fs_remove(const char *path)
++{
++	int kind = mux_fs_kind(path);
++
++	if (kind == 0) {
++		return 0;
++	}
++	if (kind == VDIR) {
++		return EISDIR;
++	}
++	return unlink1(vfs_context_kernel(), NULLVP, CAST_USER_ADDR_T(path), UIO_SYSSPACE, 0);
++}
++
++static int
++mux_fs_owner(const char *path, uint32_t uid, uint32_t gid, uint32_t mode, bool chmod)
++{
++	int err = tulip_lchown(path, (uid_t)uid, (gid_t)gid);
++	if (err == 0 && chmod) {
++		err = tulip_lchmod(path, (int)(mode & 07777));     /* after chown, which clears set-id bits */
++	}
++	return err;
++}
++
++static bool
++mux_fs_answer(struct mux_conn *c, uint32_t err, uint32_t len)
++{
++	uint8_t a[8];
++
++	a[0] = (uint8_t)err; a[1] = (uint8_t)(err >> 8); a[2] = (uint8_t)(err >> 16); a[3] = (uint8_t)(err >> 24);
++	a[4] = (uint8_t)len; a[5] = (uint8_t)(len >> 8); a[6] = (uint8_t)(len >> 16); a[7] = (uint8_t)(len >> 24);
++	if (err != 0 && mux_said < 400) {
++		mux_said++;
++		printf("LV FS: op %u %s: %u\n", c->fs_op, c->fs_path, err);
++	}
++	c->ack_owed = false;
++	if (!mux_tcp(c, MUX_F_ACK, a, sizeof(a))) {
++		return false;
++	}
++	c->seq += sizeof(a);
++	c->to_host += sizeof(a);
++	return true;
++}
++
++static void
++mux_fs_write_done(struct mux_conn *c)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	int err = c->fs_err;
++
++	vnode_close(c->fs_vp, FWRITE, ctx);
++	c->fs_vp = NULLVP;
++	if (err == 0) {
++		err = mux_fs_owner(c->fs_path, c->fs_uid, c->fs_gid, c->fs_mode, true);
++	}
++	(void)mux_fs_answer(c, (uint32_t)err, 0);
++}
++
++/* one request whose header, path and (small) data are all in c->in; false: wait for more room */
++static bool
++mux_fs_request(struct mux_conn *c, const uint8_t *p, uint32_t plen, uint32_t dlen)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	char *path = c->fs_path, *data = c->fs_path + MUX_FS_PATH;
++	int err = 0;
++
++	memcpy(path, p + 24, plen);
++	path[plen] = 0;
++	if (c->fs_op != 1 && c->fs_op != 4) {
++		memcpy(data, p + 24 + plen, dlen);
++		data[dlen] = 0;
++	}
++	c->fs_files++;
++	switch (c->fs_op) {
++	case 1:                 /* WRITE: the data follows */
++		err = mux_fs_remove(path);
++		if (err == 0) {
++			err = vnode_open(path, O_CREAT | O_TRUNC | O_NOFOLLOW | FWRITE, (int)(c->fs_mode & 0777), 0, &c->fs_vp, ctx);
++		}
++		if (err != 0) {
++			c->fs_vp = NULLVP;
++		}
++		c->fs_err = err;
++		c->fs_left = dlen;
++		c->fs_off = 0;
++		return true;
++	case 2:                 /* MKDIR */
++		if (mux_fs_kind(path) != VDIR) {
++			err = sweet_mkdir(path, (int)(c->fs_mode & 0777));
++		}
++		if (err == 0) {
++			err = mux_fs_owner(path, c->fs_uid, c->fs_gid, c->fs_mode, true);
++		}
++		break;
++	case 3:                 /* SYMLINK */
++		err = mux_fs_remove(path);
++		if (err == 0) {
++			err = tulip_symlink(data, path);
++		}
++		if (err == 0) {
++			err = mux_fs_owner(path, c->fs_uid, c->fs_gid, 0, false);
++		}
++		break;
++	case 4: {               /* READ */
++		off_t size = 0;
++		err = vnode_open(path, FREAD | O_NOFOLLOW, 0, 0, &c->fs_vp, ctx);
++		if (err == 0) {
++			err = vnode_size(c->fs_vp, &size, ctx);
++			if (err == 0 && (size < 0 || size > 0x7fffffff)) {
++				err = EFBIG;
++			}
++			if (err != 0) {
++				vnode_close(c->fs_vp, FREAD, ctx);
++			}
++		}
++		if (err != 0) {
++			c->fs_vp = NULLVP;
++			break;
++		}
++		c->fs_left = (uint64_t)size;
++		c->fs_off = 0;
++		(void)mux_fs_answer(c, 0, (uint32_t)size);
++		if (size == 0) {
++			vnode_close(c->fs_vp, FREAD, ctx);
++			c->fs_vp = NULLVP;
++		}
++		return true;
++	}
++	case 5:                 /* RENAME */
++		err = sweet_rename(path, data);
++		break;
++	case 6:                 /* UNLINK */
++		err = mux_fs_kind(path) == 0 ? ENOENT : mux_fs_remove(path);
++		break;
++	case 7:                 /* SYNC */
++		err = sync_internal();
++		printf("LV FS: sync %d\n", err);
++		break;
++	default:
++		err = EINVAL;
++		break;
++	}
++	(void)mux_fs_answer(c, (uint32_t)err, 0);
++	return true;
++}
++
++/* true when something moved; false with a RST when the host broke the protocol */
++static bool
++mux_fs_service(struct mux_conn *c, uint8_t *buf)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	uint32_t hl = mux_v2 ? 16u : 8u;
++	bool moved = false;
++
++	for (;;) {
++		if (c->fs_op == 4 && c->fs_vp != NULLVP) {          /* READ: the file to the host */
++			if (!mux_tx_room() || c->seq - c->host_acked >= c->host_win) {
++				break;
++			}
++			uint32_t n = c->fs_left > MUX_CHUNK ? MUX_CHUNK : (uint32_t)c->fs_left;
++			int resid = 0;
++			if (n > 1 && (hl + 20 + n) % 512 == 0) {
++				n--;
++			}
++			int err = vn_rdwr(UIO_READ, c->fs_vp, (caddr_t)buf, (int)n, (off_t)c->fs_off, UIO_SYSSPACE, IO_NOAUTH,
++			    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++			if (err != 0 || resid != 0) {
++				(void)mux_tcp(c, MUX_F_RST, NULL, 0);
++				mux_close(c, "file read error");
++				return true;
++			}
++			(void)mux_tcp(c, MUX_F_ACK, buf, n);
++			c->seq += n;
++			c->to_host += n;
++			c->fs_off += n;
++			c->fs_left -= n;
++			moved = true;
++			if (c->fs_left == 0) {
++				vnode_close(c->fs_vp, FREAD, ctx);
++				c->fs_vp = NULLVP;
++			}
++			continue;
++		}
++		uint32_t avail = c->in_len - c->in_off;
++		const uint8_t *p = c->in + c->in_off;
++		if (c->fs_op == 1 && c->fs_left != 0) {             /* WRITE: the host's bytes into the file */
++			uint32_t n = avail > c->fs_left ? (uint32_t)c->fs_left : avail;
++			if (n == 0) {
++				break;
++			}
++			if (c->fs_err == 0) {
++				int resid = 0;
++				c->fs_err = vn_rdwr(UIO_WRITE, c->fs_vp, (caddr_t)(uintptr_t)p, (int)n, (off_t)c->fs_off, UIO_SYSSPACE,
++				    IO_NOAUTH | IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++				if (c->fs_err == 0 && resid != 0) {
++					c->fs_err = EIO;
++				}
++			}
++			c->in_off += n;
++			c->fs_off += n;
++			c->fs_left -= n;
++			c->fs_bytes += n;
++			moved = true;
++			if (c->fs_left == 0) {
++				if (!mux_tx_room()) {
++					break;          /* answered on the next round (fs_left 0, fs_vp still open) */
++				}
++				if (c->fs_vp != NULLVP) {
++					mux_fs_write_done(c);
++				} else {
++					(void)mux_fs_answer(c, (uint32_t)c->fs_err, 0);
++				}
++				c->fs_op = 0;
++			}
++			continue;
++		}
++		if (c->fs_op == 1) {                                /* WRITE of 0 bytes or answer held back */
++			if (!mux_tx_room()) {
++				break;
++			}
++			if (c->fs_vp != NULLVP) {
++				mux_fs_write_done(c);
++			} else {
++				(void)mux_fs_answer(c, (uint32_t)c->fs_err, 0);
++			}
++			c->fs_op = 0;
++			moved = true;
++			continue;
++		}
++		if (avail < 24 || !mux_tx_room()) {
++			break;
++		}
++		uint32_t op = le32(p), plen = le32(p + 16), dlen = le32(p + 20);
++		uint32_t need = 24 + plen + ((op == 1 || op == 4) ? 0 : dlen);
++		bool bad = plen == 0 || plen >= MUX_FS_PATH || ((op != 1 && op != 4) && dlen >= MUX_FS_PATH);
++		if (!bad && avail < need) {
++			break;
++		}
++		if (bad || p[24] != '/') {
++			printf("LV FS: a bad request (op %u, path %u bytes, data %u): closed\n", op, plen, dlen);
++			(void)mux_tcp(c, MUX_F_RST, NULL, 0);
++			mux_close(c, "bad request");
++			return true;
++		}
++		c->fs_op = op;
++		c->fs_mode = le32(p + 4);
++		c->fs_uid = le32(p + 8);
++		c->fs_gid = le32(p + 12);
++		(void)mux_fs_request(c, p, plen, dlen);
++		c->in_off += need;
++		if (op != 1 && op != 4) {
++			c->fs_op = 0;
++		}
++		moved = true;
++	}
++	if (c->in_off != 0) {                                       /* room again: tell the host */
++		memmove(c->in, c->in + c->in_off, c->in_len - c->in_off);
++		c->in_len -= c->in_off;
++		c->in_off = 0;
++		c->ack_owed = true;
++	}
++	if (c->ack_owed && mux_tx_room()) {
++		c->ack_owed = false;
++		(void)mux_tcp(c, MUX_F_ACK, NULL, 0);
++		moved = true;
++	}
++	return moved;
++}
++
+ /* true when something moved */
+ static bool
+ mux_service(struct mux_conn *c, uint8_t *buf)
+@@ -476,6 +825,9 @@
+ 	if (c->state != 2) {
+ 		return false;
+ 	}
++	if (c->fs) {
++		return mux_fs_service(c, buf);
++	}
+ 	if (c->echo) {
+ 		while (c->in_off < c->in_len && mux_tx_room() && c->seq - c->host_acked < c->host_win) {
+ 			uint32_t n = c->in_len - c->in_off;
+diff -ruN a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+--- a/bsd/vfs/vfs_syscalls.c	2026-12-19 18:35:33.956065985 +0500
++++ b/bsd/vfs/vfs_syscalls.c	2026-12-19 18:35:41.074022454 +0500
+@@ -14828,3 +14828,32 @@
+ 	VATTR_SET(&va, va_mode, (mode_t)mode);
+ 	return mkdir1at(vfs_context_kernel(), CAST_USER_ADDR_T(path), &va, AT_FDCWD, UIO_SYSSPACE);
+ }
++
++/*
++ * tulip 2018 (lv_fs): symlink, lchown and lchmod of kernel paths, for the file service of the USB
++ * multiplexer (bsd/dev/sweet_mux.c, port 6). Kernel context: root, no sandbox.
++ */
++int tulip_symlink(const char *target, const char *path);
++int tulip_lchown(const char *path, uid_t uid, gid_t gid);
++int tulip_lchmod(const char *path, int mode);
++
++int
++tulip_symlink(const char *target, const char *path)
++{
++	return symlinkat_internal(vfs_context_kernel(), CAST_USER_ADDR_T(target), AT_FDCWD, CAST_USER_ADDR_T(path),
++	           UIO_SYSSPACE);
++}
++
++int
++tulip_lchown(const char *path, uid_t uid, gid_t gid)
++{
++	return fchownat_internal(vfs_context_kernel(), AT_FDCWD, CAST_USER_ADDR_T(path), uid, gid, AT_SYMLINK_NOFOLLOW,
++	           UIO_SYSSPACE);
++}
++
++int
++tulip_lchmod(const char *path, int mode)
++{
++	return fchmodat_internal(vfs_context_kernel(), CAST_USER_ADDR_T(path), mode, AT_FDCWD, AT_SYMLINK_NOFOLLOW,
++	           UIO_SYSSPACE);
++}

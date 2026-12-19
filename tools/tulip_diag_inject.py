@@ -105,4 +105,6 @@ assert "VINCEAKS" in Path("iokit/Kernel/arm/SweetKeyStore.cpp").read_text(), "20
 assert "tulip_lsreset(ctx, path, segflg);" in Path("bsd/vfs/vfs_syscalls.c").read_text(), "2015 lv_lsreset missing!"
 assert "tulip_noexec(imgp)" in Path("bsd/kern/kern_exec.c").read_text(), "2016 lv_noexec missing!"
 assert "tulip_wpclass_install();" in Path("bsd/dev/topaz_fw.c").read_text(), "2017 lv_wpclass missing!"
-print("[+] PATCH CHECK OK: 2010-2017 (dual boot)")
+assert "mux_fs_service(c, buf)" in Path("bsd/dev/sweet_mux.c").read_text(), "2018 lv_fs missing!"
+assert "tulip_symlink(const char *target" in Path("bsd/vfs/vfs_syscalls.c").read_text(), "2018 lv_fs (vfs) missing!"
+print("[+] PATCH CHECK OK: 2010-2018 (dual boot)")
