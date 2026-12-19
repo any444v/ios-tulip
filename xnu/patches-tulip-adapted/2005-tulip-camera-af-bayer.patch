@@ -2,10 +2,13 @@ From: tulip <tulip@localhost>
 Subject: [PATCH] tulip: AK7374 AF, rear GBRG + front GRBG (scalar+NEON), isp_platform=0xc0
 
 ---
+
 diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
+index cb08ee0..0714158 100644
 --- a/bsd/dev/sweet_cam.c
 +++ b/bsd/dev/sweet_cam.c
-@@ -1030,16 +1030,15 @@
+@@ -1305,7 +1305,7 @@ static volatile uint32_t cam_live_want_exp = 1000, cam_live_want_gain = 0x40, ca
+  * 7-bit address, DAC bits, the position register (MSB; LSB in the next one) and the power-up writes.
   */
  static struct {
 -	unsigned addr, bits, reg, ninit;
@@ -13,45 +16,47 @@ diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
  	uint16_t init[16][2];
  	uint32_t initdelay[16];
  	bool ok;
- } cam_act;
- static volatile uint32_t cam_live_want_af = 0xffffffffu, cam_live_af = 0xffffffffu;
- 
+@@ -1315,9 +1315,8 @@ static volatile uint32_t cam_live_want_af = 0xffffffffu, cam_live_af = 0xfffffff
  static bool
  cam_act_load(void)
  {
 -	static const char *names[] = { "libactuator_lavender_s5kgm1_ofilm_i_dw9800.so",
-+	static const char *names[] = { "libactuator_tulip_s5k2l7_ofilm_i_ak7374.so",
 -		                       "libactuator_lavender_s5kgm1_sunny_ii_dw9800.so",
-+	                               "libactuator_tulip_s5k2l7_qtech_ii_ak7374.so" };
 -		                       "libactuator_lavender_s5kgm1_ofilm_iii_dw9800.so" };
++	static const char *names[] = { "libactuator_tulip_s5k2l7_ofilm_i_ak7374.so",
++	                               "libactuator_tulip_s5k2l7_qtech_ii_ak7374.so" };
  	uint8_t *lib = NULL;
-@@ -1072,20 +1072,21 @@
+ 	uint64_t size = 0;
+ 	const uint8_t *d = NULL;
+@@ -1351,7 +1350,7 @@ cam_act_load(void)
+ 	/* actuator params: name +0x4a, I2C address (8-bit) +0x90, DAC bits +0xa4, register table (size +0xa8, the
+ 	 * first entry's write type +0xac, register +0xb4), power-up writes (count +0x16c, 24 bytes each from +0x170:
  	 * register +0, value +8, delay +20) */
 -	if (d == NULL || dsize < 0x300 || strnstr((const char *)d + 0x4a, "dw9800", 40) == NULL || le32(d + 0x90) == 0 ||
 +	if (d == NULL || dsize < 0x300 || strnstr((const char *)d + 0x4a, "ak7374", 40) == NULL || le32(d + 0x90) == 0 ||
  	    le32(d + 0x90) > 0xfe || le16(d + 0xa4) < 8 || le16(d + 0xa4) > 12 || le32(d + 0xa8) < 1 || le32(d + 0xac) != 1 ||
  	    le32(d + 0x16c) == 0 || le32(d + 0x16c) > 16) {
  		goto bad;
- 	}
+@@ -1359,6 +1358,7 @@ cam_act_load(void)
  	cam_act.addr = le32(d + 0x90) >> 1;
  	cam_act.bits = le16(d + 0xa4);
--	cam_act.reg = le16(d + 0xb4);
-+	cam_act.reg = le16(d + 0xb4);
+ 	cam_act.reg = le16(d + 0xb4);
 +	cam_act.shift = le32(d + 0xb8) & 15u;
  	cam_act.ninit = le32(d + 0x16c);
  	for (unsigned i = 0; i < cam_act.ninit; i++) {
  		const uint8_t *e = d + 0x170 + 24 * i;
- 		cam_act.init[i][0] = le16(e);
- 		cam_act.init[i][1] = le16(e + 8);
+@@ -1367,8 +1367,8 @@ cam_act_load(void)
  		cam_act.initdelay[i] = le32(e + 20);
  	}
  	cam_act.ok = true;
 -	printf("LV CAM: actuator: %.40s: address 0x%02x, %u-bit codes to register 0x%02x, %u power-up writes\n", d + 0x4a,
-+	printf("LV CAM: actuator: %.40s: address 0x%02x, %u-bit codes to register 0x%02x (shift %u), %u power-up writes\n", d + 0x4a,
 -	    cam_act.addr, cam_act.bits, cam_act.reg, cam_act.ninit);
++	printf("LV CAM: actuator: %.40s: address 0x%02x, %u-bit codes to register 0x%02x (shift %u), %u power-up writes\n", d + 0x4a,
 +	    cam_act.addr, cam_act.bits, cam_act.reg, cam_act.shift, cam_act.ninit);
  	goto out;
-@@ -1100,8 +1100,9 @@
+ bad:
+ 	printf("LV CAM: actuator: the library's layout is not the one known\n");
+@@ -1382,7 +1382,8 @@ out:
  static int
  cam_act_move(uint32_t code)
  {
@@ -61,17 +66,20 @@ diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
  	int r = cci_write(1, cam_act.addr, b, 3);
  	if (r == 0) {
  		cam_live_af = code;
- 	}
-@@ -1250,4 +1250,4 @@
+@@ -1471,7 +1472,7 @@ cam_act_off(void)
+ 		(void)cam_act_move(0);
  	}
  	IOSleep(4);
 -	uint8_t b[2] = { (uint8_t)cam_act.init[0][0], (uint8_t)cam_act.init[0][1] };
 +	uint8_t b[2] = { (uint8_t)cam_act.init[0][0], cam_act.reg == 0x00 ? (uint8_t)0x40 : (uint8_t)cam_act.init[0][1] };
  	(void)cci_write(1, cam_act.addr, b, 2);
+ 	cam_live_af = 0xffffffffu;
+ 	printf("LV CAM: actuator: parked and off\n");
 diff --git a/iokit/Kernel/arm/LavenderIsp.cpp b/iokit/Kernel/arm/LavenderIsp.cpp
+index bc5de0a..a33a099 100644
 --- a/iokit/Kernel/arm/LavenderIsp.cpp
 +++ b/iokit/Kernel/arm/LavenderIsp.cpp
-@@ -30,7 +30,7 @@
+@@ -30,7 +30,7 @@ isp_ms(void)
  	return (unsigned)(ns / 1000000);
  }
  
@@ -80,40 +88,43 @@ diff --git a/iokit/Kernel/arm/LavenderIsp.cpp b/iokit/Kernel/arm/LavenderIsp.cpp
  
  class AppleH10CamIn : public IOService {
  	OSDeclareDefaultStructors(AppleH10CamIn);
-@@ -720,7 +720,7 @@
+@@ -1591,7 +1591,7 @@ isp_band(unsigned k)
  			int p10 = r1[b] << 2 | ((r1[l] >> (2 * kk)) & 3), p11 = r1[b + 1] << 2 | ((r1[l] >> (2 * kk + 2)) & 3);
  			int R, G, B;
  			if (front) {
 -				B = p00; G = (p01 + p10) >> 1; R = p11;
 +				G = (p00 + p11) >> 1; R = p01; B = p10;
  			} else {
--				G = (p00 + p11) >> 1; R = p01; B = p10;
-+				G = (p00 + p11) >> 1; R = p01; B = p10;
+ 				G = (p00 + p11) >> 1; R = p01; B = p10;
  			}
 diff --git a/iokit/Kernel/arm/LavenderIspNeon.h b/iokit/Kernel/arm/LavenderIspNeon.h
+index 2df13fd..6b92569 100755
 --- a/iokit/Kernel/arm/LavenderIspNeon.h
 +++ b/iokit/Kernel/arm/LavenderIspNeon.h
-@@ -331,6 +331,6 @@
+@@ -384,7 +384,7 @@ ispn_awb(const struct ispn_job *j, const uint16_t *e, const uint16_t *o, struct
+ 		const int p00 = e[x], p01 = e[x + 1], p10 = o[x], p11 = o[x + 1];
  		int R, G, B;
  		if (j->front) {
 -			B = p00; G = (p01 + p10) >> 1; R = p11;
 +			G = (p00 + p11) >> 1; R = p01; B = p10;
  		} else {
--			G = (p00 + p11) >> 1; R = p01; B = p10;
-+			G = (p00 + p11) >> 1; R = p01; B = p10;
+ 			G = (p00 + p11) >> 1; R = p01; B = p10;
  		}
-@@ -359,5 +359,5 @@
+@@ -412,7 +412,7 @@ ispn_line(const struct ispn_job *j, struct ispn_scratch *t, int32_t r, struct is
+ 	r = r < 0 ? 1 : r >= (int32_t)j->rh ? (int32_t)j->rh - 2 : r;        /* outside: the line of the same colours */
  	const uint32_t k = (uint32_t)r % 3;
  	if (t->ur[k] != (uint32_t)r) {
 -		const bool odd = (r & 1) != 0, gfirst = j->front ? odd : !odd, stat = (r & 3) == 0;
 +		const bool odd = (r & 1) != 0, gfirst = !odd, stat = (r & 3) == 0;
--		ispn_code(j, t->u[k] + ISPN_PAD, j->raw + (uint64_t)(uint32_t)r * j->rs, gfirst, gfirst ? 0 : 2, stat ? &st->gsum : NULL);
-+		ispn_code(j, t->u[k] + ISPN_PAD, j->raw + (uint64_t)(uint32_t)r * j->rs, gfirst, gfirst ? 0 : 2, stat ? &st->gsum : NULL);
+ 		ispn_code(j, t->u[k] + ISPN_PAD, j->raw + (uint64_t)(uint32_t)r * j->rs, (uint32_t)r, gfirst,
+ 		    gfirst ? 0 : 2, stat ? &st->gsum : NULL);
  		st->gn += stat ? j->rw / 2 : 0;
-@@ -395,5 +395,5 @@
+@@ -449,7 +449,7 @@ ispn_make(const struct ispn_job *j, struct ispn_scratch *t, uint32_t r, bool chr
+ 	uint8_t *y = t->y + ISPN_PAD, *cb = t->cb + ISPN_PAD, *cr = t->cr + ISPN_PAD;
  	const bool odd = (r & 1) != 0;
  	/* main GRBG: even G R, odd B G; front BGGR: even B G, odd G R */
 -	ispn_row(j, u0, u1, u2, j->front ? odd : !odd, j->front ? odd : !odd, y, needc ? cb : NULL, cr);
 +	ispn_row(j, u0, u1, u2, !odd, !odd, y, needc ? cb : NULL, cr);
  	if (needy) {
  		if ((r & 15) == 0 && r + 1 < j->rh) {
+ 			ispn_unpack(t->aw[0], j->raw + (uint64_t)r * j->rs, j->rw);

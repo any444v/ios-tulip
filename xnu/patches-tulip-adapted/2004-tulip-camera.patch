@@ -1,6 +1,8 @@
+diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
+index f4fd1b6..cb08ee0 100644
 --- a/bsd/dev/sweet_cam.c
 +++ b/bsd/dev/sweet_cam.c
-@@ -81,14 +81,14 @@
+@@ -86,14 +86,14 @@ struct cam_pin {
  static struct cam_pin cam_pins[] = {
  	{ 36, 0, 0x007, 0 }, { 37, 0, 0x007, 0 }, { 38, 0, 0x007, 0 }, { 39, 0, 0x007, 0 },     /* CCI data / clock 0, 1 */
  	{ 32, 0, 0x044, 0 }, { 33, 0, 0x044, 0 }, { 35, 0, 0x044, 0 },                          /* mclk0, mclk1, mclk3 */
@@ -18,7 +20,7 @@
  
  static bool
  cam_branch(uint32_t off, bool on, const char *name)
-@@ -265,10 +265,10 @@
+@@ -290,10 +290,10 @@ cam_scan(unsigned m)
  
  /* ---------------- lv:camraw (mk_camraw1.py): the main sensor's tables from the vendor partition */
  static unsigned cam_mode;               /* 0 lv:camid; 1 lv:camraw; 2 live for the ISP emulation (mk_camlive.py) */
@@ -32,7 +34,7 @@
  
  struct cam_e4 {
  	uint32_t bs, ipg, isz, dsz;
-@@ -484,10 +484,10 @@
+@@ -682,10 +682,10 @@ static const char *cam_lib_name;         /* lavender (mk_cammod.py) */
  static bool
  cam_lib_load(void)
  {
@@ -47,7 +49,7 @@
  	const char **names = cam_front ? front : rear;
  	const uint8_t *d = NULL;
  	uint32_t dsize = 0;
-@@ -531,19 +531,21 @@
+@@ -718,19 +718,21 @@ cam_lib_load(void)
  			dsize = sz;
  		}
  	}
@@ -75,7 +77,7 @@
  		printf("LV CAM: %.32s: init %u, mode %u %u (%ux%u, line %u, frame %u lines), start %u, stop %u entries\n", d + 8,
  		    cam_init.n, cam_res, cam_mode_tab.n, le16(o), le16(o + 2), le16(o + 4), le16(o + 6), cam_start.n, cam_stop.n);
  		cr_w = le16(o);
-@@ -568,7 +568,7 @@
+@@ -769,7 +771,7 @@ cam_write_table(const struct cam_table *t, const char *what)
  }
  
  /* ---------------- the receive path (mk_camraw2.py) */
@@ -84,7 +86,7 @@
  #define CSID_PA         0x0ca30000u     /* CSID1 at +0x400 */
  #define ISPIF_PA        0x0ca31000u
  #define CAMCLKMUX_PA    0x0ca00000u     /* ISPIF RDI mux +0x28 */
-@@ -578,7 +578,7 @@
+@@ -779,7 +781,7 @@ cam_write_table(const struct cam_table *t, const char *what)
  #define RDI_W           cr_w            /* (the mode's, mk_camraw3.py) */
  #define RDI_H           cr_h
  #define RDI_STRIDE      cr_stride
@@ -93,7 +95,7 @@
  
  static vm_offset_t cr_phy, cr_csid, cr_ispif, cr_mux, cr_vfe, cr_vbif, cr_smmu, cr_buf;
  static uint64_t cr_buf_pa;
-@@ -683,7 +683,7 @@
+@@ -884,7 +886,7 @@ static struct {
  	uint32_t off;
  	const char *name;
  } cr_branches[] = {
@@ -102,7 +104,7 @@
  	{ 0x3734, "cphy_csid1" }, { 0x3128, "csi1_ahb" }, { 0x3124, "csi1" }, { 0x3154, "csi1pix" }, { 0x3144, "csi1rdi" },
  	{ 0x3c3c, "throttle_axi" }, { 0x36b8, "vfe_vbif_ahb" }, { 0x36bc, "vfe_vbif_axi" }, { 0x3668, "vfe0_ahb" },
  	{ 0x36a8, "vfe0" }, { 0x3704, "csi_vfe0" }, { 0x3720, "vfe0_stream" },
-@@ -717,7 +717,7 @@
+@@ -918,7 +920,7 @@ cam_rdi_clk_off(void)
  	}
  	(void)cam_rcg(0x3600, 0, "vfe0");
  	(void)cam_rcg(0x3100, 0, "csi1");
@@ -111,7 +113,7 @@
  	(void)cam_rcg(0x3800, 0, "csiphy");
  	wr(cam_gcc_vote, 0x00c, (rd(cam_gcc_vote, 0x00c) & ~3u) | (cr_gcc_vote_was & 3));
  }
-@@ -729,7 +729,7 @@
+@@ -930,7 +932,7 @@ cam_rdi_on(void)
  
  	static vm_offset_t phys[2];
  	if (phys[cam_front] == 0) {
@@ -120,7 +122,7 @@
  	}
  	cr_phy = phys[cam_front];
  	if (cr_csid == 0) {
-@@ -760,7 +760,7 @@
+@@ -961,7 +963,7 @@ cam_rdi_on(void)
  		/* lavender (mk_camswitch.py): the other camera's path goes down as that camera (its PHY, its timer clock) */
  		unsigned now = cam_front, old = cr_path_front & 1;
  		if (phys[old] == 0) {
@@ -129,7 +131,7 @@
  		}
  		cam_front = old;
  		cr_phy = phys[old];
-@@ -812,9 +812,9 @@
+@@ -1013,9 +1015,9 @@ cam_rdi_on(void)
  	cr_gcc_vote_was = rd(cam_gcc_vote, 0x00c);
  	wr(cam_gcc_vote, 0x00c, cr_gcc_vote_was | 3);
  	delay(10);
@@ -142,7 +144,7 @@
  	    cam_rcg(0x3600, 0x609, "vfe0");
  	wr(cam_mmcc, 0x3664, rd(cam_mmcc, 0x3664) & ~1u);
  	for (int i = 0; i < 500 && !(rd(cam_mmcc, 0x3664) & (1u << 31)); i++) {
-@@ -904,7 +904,7 @@
+@@ -1105,7 +1107,7 @@ cam_rdi_on(void)
  	wr(cr_ispif, 0x248, 0xfffffdffu);
  	/* CSID1: 4 lanes from PHY 1, RAW10 on VC 0 */
  	wr(cr_csid, 0x400 + 0x004, 0x00032103);
@@ -151,7 +153,7 @@
  	wr(cr_csid, 0x400 + 0x014, (rd(cr_csid, 0x400 + 0x014) & ~0xffu) | 0x2b);
  	wr(cr_csid, 0x400 + 0x024, 0x23);
  	wr(cr_csid, 0x400 + 0x068, 0xffffffffu);
-@@ -1042,8 +1042,8 @@
+@@ -1243,8 +1245,8 @@ cam_raw_run(void)
  	uint32_t id = 0, fc[12], ms = 0;
  	int bad;
  
@@ -162,7 +164,7 @@
  		printf("LV CAM: the %s sensor does not answer as expected (id %04x)\n", cam_front ? "front" : "main", id);
  		return;
  	}
-@@ -1060,10 +1060,10 @@
+@@ -1261,10 +1263,10 @@ cam_raw_run(void)
  	(void)PE_parse_boot_argn("lv_cam_gain", &gain, sizeof(gain));
  	{
  		uint8_t e[4] = { 0x02, 0x02, (uint8_t)(exp >> 8), (uint8_t)exp }, g[4] = { 0x02, 0x04, (uint8_t)(gain >> 8), (uint8_t)gain };
@@ -175,7 +177,7 @@
  	bad += cam_write_table(&cam_start, "start");
  	if (rdi) {
  		cam_rdi_watch(2000);
-@@ -1282,15 +1282,9 @@
+@@ -1483,15 +1485,9 @@ uint32_t lv_cam_live_ae(uint32_t lin16);
  static int
  cam_live_expose(uint32_t exp, uint32_t gain)
  {
@@ -194,7 +196,27 @@
  }
  
  /* lavender (mk_camfast2.py): a marker in the frame's last bytes; still there at frame done: not written whole */
-@@ -1367,23 +1361,23 @@
+@@ -1561,8 +1557,8 @@ cam_live_linger(uint32_t res, uint32_t front)
+ 		IOSleep(1);
+ 	}
+ 	cam_lingering = 0;
+-	/* (mk_camremode.py) another of the back sensor's 2000x1500 modes: cam_live_run writes its table */
+-	return cam_live_on && cam_front == front && (cam_res == res || (!front && res >= 2 && cam_res >= 2));
++	/* tulip: the back sensor's modes 3..5 differ in size, so only the same mode resumes (no remode) */
++	return cam_live_on && cam_front == front && cam_res == res;
+ }
+ 
+ /*
+@@ -2457,7 +2453,7 @@ cam_shot(uint32_t lres, uint32_t exp, uint32_t gain, uint64_t back)
+ 	vf_empty = false;
+ 	vf_want_w = 0;                          /* starts again when LavenderIsp asks */
+ 	vf_gen = ~vf_want_gen;
+-	const uint8_t *o = cam_data + 0xae238;
++	const uint8_t *o = cam_data + 0xae220;          /* tulip: mode 0's out info */
+ 	sh_w = le16(o);
+ 	sh_h = le16(o + 2);
+ 	sh_stride = sh_w * 10 / 8;
+@@ -2644,8 +2640,8 @@ static void
  cam_live_run(void)
  {
  	uint32_t id = 0;
@@ -205,7 +227,8 @@
  		printf("LV CAM: live: the %s sensor does not answer (id %04x)\n", cam_front ? "front" : "main", id);
  		return;
  	}
- 	int bad = cam_write_table(&cam_init, "init") + cam_write_table(&cam_mode_tab, "mode");
+@@ -2654,15 +2650,15 @@ cam_live_run(void)
+ 	cam_lsc_load();                         /* (mk_lsc.py) */
  	uint32_t exp = cam_live_want_exp, gain = cam_live_want_gain, ae = 1, e0 = 0, g0 = 0, e1 = 0, g1 = 0;
  	(void)PE_parse_boot_argn("lv_cam_ae", &ae, sizeof(ae));
 -	(void)cam_reg(1, cam_addr, cam_front ? 0x3500 : 0x0202, 2, cam_front ? 3 : 2, &e0);
@@ -225,7 +248,7 @@
  	if (vts > 100 && vts < 0x8000) {
  		cam_live_vts = vts;
  	}
-@@ -1458,8 +1452,8 @@
+@@ -2748,8 +2744,8 @@ cam_live_run(void)
  		if (ns / 1000000000ull >= said + 5) {
  			said = (uint32_t)(ns / 1000000000ull);
  			uint32_t re = 0, rg = 0;
@@ -236,7 +259,7 @@
  			printf("LV CAM: live: %u s: start of frame %u, frames written %u (torn %u, %u buffers), overflow %u; exposure %u "
  			    "gain 0x%x (%u writes, errors 0x%x; the sensor has 0x%x 0x%x)\n", said, sof, done, torn, cr_nb, ovf, exp, gain,
  			    nset, werr, re, rg);
-@@ -1524,8 +1518,8 @@
+@@ -2840,8 +2836,8 @@ cam_mclk_24(uint32_t rcg)
  	wr(cam_mmcc, rcg + 0x0c, 0xe8);                 /* N: ~(24 - 1) */
  	wr(cam_mmcc, rcg + 0x10, 0xe7);                 /* D: ~24 */
  	printf("LV CAM: MMPLL10 %s (mode 0x%08x), mclk%u 24 MHz\n", (cam_pll_was & 1) ? "was on" : "started", rd(cam_mmcc, MMPLL10),
@@ -247,7 +270,7 @@
  }
  
  static void
-@@ -1627,7 +1621,7 @@
+@@ -2943,7 +2939,7 @@ cam_thread(void *arg __unused, wait_result_t w __unused)
  			wr(cam_pins[i].va, 0, cam_pins[i].cfg);
  		}
  		for (unsigned i = 0; i < 3; i++) {
@@ -256,7 +279,7 @@
  			    cam_branch(mclk_br[i], true, "mclk") && ok;     /* the crystal, 19.2 MHz (mclk3 24 MHz for lv:camraw) */
  		}
  		IOSleep(2);
-@@ -1719,7 +1713,7 @@
+@@ -3042,7 +3038,7 @@ lv_cam_raw(const char *arg)
  	while (*arg == ' ') {
  		arg++;
  	}
@@ -265,7 +288,7 @@
  	arg += front;
  	if (*arg >= '0' && *arg <= '5') {
  		res = (unsigned)(*arg - '0');
-@@ -1727,7 +1721,7 @@
+@@ -3050,7 +3046,7 @@ lv_cam_raw(const char *arg)
  	if (cam_res != res || cam_front != front) {
  		cam_res = res;
  		cam_front = front;
@@ -274,12 +297,13 @@
  		if (cam_lib != NULL) {
  			kfree_data(cam_lib, (vm_size_t)cam_lib_size);
  			cam_lib = NULL;                 /* (the tables again, for the other mode) */
-@@ -1796,13 +1790,13 @@
+@@ -3080,14 +3076,14 @@ lv_cam_live_start(unsigned front)
+ 	(void)PE_parse_boot_argn("lv_cam_startwait_ms", &waitms, sizeof(waitms));
  	/* (mk_camlinger.py) the sensor waiting in standby: the same camera and mode resumes, another ends the wait */
  	if (cam_lingering == 1) {
 -		unsigned lres = front ? 1 : cam_live_fps_next > 90 ? 5 : cam_live_fps_next > 60 ? 4 : cam_live_fps_next > 30 ? 3 : 2;
-+		unsigned lres = front ? 0 : cam_live_fps_next > 90 ? 5 : cam_live_fps_next > 30 ? 4 : 3;
 -		uint32_t remode = 1;            /* (mk_camremode.py) */
++		unsigned lres = front ? 0 : cam_live_fps_next > 90 ? 5 : cam_live_fps_next > 30 ? 4 : 3;
 +		uint32_t remode = 0;            /* (mk_camremode.py) */
  		(void)PE_parse_boot_argn("lv_cam_remode", &remode, sizeof(remode));
 -		if (front == cam_front && (lres == cam_res || (remode && !front && cam_res >= 2)) &&
@@ -292,7 +316,7 @@
  			OSMemoryBarrier();
  			cam_live_on = 1;
  			printf("LV CAM: live: the %s camera resumes from standby\n", front ? "front" : "main");
-@@ -1779,13 +1773,13 @@
+@@ -3107,13 +3103,13 @@ lv_cam_live_start(unsigned front)
  	if (waited != 0) {
  		printf("LV CAM: live: waited %u ms for the last session to stop\n", waited);
  	}
@@ -310,7 +334,7 @@
  		if (cam_lib != NULL) {
  			kfree_data(cam_lib, (vm_size_t)cam_lib_size);
  			cam_lib = NULL;
-@@ -1877,7 +1871,7 @@
+@@ -4034,7 +4030,7 @@ lv_cam_live_ae(uint32_t lin16)
  	if (p10 == 0) {
  		p10 = 1;
  	}
