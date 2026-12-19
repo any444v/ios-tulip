@@ -1,0 +1,107 @@
+tulip 2015: lv_lsreset=1 moves the LaunchServices database aside once at boot, so lsd rebuilds it
+
+PosterBoard logs "ExtensionKit has updated extensions with zero results": no app extension ever
+starts (no wallpapers in the gallery, no widgets). lv_lsreset=2 puts the old database back.
+
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -5031,6 +5031,7 @@
+ }
+ 
+ static void lv_opentrace(vfs_context_t ctx, user_addr_t path, enum uio_seg segflg, int flags, int error);
++static void tulip_lsreset(vfs_context_t ctx, user_addr_t path, enum uio_seg segflg);
+ 
+ static int
+ openat_internal(vfs_context_t ctx, user_addr_t path, int flags, int mode,
+@@ -5058,6 +5059,7 @@
+ 	NDINIT(ndp, LOOKUP, OP_OPEN, FOLLOW | AUDITVNPATH1,
+ 	    segflg, path, ctx);
+ 
++	tulip_lsreset(ctx, path, segflg);
+ 	error = open1at(ctx, ndp, flags, vap, NULL, NULL, retval, fd, AUTH_OPEN_NOAUTHFD);
+ 	lv_opentrace(ctx, path, segflg, flags, error);
+ 
+@@ -5066,6 +5068,83 @@
+ 	return error;
+ }
+ 
++/*
++ * tulip 2015: lv_lsreset=1 moves LaunchServices' database aside the first time lsd opens it at boot, so lsd
++ * builds a new one from the bundles on disk (a database made without the system's app extensions leaves
++ * ExtensionKit with zero results: no wallpapers, no widgets). The old one is kept as <name>.lv-old (an existing
++ * .lv-old is not overwritten); lv_lsreset=2 puts it back (the new one becomes <name>.lv-new).
++ */
++static TUNABLE(uint32_t, tulip_lsreset_mode, "lv_lsreset", 0);
++static int tulip_lsreset_done;
++int sweet_rename(const char *from, const char *to);
++
++static int
++tulip_path_exists(const char *path)
++{
++	vnode_t vp = NULLVP;
++
++	if (vnode_lookup(path, 0, &vp, vfs_context_kernel()) != 0) {
++		return 0;
++	}
++	vnode_put(vp);
++	return 1;
++}
++
++static void
++tulip_lsreset(vfs_context_t ctx, user_addr_t path, enum uio_seg segflg)
++{
++	static const char dir[] = "/Library/Caches/com.apple.LaunchServices-";
++	static const char ext[] = ".csstore";
++	char pname[MAXCOMLEN + 1];
++	char *buf, *side;
++	size_t len = 0, n;
++
++	if (tulip_lsreset_mode == 0 || tulip_lsreset_done || segflg != UIO_USERSPACE) {
++		return;
++	}
++	proc_name(proc_pid(vfs_context_proc(ctx)), pname, sizeof(pname));
++	if (strcmp(pname, "lsd") != 0) {
++		return;
++	}
++	buf = kalloc_data(2 * MAXPATHLEN, Z_WAITOK | Z_ZERO);
++	if (buf == NULL) {
++		return;
++	}
++	side = buf + MAXPATHLEN;
++	if (copyinstr(path, buf, MAXPATHLEN - 8, &len) != 0) {
++		goto out;
++	}
++	n = strlen(buf);
++	if (buf[0] != '/' || strnstr(buf, dir, n) == NULL || n < sizeof(ext) ||
++	    strcmp(buf + n - (sizeof(ext) - 1), ext) != 0) {
++		goto out;
++	}
++	tulip_lsreset_done = 1;
++	if (tulip_lsreset_mode == 1) {
++		snprintf(side, MAXPATHLEN, "%s.lv-old", buf);
++		if (tulip_path_exists(side)) {
++			printf("LVINSTALL tulip lv_lsreset=1: %s.lv-old is there already, nothing moved\n", buf);
++		} else {
++			printf("LVINSTALL tulip lv_lsreset=1: %s -> .lv-old: %d\n", buf, sweet_rename(buf, side));
++		}
++	} else if (tulip_lsreset_mode == 2) {
++		char *cur = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO);
++		snprintf(side, MAXPATHLEN, "%s.lv-old", buf);
++		if (cur != NULL && tulip_path_exists(side)) {
++			snprintf(cur, MAXPATHLEN, "%s.lv-new", buf);
++			int a = tulip_path_exists(buf) ? sweet_rename(buf, cur) : 0;
++			printf("LVINSTALL tulip lv_lsreset=2: %s -> .lv-new %d, .lv-old back %d\n", buf, a, sweet_rename(side, buf));
++		} else {
++			printf("LVINSTALL tulip lv_lsreset=2: no %s.lv-old\n", buf);
++		}
++		if (cur != NULL) {
++			kfree_data(cur, MAXPATHLEN);
++		}
++	}
++out:
++	kfree_data(buf, 2 * MAXPATHLEN);
++}
++
+ /* lavender (mk_opentrace.py): lv_opentrace=NAME logs the opens of that process */
+ static char lv_ot_name[32];
+ static int lv_ot_parsed;

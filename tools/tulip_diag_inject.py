@@ -102,4 +102,5 @@ assert "tulip 2014: root range, no log ring" in ufs, "2014 range/no-log-reserve 
 assert "FT8719 is 87 19" in Path("bsd/dev/sweet_touch.c").read_text(), "2011 FT8719 touch missing!"
 assert "lv_push_lazy" in Path("iokit/Kernel/arm/RedwoodGPU.cpp").read_text(), "2012 push-lazy missing!"
 assert "VINCEAKS" in Path("iokit/Kernel/arm/SweetKeyStore.cpp").read_text(), "2013 AKS unwrap missing!"
-print("[+] PATCH CHECK OK: 2010-2014 (dual boot)")
+assert "tulip_lsreset(ctx, path, segflg);" in Path("bsd/vfs/vfs_syscalls.c").read_text(), "2015 lv_lsreset missing!"
+print("[+] PATCH CHECK OK: 2010-2015 (dual boot)")
