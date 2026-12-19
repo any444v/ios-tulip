@@ -1,0 +1,221 @@
+From 6caf488d048a602b30ccb1f4419e6d8a5506bf7d Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Sat, 19 Dec 2026 12:09:39 +0500
+Subject: [PATCH] tulip: function filter, skip failed functions, ushort
+ instance_id, half function constants, llvm.fmuladd/fma
+
+---
+ include/iridium/iridium.hpp     |  2 +-
+ private-include/iridium/air.hpp |  9 +++++-
+ src/iridium/air.cpp             | 52 +++++++++++++++++++++++++++++----
+ src/iridium/iridium.cpp         | 46 ++++++++++++++++++++++++++++-
+ 4 files changed, 101 insertions(+), 8 deletions(-)
+
+diff --git a/include/iridium/iridium.hpp b/include/iridium/iridium.hpp
+index bf8bf76..6b22718 100644
+--- a/include/iridium/iridium.hpp
++++ b/include/iridium/iridium.hpp
+@@ -122,7 +122,7 @@ namespace Iridium {
+ 	 */
+ 	struct FunctionConstantInfo {
+ 		// Ordinals match Indium::FunctionConstantType in the reflection data.
+-		enum class Type { Bool, Int, UInt, Float, Short = 6, UShort = 7 };
++		enum class Type { Bool, Int, UInt, Float, Short = 6, UShort = 7, Half = 8 /* tulip */ };
+ 
+ 		std::string name;
+ 		Type type = Type::Int;
+diff --git a/private-include/iridium/air.hpp b/private-include/iridium/air.hpp
+index 8e9b487..502a457 100644
+--- a/private-include/iridium/air.hpp
++++ b/private-include/iridium/air.hpp
+@@ -3,6 +3,7 @@
+ #include <cstddef>
+ #include <string>
+ #include <unordered_map>
++#include <unordered_set>
+ #include <memory>
+ #include <vector>
+ 
+@@ -62,7 +63,13 @@ namespace Iridium {
+ 			OutputInfo _outputInfo;
+ 
+ 		public:
+-			Library(const void* data, size_t size);
++			// tulip: filter (when not null) limits the functions read; skipFailed leaves out the ones that cannot be read
++			Library(const void* data, size_t size, const std::unordered_set<std::string>* filter = nullptr, bool skipFailed = false);
++
++			// tulip: when set, buildModule translates only these functions (IRIDIUM_ONLY / IRIDIUM_SKIP_FAILED)
++			const std::unordered_set<std::string>* only = nullptr;
++
++			std::vector<std::string> functionNames() const;
+ 
+ 			const Function* getFunction(const std::string& name) const;
+ 
+diff --git a/src/iridium/air.cpp b/src/iridium/air.cpp
+index 6d42e28..60a62b1 100644
+--- a/src/iridium/air.cpp
++++ b/src/iridium/air.cpp
+@@ -4095,6 +4095,11 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
+ 			} else if (typeName == "float") {
+ 				info.type = FunctionConstantInfo::Type::Float;
+ 				value = builder.declareConstantScalar<float>(0, info.specializationID);
++			} else if (typeName == "half") {
++				// tulip: a 16-bit float specialization constant (NanoUniverse's fragment functions)
++				info.type = FunctionConstantInfo::Type::Half;
++				Iridium::Float16 zero = 0;
++				value = builder.declareConstantScalar<const Iridium::Float16*>(&zero, info.specializationID);
+ 			} else {
+ 				throw ImpossibleResultID("unsupported function constant type " + std::string(typeName));
+ 			}
+@@ -4263,9 +4268,19 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
+ 			builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Builtin, { static_cast<uint32_t>(SPIRV::BuiltinID::InstanceIndex) } });
+ 			builder.referenceGlobalVariable(var);
+ 			auto load = builder.encodeLoad(intType, var);
+-			_parameterIDs.push_back(load);
+-			builder.associateExistingResultID(load, llparamVal);
+-			builder.setResultType(load, intType);
++			// tulip: [[instance_id]] declared ushort is converted to the parameter's type, as for vertex_id
++			auto parameterType = DynamicLLVM::LLVMTypeOf(llparam);
++			if (DynamicLLVM::LLVMGetTypeKind(parameterType) == LLVMIntegerTypeKind && DynamicLLVM::LLVMGetIntTypeWidth(parameterType) == 16) {
++				auto type = llvmTypeToSPIRVType(builder, parameterType);
++				auto value = builder.encodeUConvert(type, load);
++				_parameterIDs.push_back(value);
++				builder.associateExistingResultID(value, llparamVal);
++				builder.setResultType(value, type);
++			} else {
++				_parameterIDs.push_back(load);
++				builder.associateExistingResultID(load, llparamVal);
++				builder.setResultType(load, intType);
++			}
+ 		} else if (kind == "air.front_facing") {
+ 			auto boolType = builder.declareType(SPIRV::Type(SPIRV::Type::BooleanTag {}));
+ 			auto boolPtrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Input, boolType, 8));
+@@ -5638,6 +5653,12 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
+ 						auto operand2 = DynamicLLVM::LLVMGetOperand(inst, 1);
+ 
+ 						resID = builder.encodeFMax(type, llvmValueToResultID(builder, operand1), llvmValueToResultID(builder, operand2));
++					} else if (name.substr(0, 13) == "llvm.fmuladd." || name.substr(0, 9) == "llvm.fma.") {
++						// tulip: a * b + c (scalar or vector, any float width), as GLSL.std.450 Fma
++						resID = builder.encodeGLSLOp(Iridium::SPIRV::GLSLOpcode::Fma, type, {
++							llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, 0)),
++							llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, 1)),
++							llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, 2)) });
+ 					} else if (translateAirIntrinsic(builder, inst, name, type, resID)) {
+ 						// handled
+ 					} else if (translateOverflowIntrinsic(builder, inst, name, type, resID)) {
+@@ -6143,7 +6164,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
+ 	builder.endFunction();
+ };
+ 
+-Iridium::AIR::Library::Library(const void* data, size_t size) {
++Iridium::AIR::Library::Library(const void* data, size_t size, const std::unordered_set<std::string>* filter, bool skipFailed) {
+ 	ByteReader reader(data, size);
+ 
+ 	// the header has a minimum length of 88 bytes
+@@ -6229,10 +6250,28 @@ Iridium::AIR::Library::Library(const void* data, size_t size) {
+ 			}
+ 		}
+ 
+-		_functions.try_emplace(funcName, funcType, funcName, bitcode, bitcodeSize);
++		if (filter && !filter->count(funcName)) {
++			continue;
++		}
++		try {
++			_functions.try_emplace(funcName, funcType, funcName, bitcode, bitcodeSize);
++		} catch (const std::exception& e) {
++			if (!skipFailed) {
++				throw;
++			}
++			fprintf(stderr, "Iridium: skipped %s: %s\n", funcName.c_str(), e.what());
++		}
+ 	}
+ };
+ 
++std::vector<std::string> Iridium::AIR::Library::functionNames() const {
++	std::vector<std::string> names;
++	for (auto& [name, func]: _functions) {
++		names.push_back(name);
++	}
++	return names;
++};
++
+ const Iridium::AIR::Function* Iridium::AIR::Library::getFunction(const std::string& name) const {
+ 	auto it = _functions.find(name);
+ 	if (it == _functions.end()) {
+@@ -6249,6 +6288,9 @@ void Iridium::AIR::Library::buildModule(SPIRV::Builder& builder, OutputInfo& out
+ 	builder.setVersion(1, 5);
+ 
+ 	for (auto& [name, func]: _functions) {
++		if (only && !only->count(name)) {
++			continue;
++		}
+ 		func.analyze(builder, _outputInfo);
+ 	}
+ 
+diff --git a/src/iridium/iridium.cpp b/src/iridium/iridium.cpp
+index 1129028..87fe403 100644
+--- a/src/iridium/iridium.cpp
++++ b/src/iridium/iridium.cpp
+@@ -9,6 +9,8 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <stdexcept>
++#include <string>
++#include <unordered_set>
+ 
+ bool Iridium::init() {
+ 	return Iridium::DynamicLLVM::init();
+@@ -23,7 +25,49 @@ void* Iridium::translate(const void* inputData, size_t inputSize, size_t& output
+ 	// signals unsupported input by throwing, which would otherwise abort the
+ 	// caller (and, inside a Metal app, take down the whole process).
+ 	try {
+-		AIR::Library lib(inputData, inputSize);
++		// tulip: IRIDIUM_ONLY=fn1,fn2 translates only those functions; IRIDIUM_SKIP_FAILED=1 first tries each
++		// function on its own and leaves out the ones the translation refuses (a library stops at the first otherwise)
++		std::unordered_set<std::string> keep;
++		bool filter = false;
++		if (auto e = getenv("IRIDIUM_ONLY"); e && *e) {
++			std::string s(e);
++			for (size_t p = 0; p <= s.size();) {
++				auto q = s.find(',', p);
++				if (q == std::string::npos) {
++					q = s.size();
++				}
++				if (q > p) {
++					keep.insert(s.substr(p, q - p));
++				}
++				p = q + 1;
++			}
++			filter = true;
++		}
++		if (auto e = getenv("IRIDIUM_SKIP_FAILED"); e && *e && *e != '0') {
++			AIR::Library probe(inputData, inputSize, filter ? &keep : nullptr, true);
++			std::unordered_set<std::string> ok;
++			for (auto& n: probe.functionNames()) {
++				std::unordered_set<std::string> one { n };
++				try {
++					AIR::Library l(inputData, inputSize, &one, false);
++					l.only = &one;
++					SPIRV::Builder b;
++					OutputInfo oi;
++					l.buildModule(b, oi);
++					size_t sz = 0;
++					free(b.finalize(sz));
++					ok.insert(n);
++				} catch (const std::exception& ex) {
++					fprintf(stderr, "Iridium: skipped %s: %s\n", n.c_str(), ex.what());
++				}
++			}
++			keep = std::move(ok);
++			filter = true;
++		}
++		AIR::Library lib(inputData, inputSize, filter ? &keep : nullptr, false);
++		if (filter) {
++			lib.only = &keep;
++		}
+ 		SPIRV::Builder builder;
+ 
+ 		lib.buildModule(builder, outputInfo);
+-- 
+2.56.1
+
