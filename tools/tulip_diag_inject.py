@@ -94,3 +94,12 @@ assert "wr(cr_vfe, 0x050, 1);" in cam, "1512 GRBG missing!"
 assert "cpp_firmware_v1_12_0" in cam, "1514 CPP missing!"
 assert "tulip_fs_blocks" in Path("bsd/dev/sweet_ufs.c").read_text(), "2007 HFS missing!"
 print("[+] PATCH CHECK OK: 1512(GRBG), 1514(CPP), 2007(HFS), 2008(0x222)")
+
+# 6. Dual-boot patches (build.sh skips a patch that does not apply; a kernel without 2010 cannot find its root)
+ufs = Path("bsd/dev/sweet_ufs.c").read_text()
+assert "tulip_root_range_apply" in ufs, "2010 root range missing!"
+assert "tulip 2014: root range, no log ring" in ufs, "2014 range/no-log-reserve missing!"
+assert "FT8719 is 87 19" in Path("bsd/dev/sweet_touch.c").read_text(), "2011 FT8719 touch missing!"
+assert "lv_push_lazy" in Path("iokit/Kernel/arm/RedwoodGPU.cpp").read_text(), "2012 push-lazy missing!"
+assert "VINCEAKS" in Path("iokit/Kernel/arm/SweetKeyStore.cpp").read_text(), "2013 AKS unwrap missing!"
+print("[+] PATCH CHECK OK: 2010-2014 (dual boot)")

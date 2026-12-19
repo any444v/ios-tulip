@@ -1,0 +1,54 @@
+tulip 2014: keep the whole root range as the BSD disk (no 2007 log-ring reserve with ufsroot=NAME@START+COUNT)
+
+With a root range (2010) the range is exactly the HFS volume and the console log ring is off.
+2007 takes the last 16 MiB off the disk for the ring, which would leave the volume larger than
+its disk (and its alternate volume header out of reach). Skip the reserve when a range is set.
+
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 4e93e34..61f83fe 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -746,6 +746,14 @@ sweet_ufs_close(__unused dev_t dev, __unused int flags, __unused int devtype, __
+ 	return 0;
+ }
+ 
++/*
++ * tulip 2014: with a root range (ufsroot=NAME@START+COUNT, 2010) the range is exactly the HFS volume
++ * and the console log ring is off, so 2007's 16 MiB reserve is not taken: the BSD disk stays the
++ * whole range (else HFS would see a volume larger than its disk).
++ */
++static uint64_t tulip_root_count;
++static uint64_t tulip_fs_blocks(void);
++
+ static void
+ sweet_ufs_strategy(buf_t bp)
+ {
+@@ -753,8 +761,7 @@ sweet_ufs_strategy(buf_t bp)
+ 	caddr_t vaddr = NULL;
+ 	uint64_t off = (uint64_t)buf_blkno(bp) * su.secsize;
+ 	uint32_t count = buf_count(bp);
+-	uint64_t part_bytes = (su.nblocks > 2 * ((16u << 20) / UFS_BLOCK) ?
+-	    su.nblocks - (16u << 20) / UFS_BLOCK : su.nblocks) * UFS_BLOCK;  /* TULIP 2007: not the log ring */
++	uint64_t part_bytes = tulip_fs_blocks() * UFS_BLOCK;     /* TULIP 2007: not the log ring (2014) */
+ 
+ 	bool rd = buf_flags(bp) & B_READ;
+ 
+@@ -828,6 +835,9 @@ done:
+ static uint64_t
+ tulip_fs_blocks(void)
+ {
++	if (tulip_root_count != 0) {
++		return su.nblocks;      /* tulip 2014: root range, no log ring */
++	}
+ 	return su.nblocks > 2 * TULIP_RESERVE_BLOCKS ? su.nblocks - TULIP_RESERVE_BLOCKS : su.nblocks;
+ }
+ 
+@@ -1038,7 +1048,7 @@ lv_emmc_chain_check(void)
+  * Reads, writes and the size the BSD disk reports stay inside that range. Both numbers are decimal and
+  * must be multiples of 8 (4 KiB blocks). Returns true when a range was given; *bad on a malformed one.
+  */
+-static uint64_t tulip_root_start, tulip_root_count;
++static uint64_t tulip_root_start;      /* tulip_root_count: above sweet_ufs_strategy (2014) */
+ 
+ static bool
+ tulip_root_range_parse(char *want, bool *bad)
