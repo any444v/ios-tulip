@@ -1,0 +1,48 @@
+From 2482b5353cc4d580847c46ba52c0c36d526ab1df Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Fri, 18 Dec 2026 20:06:52 +0000
+Subject: [PATCH] lavender: the JPEG block's output read through a cacheable
+ view
+
+---
+ bsd/dev/sweet_cam.c               | 3 +++
+ iokit/Kernel/arm/LavenderJpeg.cpp | 6 +++---
+ 2 files changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
+index 4318f82..dfb61a7 100644
+--- a/bsd/dev/sweet_cam.c
++++ b/bsd/dev/sweet_cam.c
+@@ -2558,6 +2558,9 @@ lv_jpeg_hw_encode(uint64_t y, uint64_t c, uint32_t ybpr, uint32_t cbpr, uint32_t
+ 	if (cj_out == 0) {
+ 		void *va = NULL;
+ 		uint64_t pa = topaz_gpu_pool_alloc(CJ_OUT, &va);
++		extern void *topaz_gpu_pool_cached(uint64_t pa);        /* lavender (mk_jpegcache.py): for the CPU's reads */
++		void *cva = pa != 0 ? topaz_gpu_pool_cached(pa) : NULL;
++		va = cva != NULL ? cva : va;
+ 		if (pa != 0 && va != NULL && pa + CJ_OUT <= 0xC0000000ull) {
+ 			cj_out = (vm_offset_t)va;
+ 			cj_out_pa = pa;
+diff --git a/iokit/Kernel/arm/LavenderJpeg.cpp b/iokit/Kernel/arm/LavenderJpeg.cpp
+index 2083bcc..cfe2284 100644
+--- a/iokit/Kernel/arm/LavenderJpeg.cpp
++++ b/iokit/Kernel/arm/LavenderJpeg.cpp
+@@ -1358,12 +1358,12 @@ lvj_hw(struct lvj_out *o, const SweetSurface *s, const struct lvj_src *src, uint
+ 	uint32_t hn = 0, us = 0;
+ 	int r = lv_jpeg_hw_encode(s->scanoutPhys + yoff, s->scanoutPhys + coff, src->ybpr, src->cbpr, ylen, clen, w, h, q,
+ 	    &hb, &hn, &us);
++	if (r == 0) {
++		sweet_dcache_flush((vm_offset_t)hb, hn);        /* (the block wrote it; a cacheable view, mk_jpegcache.py) */
++	}
+ 	if (r == 0 && (hb[hn - 2] != 0xff || hb[hn - 1] != 0xd9)) {
+ 		r = -5;
+ 	}
+-	if (r == 0) {
+-		sweet_dcache_flush((vm_offset_t)hb, hn);        /* (the block wrote it) */
+-	}
+ 	if (r == -3) {
+ 		s_jpeg_hw = 0;                          /* a stopped block stays stopped: not again this boot */
+ 	}
+-- 
+2.53.0
+

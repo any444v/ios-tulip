@@ -1,0 +1,116 @@
+From 90b0f2348d9fde0754ab7aa9490a3900ccbdf5f0 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Fri, 18 Dec 2026 00:24:05 +0000
+Subject: [PATCH] lavender: lv:vmmap names the driver behind each IOKit mapping
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bsd/dev/sweet_usb.c           |  2 ++
+ iokit/Kernel/IOUserClient.cpp | 57 +++++++++++++++++++++++++++++++++++
+ 2 files changed, 59 insertions(+)
+
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 67c51d4..e7db846 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -95,6 +95,7 @@ lv_kill_one(proc_t p, void *arg)
+ extern void lv_vmmap_iokit(vm_map_t map, const char *name);
+ extern void lv_surf_refs(task_t t, const char *name);  /* SweetSurface.cpp (mk_lvsurfrefs.py) */
+ extern void lv_gpu_bufs(task_t t, const char *name);   /* RedwoodGPU.cpp (mk_lvgpubufs.py) */
++extern void lv_uc_maps(task_t t, const char *name);    /* IOUserClient.cpp (mk_lvucmaps.py) */
+ extern vm_map_t get_task_map(task_t);
+ static int
+ lv_vmmap_one(proc_t p, void *arg)
+@@ -107,6 +108,7 @@ lv_vmmap_one(proc_t p, void *arg)
+ 		lv_vmmap_iokit(get_task_map(proc_task(p)), comm);
+ 		lv_surf_refs(proc_task(p), comm);
+ 		lv_gpu_bufs(proc_task(p), comm);
++		lv_uc_maps(proc_task(p), comm);
+ 	}
+ 	return PROC_RETURNED;
+ }
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index 163fce1..5c3ebcb 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -4661,6 +4661,54 @@ is_io_connect_set_notification_port_64(
+ 	return ret;
+ }
+ 
++/* lavender (mk_lvucmaps.py): the mappings of every user client into task t, from 256 KB (lv:vmmap) */
++void lv_uc_maps(task_t t, const char *name);
++void
++lv_uc_maps(task_t t, const char *name)
++{
++	IORegistryIterator *it = IORegistryIterator::iterateOver(gIOServicePlane, kIORegistryIterateRecursively);
++	if (it == NULL) {
++		return;
++	}
++	uint32_t n = 0, small = 0;
++	uint64_t bytes = 0, smallb = 0;
++	IORegistryEntry *e;
++	while ((e = it->getNextObject()) != NULL) {
++		IOUserClient *uc = OSDynamicCast(IOUserClient, e);
++		if (uc == NULL) {
++			continue;
++		}
++		IOLockLock(gIOObjectPortLock);
++		if (uc->mappings != NULL) {
++			OSCollectionIterator *mi = OSCollectionIterator::withCollection(uc->mappings);
++			IOMemoryMap *m;
++			while (mi != NULL && (m = OSDynamicCast(IOMemoryMap, mi->getNextObject())) != NULL) {
++				if (m->getAddressTask() != t) {
++					continue;
++				}
++				if (m->getLength() < (256u << 10)) {
++					small++;
++					smallb += m->getLength();
++					continue;
++				}
++				n++;
++				bytes += m->getLength();
++				IOMemoryDescriptor *md = m->getMemoryDescriptor();
++				IOLog("LV UCMAPS %s: %s 0x%llx %llu KB, %s retains %d\n", name, uc->getMetaClass()->getClassName(),
++				    (uint64_t)m->getAddress(), (uint64_t)m->getLength() >> 10,
++				    md != NULL ? md->getMetaClass()->getClassName() : "?", md != NULL ? md->getRetainCount() : 0);
++			}
++			OSSafeReleaseNULL(mi);
++		}
++		IOLockUnlock(gIOObjectPortLock);
++	}
++	it->release();
++	IOLog("LV UCMAPS %s: %u user-client mappings from 256 KB (%llu KB), %u smaller (%llu KB)\n", name, n, bytes >> 10,
++	    small, smallb >> 10);
++}
++
++static uint32_t lv_ucmap_said;          /* lavender (mk_lvucmaps.py) */
++
+ /* Routine io_connect_map_memory_into_task */
+ kern_return_t
+ is_io_connect_map_memory_into_task
+@@ -4697,6 +4745,12 @@ is_io_connect_map_memory_into_task
+ 			*size = map->getSize();
+ 		}
+ 
++		if ((client->sharedInstance || into_task != current_task()) && map->getSize() >= (256u << 10) &&
++		    lv_ucmap_said++ < 32) {
++			IOLog("LV UCMAPS: %s maps %llu KB (type %u) into another task, held by a port there%s\n",
++			    client->getMetaClass()->getClassName(), (uint64_t)map->getSize() >> 10, memory_type,
++			    client->sharedInstance ? " (shared instance)" : "");
++		}
+ 		if (client->sharedInstance
+ 		    || (into_task != current_task())) {
+ 			// push a name out to the task owning the map,
+@@ -4839,6 +4893,9 @@ is_io_connect_unmap_memory_from_task
+ 		} else {
+ 			err = kIOReturnBadArgument;
+ 		}
++	} else if (lv_ucmap_said++ < 32) {
++		IOLog("LV UCMAPS: %s unmap of type %u at 0x%llx: no memory (err 0x%x), the mapping stays\n",
++		    client->getMetaClass()->getClassName(), memory_type, (uint64_t)address, err);
+ 	}
+ 
+ 	return err;
+-- 
+2.53.0
+

@@ -1,0 +1,165 @@
+tulip 2007: HFS root safety - the console log ring is outside the BSD disk (HFS can never grow over it),
+the file systems and card cache are written out every lv_sync_secs (15) s and when power is held 2 s.
+
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -56,6 +56,7 @@
+ extern void thread_deallocate(thread_t);
+ extern int hz;
+ static void sweet_log_start(void);
++static void tulip_sync_start(void);     /* TULIP 2007 */
+ extern void sweet_sample_start(void);
+ extern void sweet_keys_init(void);
+ extern void sweet_touch_init(void);
+@@ -752,7 +753,8 @@
+ 	caddr_t vaddr = NULL;
+ 	uint64_t off = (uint64_t)buf_blkno(bp) * su.secsize;
+ 	uint32_t count = buf_count(bp);
+-	uint64_t part_bytes = su.nblocks * UFS_BLOCK;
++	uint64_t part_bytes = (su.nblocks > 2 * ((16u << 20) / UFS_BLOCK) ?
++	    su.nblocks - (16u << 20) / UFS_BLOCK : su.nblocks) * UFS_BLOCK;  /* TULIP 2007: not the log ring */
+ 
+ 	bool rd = buf_flags(bp) & B_READ;
+ 
+@@ -816,6 +818,19 @@
+ 	buf_biodone(bp);
+ }
+ 
++/*
++ * TULIP 2007: the last 16 MiB of the partition hold the console log ring (sweet_log_thread, written
++ * straight to the card). The BSD disk ends before them, so HFS (and hfs_extendfs, 1289) can never
++ * place its alternate volume header or any block where the log thread writes.
++ */
++#define TULIP_RESERVE_BLOCKS    ((16u << 20) / UFS_BLOCK)
++
++static uint64_t
++tulip_fs_blocks(void)
++{
++	return su.nblocks > 2 * TULIP_RESERVE_BLOCKS ? su.nblocks - TULIP_RESERVE_BLOCKS : su.nblocks;
++}
++
+ static int
+ sweet_ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+     __unused struct proc *p, int is_char)
+@@ -840,7 +855,7 @@
+ 		*f = UFS_BLOCK;
+ 		return 0;
+ 	case DKIOCGETBLOCKCOUNT:
+-		*o = su.nblocks * UFS_BLOCK / su.secsize;
++		*o = tulip_fs_blocks() * UFS_BLOCK / su.secsize;       /* TULIP 2007 */
+ 		return 0;
+ 	case DKIOCISWRITABLE:
+ 		*f = su.writable;
+@@ -885,7 +900,7 @@
+ static int
+ sweet_ufs_psize(__unused dev_t dev)
+ {
+-	return su.ready ? (int)MIN(su.nblocks * UFS_BLOCK / su.secsize, INT_MAX) : -1;
++	return su.ready ? (int)MIN(tulip_fs_blocks() * UFS_BLOCK / su.secsize, INT_MAX) : -1;
+ }
+ 
+ static int
+@@ -1098,6 +1113,7 @@
+ 	    want, su.lun, su.first_block, su.nblocks * UFS_BLOCK >> 20,
+ 	    su.writable ? "read-write" : "read-only", su.dma_pa);
+ 	sweet_log_start();
++	tulip_sync_start();             /* TULIP 2007 */
+ 	sweet_sample_start();
+ 	thread_t gpt_thread;
+ 	if (kernel_thread_start(sweet_gpt_watch, NULL, &gpt_thread) == KERN_SUCCESS) {
+@@ -1259,6 +1275,59 @@
+ 	}
+ }
+ 
++/*
++ * TULIP 2007: the phone is usually switched off by holding power (a PMIC reset, no unmount). Every
++ * lv_sync_secs seconds (default 15, 0 off) the file systems are written out (sync_internal: HFS
++ * metadata, bitmap, journal) and then the card's write cache, so a reset loses at most that much.
++ */
++extern int sync_internal(void);
++int sweet_ufs_flush(void);
++static int tulip_sync_chan;
++
++static void
++tulip_sync_thread(void *arg, __unused wait_result_t wr)
++{
++	uint32_t secs = (uint32_t)(uintptr_t)arg;
++	for (;;) {
++		(void)tsleep(&tulip_sync_chan, PZERO, "tulipsync", hz * (int)secs);
++		(void)sync_internal();
++		(void)sweet_ufs_flush();
++	}
++}
++
++static void
++tulip_sync_start(void)
++{
++	uint32_t secs = 15;
++	thread_t thread;
++
++	PE_parse_boot_argn("lv_sync_secs", &secs, sizeof(secs));
++	if (secs == 0 || !su.writable) {
++		return;
++	}
++	if (secs > 300) {
++		secs = 300;
++	}
++	if (kernel_thread_start(tulip_sync_thread, (void *)(uintptr_t)secs, &thread) == KERN_SUCCESS) {
++		thread_set_thread_name(thread, "tulip_sync");
++		thread_deallocate(thread);
++	}
++	printf("TULIP SYNC: file systems and card cache written out every %u s (lv_sync_secs)\n", secs);
++}
++
++/* TULIP 2007: power held (sweet_keys.c): write everything out now, before the PMIC reset */
++void tulip_sync_now(const char *why);
++
++void
++tulip_sync_now(const char *why)
++{
++	uint64_t t0 = mach_absolute_time(), ns = 0;
++	(void)sync_internal();
++	int f = sweet_ufs_flush();
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	printf("TULIP SYNC: %s: written out in %llu ms (card cache %d)\n", why, ns / NSEC_PER_MSEC, f);
++}
++
+ /* Root device for rd=ufsroot0 (IOFindBSDRoot). */
+ int sweet_ufs_rootdev(dev_t *dev);
+ 
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -67,6 +67,7 @@
+ 	printf("SWEET KEYS: ppid %#x -> channel %d\n", k->ppid, found);
+ }
+ 
++extern void tulip_sync_now(const char *why);    /* bsd/dev/sweet_ufs.c (TULIP 2007) */
+ extern void lv_spmi_lock(void);          /* bsd/dev/sweet_usb.c (xnu/src/mk_spmilock.py) */
+ extern void lv_spmi_unlock(void);
+ 
+@@ -116,7 +117,7 @@
+ keys_thread(void *arg, wait_result_t result)
+ {
+ 	int state[3] = {0, 0, 0};
+-	unsigned errors = 0;
++	unsigned errors = 0, power_held = 0;    /* TULIP 2007: 20 ms polls with power down */
+ 	(void)arg;
+ 	(void)result;
+ 	for (;;) {
+@@ -139,6 +140,14 @@
+ 				sweet_hid_key(k, state[k]);
+ 			}
+ 		}
++		/* TULIP 2007: power held 2 s - the user is switching off (PMIC reset ~10 s): write out now */
++		if (pok && state[0]) {
++			if (++power_held == 100) {
++				tulip_sync_now("power held 2 s");
++			}
++		} else if (pok) {
++			power_held = 0;
++		}
+ 		keys_wait();
+ 	}
+ }

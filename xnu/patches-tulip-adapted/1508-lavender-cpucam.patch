@@ -1,0 +1,65 @@
+From efdd68ed533d5c36d5959c4d84a308515336b552 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Fri, 18 Dec 2026 00:24:06 +0000
+Subject: [PATCH] lavender: the Gold cores at most 1747 MHz while the camera
+ streams, unless touched
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bsd/dev/sweet_cam.c                  | 8 ++++++++
+ iokit/Kernel/arm/LavenderMetrics.cpp | 6 ++++++
+ 2 files changed, 14 insertions(+)
+
+diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
+index e8c7368..9dd4004 100644
+--- a/bsd/dev/sweet_cam.c
++++ b/bsd/dev/sweet_cam.c
+@@ -1977,6 +1977,14 @@ lv_cam_live_stop(void)
+ 	cam_live_on = 0;
+ }
+ 
++/* lavender (mk_cpucam.py): the camera's frames are coming (LavenderMetrics.cpp's Gold governor) */
++uint32_t lv_cam_streaming(void);
++uint32_t
++lv_cam_streaming(void)
++{
++	return cam_live_on && cam_live_up;
++}
++
+ /* lavender (mk_ispfast.py): the raw buffer's physical address (LavenderIsp maps it cacheable) */
+ uint64_t lv_cam_live_pa(void);
+ uint64_t
+diff --git a/iokit/Kernel/arm/LavenderMetrics.cpp b/iokit/Kernel/arm/LavenderMetrics.cpp
+index dc2cadc..8c8d7ee 100644
+--- a/iokit/Kernel/arm/LavenderMetrics.cpp
++++ b/iokit/Kernel/arm/LavenderMetrics.cpp
+@@ -449,6 +449,8 @@ static volatile uint32_t cd_cur;                /* the L now */
+ static volatile uint32_t gold_cap = GOLD_L_MAX; /* the thermal guard's limit */
+ static volatile uint32_t gold_cap_ios = GOLD_L_MAX;     /* thermalmonitord's limit (mk_thermalact.py) */
+ static volatile bool cd_running;
++static uint32_t cd_cam = 91;                    /* lavender (mk_cpucam.py): lv_cpu_cam_l, the L while the camera streams */
++extern "C" uint32_t lv_cam_streaming(void);     /* bsd/dev/sweet_cam.c */
+ 
+ /* lavender (mk_energy.py): the Gold PLL L now, for the scheduler's energy model */
+ extern "C" uint32_t lv_gold_l_now(void);
+@@ -1026,6 +1028,9 @@ cpu_dvfs_thread(__unused void *arg, __unused wait_result_t w)
+ 				}
+ 			}
+ 		}
++		if (!touch && cd_cam >= cd_step[0] && want > cd_cam && lv_cam_streaming()) {
++			want = cd_cam;                  /* (mk_cpucam.py) the camera's steady frame work */
++		}
+ 		if (want < cd_min) {
+ 			want = cd_min;                  /* (a range pinned from outside, cd_pin()) */
+ 		}
+@@ -1078,6 +1083,7 @@ cpu_dvfs_start(void)
+ 	(void)PE_parse_boot_argn("lv_cpu_touch_ms", &cd_touch_ms, sizeof(cd_touch_ms));
+ 	(void)PE_parse_boot_argn("lv_cpu_min_l", &cd_min, sizeof(cd_min));
+ 	(void)PE_parse_boot_argn("lv_cpu_max_l", &cd_max, sizeof(cd_max));
++	(void)PE_parse_boot_argn("lv_cpu_cam_l", &cd_cam, sizeof(cd_cam));     /* (mk_cpucam.py) */
+ 	if (cd_ms < 20) {
+ 		cd_ms = 20;
+ 	}
+-- 
+2.53.0
+

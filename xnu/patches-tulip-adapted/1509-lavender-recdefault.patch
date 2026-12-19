@@ -1,0 +1,27 @@
+From 1e355602793b34cf266d9c162514f9d99f49a1fc Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Fri, 18 Dec 2026 08:55:54 +0000
+Subject: [PATCH] lavender: lv_recorder on by default (a fresh root has
+ StartRecorderServer=false)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bsd/dev/topaz_fw.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/bsd/dev/topaz_fw.c b/bsd/dev/topaz_fw.c
+index 4b77071..85baf36 100644
+--- a/bsd/dev/topaz_fw.c
++++ b/bsd/dev/topaz_fw.c
+@@ -511,7 +511,7 @@ lavender_userland_install(void)
+ 				"/System/Library/Frameworks/MediaToolbox.framework/Default/SubServerConfiguration.plist",
+ 			};
+ 			static const char key[] = "<key>StartRecorderServer</key>";
+-			uint32_t rec = 0;
++			uint32_t rec = 1;	/* lavender (mk_recdefault.py): on by default, lv_recorder=0 off */
+ 			PE_parse_boot_argn("lv_recorder", &rec, sizeof(rec));
+ 			for (unsigned i = 0; rec != 0 && !restore && i < sizeof(ssc) / sizeof(ssc[0]); i++) {
+ 				void *data = NULL;
+-- 
+2.53.0
+

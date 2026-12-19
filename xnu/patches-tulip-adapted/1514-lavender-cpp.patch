@@ -1,0 +1,678 @@
+From f20fbec64bef44f14a407db574c338db535f5fa1 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Fri, 18 Dec 2026 21:06:07 +0000
+Subject: [PATCH] lavender: the camera post processor (CPP): power, firmware,
+ messages
+
+---
+ bsd/dev/sweet_cam.c              | 522 ++++++++++++++++++++++++++++++-
+ iokit/Kernel/arm/LavenderIsp.cpp |  54 +++-
+ 2 files changed, 570 insertions(+), 6 deletions(-)
+
+diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
+index dfb61a7..6e1d77c 100644
+--- a/bsd/dev/sweet_cam.c
++++ b/bsd/dev/sweet_cam.c
+@@ -15,6 +15,7 @@
+ #include <kern/kalloc.h>
+ uint64_t topaz_gpu_pool_alloc(uint64_t size, void **va);      /* lavender (mk_camfast2.py) */
+ extern void *topaz_pool_alloc(uint64_t size, uint64_t *pa);
++#include <libkern/crc.h>                /* lavender (mk_cpp.py) */
+ extern void lv_usb_shot_raw(uint64_t pa, uint32_t w, uint32_t h, uint32_t stride);
+ 
+ extern void thread_set_thread_name(struct thread *th, const char *name);
+@@ -54,6 +55,9 @@ extern int sweet_ufs_read_part(const char *want, uint64_t off, void *dst, uint64
+ 
+ static vm_offset_t cam_gcc_cfg, cam_gcc_vote, cam_mmcc, cam_cci;
+ static volatile uint32_t cam_busy;
++static void cp_take(void);
++static void cp_give(void);
++static void cp_off(void);                /* lavender (mk_cpp.py) */
+ static volatile uint32_t cj_busy;        /* lavender (mk_jpeghw.py): an encode on the JPEG block */
+ 
+ static inline uint32_t
+@@ -397,9 +401,58 @@ ce_lookup(struct cam_e4 *f, uint32_t dino, const char *name, uint8_t *b, uint8_t
+ 	return 0;
+ }
+ 
++/* lavender (mk_cpp.py): the directory's last name (by strcmp) that starts with prefix, into best; how many there are */
++static unsigned
++ce_prefix(struct cam_e4 *f, uint32_t dino, const char *prefix, char *best, size_t nbest, uint8_t *b, uint8_t *tmp)
++{
++	uint8_t iblk[60];
++	uint64_t size;
++	uint32_t flags;
++	const size_t len = strlen(prefix);
++	unsigned n = 0;
++
++	best[0] = 0;
++	if (!ce_inode(f, dino, iblk, &size, &flags)) {
++		return 0;
++	}
++	for (uint32_t lb = 0; lb < 8192 && (uint64_t)lb * f->bs < size; lb++) {
++		uint64_t pb = ce_map(f, iblk, flags, lb, tmp);
++		if (pb == 0 || !ce_rd(pb * f->bs, b, f->bs)) {
++			continue;
++		}
++		for (uint32_t o = 0; o + 8 <= f->bs;) {
++			uint16_t rl = le16(b + o + 4);
++			uint8_t nl = b[o + 6];
++			if (rl < 8 || o + rl > f->bs) {
++				break;
++			}
++			if (le32(b + o) != 0 && nl >= len && nl < nbest && o + 8 + nl <= f->bs && memcmp(b + o + 8, prefix, len) == 0) {
++				char name[64];
++				memcpy(name, b + o + 8, MIN(nl, sizeof(name) - 1));
++				name[MIN(nl, sizeof(name) - 1)] = 0;
++				printf("LV CAM: vendor: %s\n", name);
++				n++;
++				if (strcmp(name, best) > 0) {
++					strlcpy(best, name, nbest);
++				}
++			}
++			o += rl;
++		}
++	}
++	return n;
++}
++
+ /* /lib/NAME of the vendor partition into a new buffer; NULL if not there */
++static uint8_t *ce_file_in(const char *dir, const char *name, bool prefix, uint64_t *out_size);
+ static uint8_t *
+ ce_file(const char *name, uint64_t *out_size)
++{
++	return ce_file_in("lib", name, false, out_size);
++}
++
++/* (mk_cpp.py) /DIR/NAME; prefix: the last of the names that start with NAME */
++static uint8_t *
++ce_file_in(const char *dir, const char *name, bool prefix, uint64_t *out_size)
+ {
+ 	struct cam_e4 f = { 0, 0, 0, 32, 0 };
+ 	uint8_t sb[256], iblk[60];
+@@ -430,7 +483,11 @@ ce_file(const char *name, uint64_t *out_size)
+ 	if (b == NULL || tmp == NULL) {
+ 		goto out;
+ 	}
+-	ino = ce_lookup(&f, 2, "lib", b, tmp);
++	ino = ce_lookup(&f, 2, dir, b, tmp);
++	char found[64];
++	if (prefix && ino != 0) {               /* (mk_cpp.py) */
++		name = ce_prefix(&f, ino, name, found, sizeof(found), b, tmp) != 0 ? found : name;
++	}
+ 	ino = ino ? ce_lookup(&f, ino, name, b, tmp) : 0;
+ 	if (ino == 0 || !ce_inode(&f, ino, iblk, &size, &flags) || size == 0 || size > (8u << 20)) {
+ 		size = 0;
+@@ -2284,6 +2341,9 @@ cam_thread(void *arg __unused, wait_result_t w __unused)
+ 	for (int i = 0; i < 1000 && cj_busy; i++) {
+ 		IOSleep(1);
+ 	}
++	cp_take();                              /* lavender (mk_cpp.py): the post processor goes first */
++	cp_off();
++	cp_give();
+ 	/* everything back */
+ 	for (unsigned i = CAM_FIRST_RESET; i < CAM_NPINS; i++) {
+ 		wr(cam_pins[i].va, 4, 0);
+@@ -2467,6 +2527,466 @@ lv_cam_live_stop(void)
+ 	cam_live_on = 0;
+ }
+ 
++/*
++ * lavender (mk_cpp.py): the camera post processor. cp_lock held around all of it.
++ */
++#define CP_PA           0x0ca04000u             /* the microcontroller's interface */
++#define CP_HW_PA        0x0ca18000u             /* the core */
++#define CP_VBIF_PA      0x0ca80000u
++#define CP_CMD          0x3e646d63u             /* the first word of a message, either way; also the boot loader's prompt */
++#define CP_TRAILER      0xabcdefaau
++#define CP_SID          0xa00u
++static vm_offset_t cp_mc, cp_hw, cp_vb;
++static uint8_t *cp_fw;
++static uint64_t cp_fw_size;
++static bool cp_up, cp_bad;
++static volatile uint32_t cp_lock;
++
++static void
++cp_take(void)
++{
++	while (!OSCompareAndSwap(0, 1, &cp_lock)) {
++		IOSleep(1);
++	}
++}
++
++static void
++cp_give(void)
++{
++	OSMemoryBarrier();
++	cp_lock = 0;
++}
++
++static bool
++cp_smmu(void)
++{
++	static bool done;
++	if (done) {
++		return true;
++	}
++	if (cr_smmu == 0 || (rd(cam_mmcc, 0xe020) & 0x80000000u) == 0) {
++		return false;
++	}
++	uint32_t nsmr = smmu_rd(0x20) & 0xff, cb = ~0u;
++	for (uint32_t i = 0; i < nsmr && i < 128; i++) {
++		uint32_t smr = smmu_rd(0x800 + 4 * i);
++		if (smr_hit(smr, CP_SID)) {
++			done = true;
++			return true;
++		}
++		if (smr_hit(smr, 0x400)) {
++			cb = smmu_rd(0xc00 + 4 * i);
++		}
++	}
++	if (cb == ~0u || ((cb >> 16) & 3) != 0) {
++		printf("LV CPP: no Venus context bank (S2CR 0x%08x)\n", cb);
++		return false;
++	}
++	for (uint32_t i = 1; i < nsmr && i < 128; i++) {
++		if ((smmu_rd(0x800 + 4 * i) >> 31) == 0) {
++			uint32_t val = (1u << 31) | CP_SID;
++			smmu_wr(0xc00 + 4 * i, cb & 0xff);
++			smmu_wr(0x800 + 4 * i, val);
++			uint32_t back = smmu_rd(0x800 + 4 * i);
++			printf("LV CPP: SMR%u = 0x%08x (wrote 0x%08x) -> CB%u\n", i, back, val, cb & 0xff);
++			done = back == val;
++			return done;
++		}
++	}
++	printf("LV CPP: no free SMR\n");
++	return false;
++}
++
++static const struct { uint32_t off; const char *name; } cp_br[5] = {
++	{ 0x3494, "micro_ahb" }, { 0x36b4, "cpp_ahb" }, { 0x36c8, "cpp_vbif_ahb" }, { 0x36c4, "cpp_axi" }, { 0x36b0, "cpp" },
++};
++
++static void
++cp_power_off(void)
++{
++	for (unsigned i = 5; i-- > 0;) {
++		(void)cam_branch(cp_br[i].off, false, cp_br[i].name);
++	}
++	wr(cam_mmcc, 0x36d4, rd(cam_mmcc, 0x36d4) | 1);
++	(void)cam_rcg(0x3640, 0, "cpp");
++}
++
++/* the FIFO to the microcontroller empty */
++static bool
++cp_rx_empty(void)
++{
++	for (int i = 0; i < 4000; i++) {
++		if ((rd(cp_mc, 0x1c) & 2) == 0) {
++			return true;
++		}
++		delay(5);
++	}
++	return false;
++}
++
++/* a word from it within ms */
++static bool
++cp_word(uint32_t *v, uint32_t ms)
++{
++	uint64_t t0 = mach_absolute_time(), ns = 0;
++	for (unsigned i = 0; ns < ms * 1000000ull; i++) {
++		if (rd(cp_mc, 0x14) & 2) {
++			*v = rd(cp_mc, 0x10);
++			return true;
++		}
++		if (i < 20) {
++			delay(10);
++		} else {
++			IOSleep(1);
++		}
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	}
++	return false;
++}
++
++static bool
++cp_expect(uint32_t want, const char *what)
++{
++	uint32_t v = 0;
++	if (cp_word(&v, 50) && v == want) {
++		return true;
++	}
++	printf("LV CPP: %s: 0x%08x instead of 0x%08x\n", what, v, want);
++	return false;
++}
++
++static bool
++cp_push(const uint32_t *w, uint32_t n)
++{
++	for (uint32_t i = 0; i < n; i++) {
++		if ((i & 511) == 0 && !cp_rx_empty()) {
++			return false;
++		}
++		wr(cp_mc, 0x18, w[i]);
++	}
++	return true;
++}
++
++static bool
++cp_boot(void)
++{
++	const uint32_t load[3] = { 2, (uint32_t)cp_fw_size, 0 }, jump[2] = { 3, 0x20 };
++	wr(cp_vb, 0x004, 1);
++	wr(cp_mc, 0x030, 1);
++	wr(cp_mc, 0x020, 1);
++	if (!cp_expect(CP_CMD, "the boot loader")) {
++		return false;
++	}
++	wr(cp_mc, 0x008, 0xffffffffu);
++	if (!cp_push(load, 3) || !cp_rx_empty() || !cp_push((const uint32_t *)(const void *)cp_fw, (uint32_t)cp_fw_size / 4)) {
++		printf("LV CPP: the firmware is not taken\n");
++		return false;
++	}
++	wr(cp_hw, 0x00c, 0);
++	if (!cp_expect(0x0a0a4b4f, "the firmware's check") || !cp_expect(CP_CMD, "the prompt after it") || !cp_rx_empty() ||
++	    !cp_push(jump, 2) || !cp_expect(CP_CMD, "the start") || !cp_expect(1, "the start's length") ||
++	    !cp_expect(1, "the start's answer") || !cp_expect(CP_TRAILER, "the start's end")) {
++		return false;
++	}
++	wr(cp_mc, 0x00c, 0x7c8);
++	wr(cp_mc, 0x008, 0xffff);
++	for (uint32_t o = 0x550; o <= 0x58c; o += 4) {
++		wr(cp_vb, o, 0x55555555);
++	}
++	return true;
++}
++
++/* powered and the firmware running (cp_lock held, the camera streaming) */
++static bool
++cp_on(void)
++{
++	if (cp_up) {
++		return true;
++	}
++	if (cp_bad || cam_mmcc == 0 || !cam_live_up || (rd(cam_mmcc, CAMSS_GDSC) & 0x80000000u) == 0 || !cp_smmu()) {
++		return false;
++	}
++	if (cp_mc == 0) {
++		cp_mc = ml_io_map(CP_PA, 0x1000);
++		cp_hw = ml_io_map(CP_HW_PA, 0x3000);
++		cp_vb = ml_io_map(CP_VBIF_PA, 0x3000);
++	}
++	if (cp_fw == NULL) {
++		/* version 1.12 is this core's (0x60010002); the partition has a dozen, for other ones */
++		char name[48] = "cpp_firmware_v1_12_0";
++		(void)PE_parse_boot_argn("lv_cpp_fw", name, sizeof(name));
++		cp_fw = ce_file_in("firmware", name, true, &cp_fw_size);
++		printf("LV CPP: firmware: %llu bytes, CRC 0x%08x\n", cp_fw_size, cp_fw != NULL ? crc32(0, cp_fw, (size_t)cp_fw_size) : 0);
++		if (cp_fw == NULL || cp_fw_size < 1024 || cp_fw_size > 65536 || (cp_fw_size & 3) != 0) {
++			cp_bad = true;
++			return false;
++		}
++	}
++	uint64_t t0 = mach_absolute_time(), ns;
++	uint32_t clk = 0x504;                           /* GPLL0 / 2.5: 240 MHz */
++	(void)PE_parse_boot_argn("lv_cpp_clk", &clk, sizeof(clk));
++	bool ok = cam_rcg(0x3640, clk, "cpp");
++	wr(cam_mmcc, 0x36d4, rd(cam_mmcc, 0x36d4) & ~1u);
++	for (int i = 0; i < 500 && !(rd(cam_mmcc, 0x36d4) & (1u << 31)); i++) {
++		delay(20);
++	}
++	if (!(rd(cam_mmcc, 0x36d4) & (1u << 31))) {
++		printf("LV CPP: the power domain does not come up (0x%08x)\n", rd(cam_mmcc, 0x36d4));
++		ok = false;
++	}
++	wr(cam_mmcc, 0x3490, 1);                        /* the microcontroller's reset */
++	delay(20);
++	wr(cam_mmcc, 0x3490, 0);
++	delay(20);
++	for (unsigned i = 0; i < 5 && ok; i++) {
++		ok = cam_branch(cp_br[i].off, true, cp_br[i].name);
++	}
++	if (ok) {
++		printf("LV CPP: version 0x%08x caps 0x%08x\n", rd(cp_hw, 0), rd(cp_hw, 4));
++		ok = cp_boot();
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	printf("LV CPP: %s in %llu us\n", ok ? "firmware running" : "NOT started", ns / 1000);
++	if (!ok) {
++		cp_power_off();
++		cp_bad = true;                          /* not again this boot */
++		return false;
++	}
++	cp_up = true;
++	return true;
++}
++
++static void
++cp_off(void)
++{
++	if (!cp_up) {
++		return;
++	}
++	wr(cp_mc, 0x00c, 0);
++	wr(cp_hw, 0x00c, 0);
++	wr(cp_hw, 0x014, 0xfffff);
++	wr(cp_hw, 0x16c, 1);                            /* its bus transfers stop */
++	delay(1000);
++	wr(cp_hw, 0x008, 0x3df77);
++	delay(1000);
++	wr(cp_mc, 0x030, 0);
++	cp_power_off();
++	cp_up = false;
++	printf("LV CPP: off\n");
++}
++
++static uint32_t cp_frames, cp_odd, cp_fails, cp_us;
++
++/* a message (id: its command, w: from CP_CMD to the trailer) and the answer `want`; false: refused or none */
++static bool
++cp_message(uint32_t id, const uint32_t *w, uint32_t n, uint32_t want, uint32_t ms)
++{
++	uint32_t v = 0;
++	for (int i = 0; i < 32 && (rd(cp_mc, 0x14) & 2); i++) {
++		(void)rd(cp_mc, 0x10);                  /* (an answer nobody read) */
++	}
++	wr(cp_mc, 0x008, 0xffffffffu);
++	if (!cp_rx_empty()) {
++		return false;
++	}
++	wr(cp_mc, 0x18, id);
++	for (uint32_t i = 0; i < n; i++) {
++		if ((i & 511) == 511 && !cp_rx_empty()) {
++			return false;
++		}
++		wr(cp_mc, 0x18, w[i]);
++	}
++	for (int k = 0; k < 4; k++) {
++		uint32_t len = 0, st = 0;
++		if (!cp_word(&v, ms) || v != CP_CMD || !cp_word(&len, 5) || len == 0 || len > 16) {
++			printf("LV CPP: no answer (0x%08x %u; IRQ 0x%08x, core 0x%08x)\n", v, len, rd(cp_mc, 0x004), rd(cp_hw, 0x010));
++			return false;
++		}
++		for (uint32_t i = 0; i < len; i++) {
++			if (!cp_word(&v, 5)) {
++				return false;
++			}
++			st = i == 0 ? v : st;
++		}
++		if (!cp_word(&v, 5) || v != CP_TRAILER) {
++			printf("LV CPP: the answer does not end (0x%08x)\n", v);
++			return false;
++		}
++		if (st == want) {
++			return true;
++		}
++		if (st != 9) {
++			printf("LV CPP: answer %u\n", st);
++			return false;
++		}
++		cp_odd++;                               /* 9: a word it did not know; the frame's own answer follows */
++	}
++	return false;
++}
++
++/* the noise reduction's words of a plane: the width (1/16 levels) at the finest scale, weight 0..16 */
++static void
++cp_nr(uint32_t *w, uint32_t width, uint32_t weight)
++{
++	static const uint8_t part[4] = { 16, 10, 6, 4 };        /* /16: the noise's share at the coarser scales */
++	for (unsigned k = 0; k < 4; k++) {
++		uint32_t d = width * part[k] / 16;
++		w[11 + k] = 16u << 24 | 65536u / (d < 2 ? 2 : d);
++	}
++	for (unsigned k = 0; k < 6; k++) {
++		w[15 + k] = (3 * width * part[k < 3 ? k : 3] / 16) << 8 | weight;
++	}
++	w[21] = 0x00ff0000;
++	w[22] = 0x300;
++	w[23] = 0x580;
++	w[24] = 0x880;
++}
++
++/* [0..n) stripes of a plane pw wide: at most 360, whole eights */
++static uint32_t
++cp_stripe_w(uint32_t pw)
++{
++	uint32_t n = (pw + 359) / 360;
++	return ((pw + n - 1) / n + 7) & ~7u;
++}
++
++#define CP_STRIPES      12
++static uint32_t cp_msg[790 + 63 * CP_STRIPES + 1];
++
++/* the message of a frame; pl: in y, in c, out y, out c (physical), st: the strides in, out. Its length, 0: not possible */
++static uint32_t
++cp_packet(const uint64_t pl[4], const uint32_t st[2], uint32_t W, uint32_t H, uint32_t wy, uint32_t wc, uint32_t ky, uint32_t kc)
++{
++	uint32_t *m = cp_msg, n = 0, cnt[2] = { 0, 0 };
++	bzero(m, sizeof(cp_msg));
++	cp_nr(m + 395, wy, ky);
++	cp_nr(m + 475, wc, kc);
++	cp_nr(m + 555, wc, kc);
++	for (uint32_t p = 0; p < 2; p++) {
++		const uint32_t pw = W >> p, h = H >> p, sw0 = cp_stripe_w(pw), bpp = 1 + p;
++		const uint32_t ex = p ? 0 : 4, pad = 22 + ex;           /* the filter's reach; luma: 4 more for the scaler */
++		uint32_t *q = m + 715 + 25 * p;
++		q[0] = p ? 0x423 : 0x43b;
++		q[1] = 0x110c;
++		q[2] = q[4] = 0x200000;
++		q[5] = (h / 2) << 16 | (pw / 2);
++		for (uint32_t x = 0; x < pw; x += sw0) {
++			if (n == CP_STRIPES) {
++				return 0;
++			}
++			uint32_t *s = m + 790 + 63 * n++;
++			const uint32_t sw = MIN(sw0, pw - x), x0 = x > pad ? x - pad : 0, x1 = MIN(pw, x + sw + pad);
++			const uint32_t l = x - x0, fw = x1 - x0, inner = x != 0 ? ex : 0, yr = (h - 1) << 16;
++			cnt[p]++;
++			s[0] = 2 * sw - 1;
++			s[1] = 1u << 16 | (sw - 1);
++			s[2] = s[4] = 1;
++			s[7] = 2 * sw + 1;
++			s[8] = p ? 0x7000f : 0x7001f;
++			s[9] = p ? sw << 20 | 0x7f : 0x0b0000ff;
++			s[10] = s[29] = h / 2 - 1;
++			s[11] = (uint32_t)pl[p] + x0 * bpp;
++			s[12] = s[14] = yr | (fw - 1);
++			s[13] = st[0];
++			s[18] = s[20] = s[38] = s[54] = 0xffffffffu;
++			s[23] = s[24] = s[25] = s[26] = (uint32_t)pl[2 + p] + x * bpp;
++			s[27] = h << 16 | (sw * bpp);
++			s[28] = st[1];
++			s[30] = sw * bpp;
++			s[31] = 2;
++			s[33] = 0x7001f;
++			s[34] = 0x00ff00ff;
++			s[47] = s[49] = (fw - 1) << 16;                 /* read and filtered */
++			s[48] = s[50] = s[52] = s[58] = s[62] = yr;
++			s[51] = (MIN(l + sw + ex, fw) - 1) << 16 | (l - inner);
++			s[55] = yr | (sw - 1);
++			s[57] = (l + sw - 1) << 16 | l;
++			s[59] = x != 0 ? x0 : 0;
++			s[60] = x != 0 ? x0 + inner : 0;
++			s[61] = (inner + sw - 1) << 16 | inner;
++		}
++	}
++	m[0] = CP_CMD;
++	m[1] = 788 + 63 * n;
++	m[2] = 6;
++	m[5] = 2;
++	m[9] = cnt[1] << 10 | cnt[0];
++	m[790 + 63 * n] = CP_TRAILER;
++	return 791 + 63 * n;
++}
++
++static uint32_t
++cp_sqrt(uint32_t v)
++{
++	uint32_t r = 0;
++	for (uint32_t b = 1u << 15; b != 0; b >>= 1) {
++		if ((uint64_t)(r + b) * (r + b) <= v) {
++			r += b;
++		}
++	}
++	return r;
++}
++
++static uint32_t cp_want = 1, cp_y = 12, cp_c = 20, cp_wy = 16, cp_wc = 16;
++
++uint32_t lv_cam_cpp_enabled(void);
++uint32_t
++lv_cam_cpp_enabled(void)
++{
++	static bool parsed;
++	if (!parsed) {
++		parsed = true;
++		(void)PE_parse_boot_argn("lv_cpp", &cp_want, sizeof(cp_want));
++		(void)PE_parse_boot_argn("lv_cpp_y", &cp_y, sizeof(cp_y));
++		(void)PE_parse_boot_argn("lv_cpp_c", &cp_c, sizeof(cp_c));
++		(void)PE_parse_boot_argn("lv_cpp_wy", &cp_wy, sizeof(cp_wy));
++		(void)PE_parse_boot_argn("lv_cpp_wc", &cp_wc, sizeof(cp_wc));
++		cp_wy = MIN(cp_wy, 16);
++		cp_wc = MIN(cp_wc, 16);
++	}
++	return cp_want != 0 && !cp_bad;
++}
++
++/* a W x H picture (pl, st: see cp_packet) through the noise reduction, dg: the digital gain in it (256: none) */
++bool lv_cam_cpp_run(const uint64_t pl[4], const uint32_t st[2], uint32_t W, uint32_t H, uint32_t dg);
++bool
++lv_cam_cpp_run(const uint64_t pl[4], const uint32_t st[2], uint32_t W, uint32_t H, uint32_t dg)
++{
++	if (!lv_cam_cpp_enabled() || (W & 15) != 0 || (H & 3) != 0 || W < 320 || W > 2560 || H < 64 || H > 2160) {
++		return false;
++	}
++	for (unsigned i = 0; i < 4; i++) {
++		if (pl[i] == 0 || pl[i] + (uint64_t)st[i / 2] * H > 0xC0000000ull) {
++			return false;
++		}
++	}
++	bool ok = false;
++	cp_take();
++	if (cam_live_up && cp_on()) {
++		const uint32_t g = cp_sqrt((uint32_t)MIN((uint64_t)cam_live_want_gain * dg / 0x20, 1u << 20));       /* 16: 1x */
++		const uint32_t wy = MAX(MIN(cp_y * g / 16, 400), 1), wc = MAX(MIN(cp_c * g / 16, 800), 1);
++		const uint32_t n = cp_packet(pl, st, W, H, wy, wc, cp_wy, cp_wc);
++		uint64_t t0 = mach_absolute_time(), ns;
++		if (n != 0) {
++			ok = cp_message(6, cp_msg, n, 2, 100);
++			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++			cp_us = (uint32_t)(ns / 1000);
++			if (ok) {
++				if (cp_frames++ % 300 == 0) {
++					printf("LV CPP: frame %u: %ux%u in %u us, widths %u %u (gain %u/16), odd answers %u, failures %u\n",
++					    cp_frames, W, H, cp_us, wy, wc, g * g / 16, cp_odd, cp_fails);
++				}
++			} else {
++				printf("LV CPP: frame %u (%ux%u) failed after %u us\n", cp_frames, W, H, cp_us);
++				cp_off();                       /* the next frame starts it anew */
++				cp_bad = ++cp_fails >= 5;
++			}
++		}
++	}
++	cp_give();
++	return ok;
++}
++
+ /*
+  * lavender (mk_jpeghw.py): the JPEG encoder block. One encode at a time (LavenderJpeg.cpp holds its lock).
+  * y/c: physical plane addresses (the Venus bank's 1:1 part, below 3 GB), ylen/clen their bytes; q: 128 16-bit
+diff --git a/iokit/Kernel/arm/LavenderIsp.cpp b/iokit/Kernel/arm/LavenderIsp.cpp
+index ff7e2c6..7e6bb79 100644
+--- a/iokit/Kernel/arm/LavenderIsp.cpp
++++ b/iokit/Kernel/arm/LavenderIsp.cpp
+@@ -868,6 +868,12 @@ extern "C" uint32_t lv_cam_vfe_enabled(void);
+ extern "C" void lv_cam_vfe_want(uint32_t w, uint32_t h, uint32_t x, uint32_t y, uint32_t cw, uint32_t ch, uint32_t full);
+ extern "C" void lv_cam_vfe_colour(const int32_t m[9], uint32_t wr, uint32_t wb, uint32_t dg);
+ extern "C" int lv_cam_vfe_frame(uint64_t *pa, uint32_t *w, uint32_t *h, uint32_t *seq);
++extern "C" uint32_t lv_cam_cpp_enabled(void);         /* lavender (mk_cpp.py): the camera post processor */
++extern "C" bool lv_cam_cpp_run(const uint64_t pl[4], const uint32_t st[2], uint32_t W, uint32_t H, uint32_t dg);
++extern "C" uint64_t topaz_gpu_pool_alloc(uint64_t size, void **va);
++extern "C" void *topaz_gpu_pool_cached(uint64_t pa);
++static SweetSurface *s_cpp_dst;         /* the surface being filled */
++static uint32_t s_cpp_frames;
+ extern "C" bool lv_neon_fit(const uint8_t *sy, const uint8_t *sc, uint8_t *dy, uint8_t *dc, const uint32_t g[8]);
+ static uint32_t s_vfe_frames, s_vfe_neon;
+ static uint32_t s_vfe_video = 1;        /* lv_vfe_video=0: video range ('420v') by NEON */
+@@ -938,17 +944,53 @@ isp_vfe_fill(const uint8_t *raw, uint32_t rw, uint32_t rh, uint32_t rs, uint32_t
+ 		return false;
+ 	}
+ 	const uint8_t *const srcc = src + (uint64_t)fw * fh;
+-	sweet_dcache_flush((vm_offset_t)src, fw * fh * 3 / 2);
+ 	const bool rot = front && s_front_rot != 0;
+-	for (int k = 0; k < (s_job.va2 != NULL ? 2 : 1); k++) {
++	/* lavender (mk_cpp.py): the noise reduction, straight into the surface, or into a buffer when the picture is still
++	 * to be turned, enlarged or wanted twice. Without it the frame as it is */
++	const uint8_t *py = src, *pc = srcc;
++	bool direct = false;
++	if (lv_cam_cpp_enabled()) {
++		SweetSurface *const d = s_cpp_dst;
++		direct = !grow && !rot && s_job.va2 == NULL && d != NULL && d->gpuPool && d->scanoutPhys != 0;
++		if (direct) {
++			const uint64_t pl[4] = { pa, pa + (uint64_t)fw * fh, d->scanoutPhys + yp->offset, d->scanoutPhys + cp->offset };
++			const uint32_t st[2] = { fw, yp->bytesPerRow };
++			direct = cp->bytesPerRow == yp->bytesPerRow;
++			if (direct) {                   /* no line of it in the caches, else it would land on the new picture */
++				sweet_dcache_flush((vm_offset_t)(va + yp->offset), yp->bytesPerRow * H);
++				sweet_dcache_flush((vm_offset_t)(va + cp->offset), cp->bytesPerRow * H / 2);
++				direct = lv_cam_cpp_run(pl, st, sw, sh, s_cam_dg);
++			}
++		} else {
++			static uint64_t bpa;
++			static const uint8_t *bva;
++			if (bpa == 0) {
++				void *v = NULL;
++				bpa = topaz_gpu_pool_alloc(2048u * 1536u * 3u / 2u, &v);
++				bva = bpa != 0 ? (const uint8_t *)topaz_gpu_pool_cached(bpa) : NULL;
++				bpa = bva != NULL ? bpa : 1;
++			}
++			const uint64_t pl[4] = { pa, pa + (uint64_t)fw * fh, bpa, bpa + (uint64_t)sw * sh };
++			const uint32_t st[2] = { fw, sw };
++			if (bva != NULL && lv_cam_cpp_run(pl, st, sw, sh, s_cam_dg)) {
++				py = bva;
++				pc = bva + (uint64_t)sw * sh;
++				sweet_dcache_flush((vm_offset_t)py, sw * sh * 3 / 2);
++				s_cpp_frames++;
++			}
++		}
++		s_cpp_frames += direct ? 1 : 0;
++	}
++	sweet_dcache_flush((vm_offset_t)src, direct || py != src ? fw * fh : fw * fh * 3 / 2);
++	for (int k = 0; !direct && k < (s_job.va2 != NULL ? 2 : 1); k++) {
+ 		uint8_t *dva = k ? s_job.va2 : va;
+ 		const struct sweet_surface_plane *dy = k ? s_job.yp2 : yp, *dc = k ? s_job.cp2 : cp;
+ 		if (!grow) {
+-			isp_vfe_copy(dva, dy, dc, src, srcc, W, H, rot);
++			isp_vfe_copy(dva, dy, dc, py, pc, W, H, rot);
+ 			continue;
+ 		}
+ 		const uint32_t g[8] = { sw, sw, sw, sh, dy->bytesPerRow, dc->bytesPerRow, W, H };
+-		if (!lv_neon_fit(src, srcc, dva + dy->offset, dva + dc->offset, g)) {
++		if (!lv_neon_fit(py, pc, dva + dy->offset, dva + dc->offset, g)) {
+ 			return false;
+ 		}
+ 	}
+@@ -1425,6 +1467,7 @@ isp_fill_camera(SweetSurface *s)
+ 		    s_isp_nr);
+ 	}
+ 	/* lavender (mk_vfepix.py): the hardware ISP's picture when it has one of this size */
++	s_cpp_dst = s;                          /* (mk_cpp.py) */
+ 	const bool hw = isp_vfe_fill(raw, rw, rh, rs, W, H, rx0, ry0, rwu, rhu, front != 0, full, va, yp, cp);
+ 	uint32_t workers = hw ? 0 : s_band_threads;
+ 	if (workers != 0) {
+@@ -1517,7 +1560,8 @@ isp_fill_camera(SweetSurface *s)
+ 		const uint8_t *cm = va + cp->offset + (uint64_t)(H / 4) * cp->bytesPerRow + (W / 2 & ~1u);
+ 		LOG("camera bands: %u %u %u %u %u us", s_band_us[0], s_band_us[1], s_band_us[2], s_band_us[3],
+ 		    s_band_us[4]);          /* (mk_ispwait.py) */
+-		LOG("camera frame %u: hardware ISP %u frames, NEON %u", n, s_vfe_frames, s_vfe_neon);     /* (mk_vfepix.py) */
++		LOG("camera frame %u: hardware ISP %u frames, NEON %u, through the CPP %u", n, s_vfe_frames, s_vfe_neon,
++		    s_cpp_frames);     /* (mk_vfepix.py) */
+ 		LOG("camera frame %u: raw %u (%ux%u) -> %ux%u %s in %llu us (%u bands%s), luma %llu, linear %u/16; raw mid %02x %02x %02x "
+ 		    "%02x %02x, digital gain %u/256, out mid Y %u Cb %u Cr %u (planes %ux%u bpr %u, %ux%u bpr %u)", n, seq, rw, rh, W, H,
+ 		    full ? "420f" : "420v", ns / 1000, s_job.bands, s_job.neon ? ", NEON" : "", ysum / ((uint64_t)W * H), s_cam_lin16, mid[0], mid[1], mid[2],
+-- 
+2.53.0
+

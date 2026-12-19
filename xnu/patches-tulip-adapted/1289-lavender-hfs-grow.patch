@@ -44,7 +44,7 @@ index 557430b..3d2ea1f 100644
 +		}
 +		uint64_t dev = (uint64_t)ss * sc;
 +		uint64_t cur = (uint64_t)hfsmp->totalBlocks * hfsmp->blockSize;
-+		uint64_t want = dev - dev % 4096;
++		uint64_t want = dev > (16ull << 20) ? (dev - (16ull << 20)) & ~4095ull : 0; /* keep 16 MiB for kmsg */
 +		want -= want % hfsmp->blockSize;
 +		printf("LV HFS grow: %s %llu MiB, %u of %u blocks free (block %u); device %llu MiB\n", hfsmp->vcbVN,
 +		    cur >> 20, hfsmp->freeBlocks, hfsmp->totalBlocks, hfsmp->blockSize, dev >> 20);

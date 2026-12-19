@@ -1,0 +1,49 @@
+From 2364c20f1c356eb7b15da343bd5b303b43a7a703 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Fri, 18 Dec 2026 00:24:05 +0000
+Subject: [PATCH] lavender: NEON JPEG and ISP loops with tables and counts in
+ registers
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ iokit/Kernel/arm/LavenderJpegNeon.h | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+ mode change 100644 => 100755 iokit/Kernel/arm/LavenderJpegNeon.h
+
+diff --git a/iokit/Kernel/arm/LavenderJpegNeon.h b/iokit/Kernel/arm/LavenderJpegNeon.h
+old mode 100644
+new mode 100755
+index 68beeb2..3859116
+--- a/iokit/Kernel/arm/LavenderJpegNeon.h
++++ b/iokit/Kernel/arm/LavenderJpegNeon.h
+@@ -190,6 +190,9 @@ jpgn_block(struct jpgn_bw *bw, const uint16x8_t *mag, const int16x8_t *neg, cons
+ 	*pred = dc;
+ 	const uint32_t ad = (uint32_t)(diff < 0 ? -diff : diff), dn = ad ? 32 - (uint32_t)__builtin_clz(ad) : 0;
+ 	jpgn_put(&b, ((uint32_t)t->dcc[dn] << dn) | ((uint32_t)(diff < 0 ? diff - 1 : diff) & ((1u << dn) - 1)), t->dcs[dn] + dn);
++	/* (the tables in registers: the bytes jpgn_put writes could be them, as far as the compiler knows) */
++	const uint16_t *const acc = t->acc;
++	const uint8_t *const acs = t->acs;
+ 	uint32_t last = 0;
+ 	while (m != 0) {
+ 		const uint32_t k = (uint32_t)__builtin_ctzll(m);
+@@ -197,14 +200,14 @@ jpgn_block(struct jpgn_bw *bw, const uint16x8_t *mag, const int16x8_t *neg, cons
+ 		m &= m - 1;
+ 		last = k;
+ 		while (run > 15) {
+-			jpgn_put(&b, t->acc[0xf0], t->acs[0xf0]);
++			jpgn_put(&b, acc[0xf0], acs[0xf0]);
+ 			run -= 16;
+ 		}
+ 		const uint32_t sz = nb[k], sym = (run << 4) | sz;
+-		jpgn_put(&b, ((uint32_t)t->acc[sym] << sz) | val[k], t->acs[sym] + sz);
++		jpgn_put(&b, ((uint32_t)acc[sym] << sz) | val[k], acs[sym] + sz);
+ 	}
+ 	if (last != 63) {
+-		jpgn_put(&b, t->acc[0], t->acs[0]);
++		jpgn_put(&b, acc[0], acs[0]);
+ 	}
+ 	*bw = b;
+ }
+-- 
+2.53.0
+
