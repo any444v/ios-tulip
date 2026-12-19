@@ -27,7 +27,7 @@ def device(wait):
     import usb.util
     t = time.time()
     while time.time() - t < wait:
-        d = usb.core.find(idVendor=0x1209, idProduct=0x0005)
+        d = usb.core.find(idVendor=0x1209, idProduct=0x0005) or usb.core.find(idVendor=0x1209, idProduct=0x0006)
         if d:
             usb.util.claim_interface(d, 0)
             return d

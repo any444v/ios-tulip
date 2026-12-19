@@ -15,6 +15,7 @@ import usb.core
 import usb.util
 
 VID, PID = 0x1209, 0x0005
+PID_MUX = 0x0006            # lv_usb_mux=1: the same log interface (0) plus the multiplexer (1, tools/lvmux_linux.py)
 EP_IN, EP_OUT = 0x81, 0x01
 SHOT_HEADER = re.compile(rb"\n@@LVSHOT (\d+) (\d+) (\d+) (\d+)@@\n")
 
@@ -39,11 +40,11 @@ def save_png(path, raw, width, height, stride):
 def open_device(wait):
     end = time.time() + wait
     while True:
-        dev = usb.core.find(idVendor=VID, idProduct=PID)
+        dev = usb.core.find(idVendor=VID, idProduct=PID) or usb.core.find(idVendor=VID, idProduct=PID_MUX)
         if dev is not None:
             break
         if time.time() > end:
-            sys.exit("no 1209:0005 device")
+            sys.exit("no 1209:0005 (or 0006) device")
         time.sleep(0.5)
     # No set_configuration(): it resets the phone's endpoints and the next command is lost.
     usb.util.claim_interface(dev, 0)

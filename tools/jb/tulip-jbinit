@@ -1,0 +1,39 @@
+#!/var/jb/bin/sh
+# tulip: what a jailbreak's loader does at boot, for the Procursus rootless bootstrap in /var/jb.
+# Started once by launchd (job com.tulip.jbinit in /System/Library/xpc/launchd.plist).
+mkdir -p /var/jb/var/log 2>/dev/null
+exec >>/var/jb/var/log/tulip-jbinit.log 2>&1
+export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin
+echo "== $(date) tulip-jbinit, uid $(id -u)"
+if [ -f /var/jb/prep_bootstrap.sh ]; then
+	NO_PASSWORD_PROMPT=1 /var/jb/bin/sh /var/jb/prep_bootstrap.sh
+	echo "prep_bootstrap: $?"
+fi
+for f in /var/jb/Library/LaunchDaemons/*.plist; do
+	[ -f "$f" ] || continue
+	launchctl bootstrap system "$f"
+	echo "launchctl bootstrap $f: $?"
+done
+if [ -f /var/jb/.tulip_uicache ]; then
+	uicache -a
+	echo "uicache -a: $?"
+	rm -f /var/jb/.tulip_uicache
+fi
+# TrollStore's apps live in /var/containers and are known to LaunchServices only: its database is built
+# again at boot here, so register them again once SpringBoard is up (refresh-all restarts SpringBoard).
+(
+	sleep 45
+	for ts in /var/containers/Bundle/Application/*/TrollStore.app; do
+		[ -x "$ts/trollstorehelper" ] || continue
+		"$ts/trollstorehelper" refresh-all >/dev/null 2>&1
+		echo "$(date) trollstorehelper refresh-all: $?"
+		break
+	done
+	# refresh-all builds the database again without the apps of /var/jb: put them back
+	sleep 20
+	for a in /var/jb/Applications/*.app; do
+		uicache -p "$a"
+		echo "$(date) uicache -p $a: $?"
+	done
+) &
+echo "== done"
