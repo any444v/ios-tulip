@@ -1,0 +1,87 @@
+tulip 2017: lv_wpclass, collection wallpapers for the 414w-896h@2x screen class
+
+iOS here draws 828 x 1792 at 2x. The iOS 16 root has the collection wallpapers only for
+375w-812h@3x, 393w-852h@3x and 430w-932h@3x, so CollectionsPoster found no compatible
+wallpaper and drew a black synthesized one (lock screen and switcher card black). The
+375w-812h@3x Wallpaper.plist files (same shape) get the class 414w-896h@2x~iphone at boot;
+the originals are kept as .lv-orig, lv_wpclass=0 puts them back.
+
+--- a/bsd/dev/topaz_fw.c
++++ b/bsd/dev/topaz_fw.c
+@@ -450,10 +450,76 @@
+ 	}
+ }
+ 
++/*
++ * tulip 2017: lv_wpclass (default 1). WallpaperKit takes a collection wallpaper only when its Wallpaper.plist
++ * names the device's logical screen class. iOS here draws 828 x 1792 at 2x, "414w-896h@2x~iphone", and this root
++ * (an iOS 16 build for other phones) has the wallpapers for 375w-812h@3x, 393w-852h@3x and 430w-932h@3x only, so
++ * CollectionsPoster said "No compatible wallpaper found on disk" and drew a synthesized black one: the lock screen
++ * and the switcher's Collections card were black. 375 x 812 has the same shape as 414 x 896 (0.462): its
++ * Wallpaper.plist files are told the class is 414w-896h@2x~iphone (a string of the same length in the binary
++ * plist). The original is kept once as <path>.lv-orig; lv_wpclass=0 puts it back.
++ */
++static void
++tulip_wpclass_install(void)
++{
++	static const char *const wp[] = {
++		"iOS_16~iphone.wallpaperCollection/Wallpapers/7400.WWDC_2022",
++		"Clownfish~iphone.wallpaperCollection/Wallpapers/7420.Clownfish",
++		"Stripe.wallpaperCollection/Wallpapers/7365.Green",
++		"Stripe.wallpaperCollection/Wallpapers/7370.Yellow",
++		"Stripe.wallpaperCollection/Wallpapers/7375.Orange",
++		"Stripe.wallpaperCollection/Wallpapers/7380.Red",
++		"Stripe.wallpaperCollection/Wallpapers/7385.Purple",
++		"Stripe.wallpaperCollection/Wallpapers/7390.Blue",
++		"Stripe.wallpaperCollection/Wallpapers/7395.Black",
++	};
++	static const char from[] = "375w-812h@3x~iphone", to[] = "414w-896h@2x~iphone";
++	_Static_assert(sizeof(from) == sizeof(to), "same length");
++	const size_t n = sizeof(from) - 1;
++	uint32_t on = 1;
++	int changed = 0, kept = 0, back = 0;
++	char path[200], orig[216];
++
++	PE_parse_boot_argn("lv_wpclass", &on, sizeof(on));
++	for (unsigned i = 0; i < sizeof(wp) / sizeof(wp[0]); i++) {
++		snprintf(path, sizeof(path), "/Library/Wallpaper/Collections/%s-%s.wallpaper/Wallpaper.plist", wp[i], from);
++		snprintf(orig, sizeof(orig), "%s.lv-orig", path);
++		if (!on) {
++			if (lv_exists(orig)) {
++				back += lv_copy(orig, path) == 0;
++			}
++			continue;
++		}
++		void *data = NULL;
++		size_t size = 0;
++		if (topaz_fw_read(path, &data, &size) != 0) {
++			continue;
++		}
++		char *t = (char *)data;
++		bool found = false;
++		for (size_t j = 0; j + n <= size; j++) {
++			if (memcmp(t + j, from, n) == 0) {
++				memcpy(t + j, to, n);
++				found = true;
++			}
++		}
++		if (found) {
++			if (!lv_exists(orig)) {
++				kept += lv_copy(path, orig) == 0;
++			}
++			changed += lv_write(path, (const uint8_t *)data, size) == 0;
++		}
++		topaz_fw_free(data, size);
++	}
++	printf("LVINSTALL tulip lv_wpclass=%u: %d wallpapers now %s (%d originals kept), %d put back\n",
++	    on, changed, to, kept, back);
++}
++
+ void
+ lavender_userland_install(void)
+ {
+ 	lv_bbfw_install();
++	tulip_wpclass_install();
+ 	static const char *const libs[] = { "libOSMesa.8.dylib", "libtopaz-gl.dylib", "libtopaz-inject.dylib" };
+ 	const char *real = "/usr/sbin/backboardd", *bbd = "/usr/libexec/backboardd";
+ 	uint32_t un = 0, size = 0;

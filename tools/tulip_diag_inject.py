@@ -104,4 +104,5 @@ assert "lv_push_lazy" in Path("iokit/Kernel/arm/RedwoodGPU.cpp").read_text(), "2
 assert "VINCEAKS" in Path("iokit/Kernel/arm/SweetKeyStore.cpp").read_text(), "2013 AKS unwrap missing!"
 assert "tulip_lsreset(ctx, path, segflg);" in Path("bsd/vfs/vfs_syscalls.c").read_text(), "2015 lv_lsreset missing!"
 assert "tulip_noexec(imgp)" in Path("bsd/kern/kern_exec.c").read_text(), "2016 lv_noexec missing!"
-print("[+] PATCH CHECK OK: 2010-2016 (dual boot)")
+assert "tulip_wpclass_install();" in Path("bsd/dev/topaz_fw.c").read_text(), "2017 lv_wpclass missing!"
+print("[+] PATCH CHECK OK: 2010-2017 (dual boot)")
