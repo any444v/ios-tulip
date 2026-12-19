@@ -6,8 +6,8 @@ Sileo and TrollStore reaches the phone. PC side: tools/lvmux_linux.py. lv_fs=0 t
 
 diff -ruN a/bsd/dev/sweet_mux.c b/bsd/dev/sweet_mux.c
 --- a/bsd/dev/sweet_mux.c	2026-12-19 18:35:20.918562961 +0500
-+++ b/bsd/dev/sweet_mux.c	2026-12-19 18:39:31.112384136 +0500
-@@ -13,6 +13,21 @@
++++ b/bsd/dev/sweet_mux.c	2026-12-19 18:40:35.987041999 +0500
+@@ -13,6 +13,22 @@
   * Every connection has a 64 KiB buffer for what the host sent and the socket has not taken yet; the
   * window we tell the host is the room in it. Towards the host a connection stops reading its socket
   * while the host has not acknowledged 128 KiB (the window usbmuxd announces).
@@ -18,7 +18,8 @@ diff -ruN a/bsd/dev/sweet_mux.c b/bsd/dev/sweet_mux.c
 + *   u32 op, u32 mode, u32 uid, u32 gid, u32 path length, u32 data length; the path (absolute, no NUL);
 + *   then the data (for op 1 the file's bytes, streamed; for op 3 and 5 at most 1023 bytes).
 + *   1 WRITE: replace the file (a symlink or file there is removed first), then chown, chmod
-+ *   2 MKDIR: create it if missing, then chown, chmod
++ *   2 MKDIR: create it if missing, then chown, chmod (a directory already there, also through a symlink,
++ *     is left as it is)
 + *   3 SYMLINK: data = the target; a file or symlink already there is removed first; then lchown
 + *   4 READ: the answer's length is the file's size, the bytes follow the answer
 + *   5 RENAME: data = the new path
@@ -29,7 +30,7 @@ diff -ruN a/bsd/dev/sweet_mux.c b/bsd/dev/sweet_mux.c
   */
  #if defined(ARM64_BOARD_CONFIG_SWEET)
  #include <sys/param.h>
-@@ -27,6 +42,12 @@
+@@ -27,6 +43,12 @@
  #include <kern/clock.h>
  #include <kern/kalloc.h>
  #include <pexpert/pexpert.h>
@@ -42,7 +43,7 @@ diff -ruN a/bsd/dev/sweet_mux.c b/bsd/dev/sweet_mux.c
  
  extern void thread_set_thread_name(struct thread *th, const char *name);
  extern void sweet_usb_kick(void);               /* bsd/dev/sweet_usb.c */
-@@ -46,6 +67,9 @@
+@@ -46,6 +68,9 @@
  #define MUX_INBUF       0x10000u        /* per connection: from the host, not yet in the socket */
  #define MUX_CHUNK       8000u           /* data in one packet to the host */
  #define MUX_ECHO_PORT   7
@@ -52,7 +53,7 @@ diff -ruN a/bsd/dev/sweet_mux.c b/bsd/dev/sweet_mux.c
  #define MUX_F_SYN       0x02
  #define MUX_F_RST       0x04
  #define MUX_F_ACK       0x10
-@@ -64,6 +88,14 @@
+@@ -64,6 +89,14 @@
  	uint32_t  in_len, in_off;
  	int       carry;                /* a byte held back so that no packet is a multiple of 512 long */
  	bool      echo;                 /* port 7: answered here, every byte goes back (a test of the cable path) */
@@ -67,7 +68,7 @@ diff -ruN a/bsd/dev/sweet_mux.c b/bsd/dev/sweet_mux.c
  	bool      ack_owed;
  	uint64_t  t0, to_dev, to_host;
  };
-@@ -289,6 +321,13 @@
+@@ -289,6 +322,13 @@
  	if (c->in != NULL) {
  		kfree_data(c->in, MUX_INBUF);
  	}
@@ -81,7 +82,7 @@ diff -ruN a/bsd/dev/sweet_mux.c b/bsd/dev/sweet_mux.c
  	if (mux_said < 200) {
  		mux_said++;
  		printf("LV MUX: port %u (host %u) closed, %s: %llu bytes to the phone, %llu to the host, %llu ms\n", c->dport,
-@@ -340,6 +379,17 @@
+@@ -340,6 +380,17 @@
  	c->carry = -1;
  	c->t0 = mach_absolute_time();
  	c->in = kalloc_data(MUX_INBUF, Z_WAITOK);
@@ -99,7 +100,7 @@ diff -ruN a/bsd/dev/sweet_mux.c b/bsd/dev/sweet_mux.c
  	if (dport == MUX_ECHO_PORT && c->in != NULL) {
  		c->echo = true;
  		c->state = 2;
-@@ -451,6 +501,305 @@
+@@ -451,6 +502,310 @@
  	}
  }
  
@@ -219,14 +220,19 @@ diff -ruN a/bsd/dev/sweet_mux.c b/bsd/dev/sweet_mux.c
 +		c->fs_left = dlen;
 +		c->fs_off = 0;
 +		return true;
-+	case 2:                 /* MKDIR */
-+		if (mux_fs_kind(path) != VDIR) {
-+			err = sweet_mkdir(path, (int)(c->fs_mode & 0777));
++	case 2: {               /* MKDIR: owner and mode only for a directory made here; one already there stays as it is */
++		vnode_t vp = NULLVP;
++		if (vnode_lookup(path, 0, &vp, ctx) == 0) {        /* follows symlinks: /var is one */
++			err = vnode_vtype(vp) == VDIR ? 0 : ENOTDIR;
++			vnode_put(vp);
++			break;
 +		}
++		err = sweet_mkdir(path, (int)(c->fs_mode & 0777));
 +		if (err == 0) {
 +			err = mux_fs_owner(path, c->fs_uid, c->fs_gid, c->fs_mode, true);
 +		}
 +		break;
++	}
 +	case 3:                 /* SYMLINK */
 +		err = mux_fs_remove(path);
 +		if (err == 0) {
@@ -405,7 +411,7 @@ diff -ruN a/bsd/dev/sweet_mux.c b/bsd/dev/sweet_mux.c
  /* true when something moved */
  static bool
  mux_service(struct mux_conn *c, uint8_t *buf)
-@@ -476,6 +825,9 @@
+@@ -476,6 +831,9 @@
  	if (c->state != 2) {
  		return false;
  	}
