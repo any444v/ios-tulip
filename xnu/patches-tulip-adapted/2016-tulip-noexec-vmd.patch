@@ -1,0 +1,63 @@
+tulip 2016: lv_noexec, programs that may not start; default vmd
+
+VisualVoicemail's vmd keeps 75-99 % of a core busy in Espresso (a neural network model on
+the CPU) all the time the phone is on, so the phone stays warm when idle. There is no visual
+voicemail here. lv_noexec=none lets it run again.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6361,6 +6361,38 @@
+ }
+ 
+ /*
++ * tulip 2016: lv_noexec=NAME[,NAME...] - programs (by file name) that may not start; default "vmd". VisualVoicemail's
++ * vmd runs an Espresso (neural network) model on the CPU without end here (75-99 % of a core all the time the phone
++ * is on, the phone warm when idle), and there is no visual voicemail on this phone. lv_noexec=none (no such program) lets it run.
++ */
++static TUNABLE_STR(tulip_noexec_names, 64, "lv_noexec", "vmd");
++
++static bool
++tulip_noexec(struct image_params *imgp)
++{
++	const char *p = tulip_noexec_names, *name;
++	size_t n;
++
++	if (*p == 0 || imgp->ip_vp == NULLVP || (name = imgp->ip_vp->v_name) == NULL) {
++		return false;
++	}
++	n = strlen(name);
++	while (*p != 0) {
++		const char *word = p;
++		while (*p != 0 && *p != ',') {
++			p++;
++		}
++		if ((size_t)(p - word) == n && strncmp(word, name, n) == 0) {
++			return true;
++		}
++		if (*p == ',') {
++			p++;
++		}
++	}
++	return false;
++}
++
++/*
+  * exec_check_permissions
+  *
+  * Description:	Verify that the file that is being attempted to be executed
+@@ -6385,6 +6417,15 @@
+ 	int error;
+ 	kauth_action_t action;
+ 
++	if (tulip_noexec(imgp)) {
++		static uint32_t tulip_noexec_said;
++
++		if (tulip_noexec_said++ < 8) {
++			printf("TULIP NOEXEC: %s may not start (lv_noexec)\n", vp->v_name);
++		}
++		return EPERM;
++	}
++
+ 	/* Only allow execution of regular files */
+ 	if (!vnode_isreg(vp)) {
+ 		return EACCES;
