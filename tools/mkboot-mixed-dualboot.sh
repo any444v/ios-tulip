@@ -5,10 +5,12 @@
 #   KERNEL=.../kernel.development.sweet UDIR=.../topaz-userland FWDIR=.../vendor-fw \
 #   STOCK=.../boot.img tools/mkboot-mixed-dualboot.sh OUT.img
 #
-# ROOT    root range, NAME@START+COUNT in 512-byte sectors (default: the pmOS gap)
+# ROOT    root range, NAME@START+COUNT in 512-byte sectors (default: the pmOS gap, 16 GiB; it was
+#         pmos@999424+29360128, 14 GiB, before pmOS_root moved to 34553856)
+# The HFS root grows to the end of the range once it is read-write (lv_hfs_grow, 1289; on by default).
 # EXTRA   more boot-args
 # TRIM    boot-args to drop from the base set to make room (the line is limited to 484 bytes),
-#         e.g. TRIM="lv_usb_mux=1 lv_hfs_grow=0"
+#         e.g. TRIM="lv_usb_mux=1"
 # keepsyms=1 is not in the base set (no room next to lv_usb_mux=1); add it with EXTRA when needed.
 # lv_usb_mux=1: the USB log device also carries usbmux (tools/lvmux_linux.py: SSH, lv_fs).
 # RAMTOP  end of iOS's RAM (default 0x17e4c0000: all 4 GB; 0xfeac0000: the old layout below 4 GB)
@@ -23,11 +25,11 @@ HERE=$(cd "$(dirname "$0")/.." && pwd)
 : "${UDIR:?set UDIR=topaz-userland folder}"
 : "${FWDIR:?set FWDIR=vendor firmware folder (a512_zap.*, a530_pm4.fw, a530_pfp.fw)}"
 : "${STOCK:?set STOCK=stock boot.img}"
-ROOT=${ROOT:-pmos@999424+29360128}
+ROOT=${ROOT:-pmos@999424+33554432}
 W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT
 
-CMDLINE="debug=0xc serial=3 ufsroot=$ROOT rd=ufsroot0 ufsrw=1 rootrw=1 lv_hfs_grow=0 \
+CMDLINE="debug=0xc serial=3 ufsroot=$ROOT rd=ufsroot0 ufsrw=1 rootrw=1 \
 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1 \
 sweetfb_hz=60 cpus=8 lv_silver_lmax=96 lv_silver_dvfs=1 lv_mix_e=1 lv_mix_auto=1 lv_mix_slots=65536 \
 sweetkeys=1 sweetbl=1 modem=1 wifi=1 adsp=1 audio=1 audio_ios=1 lv_stall=8 gpu=1 lv_gpu_dvfs=1 lv_gpu_hi=430 \
