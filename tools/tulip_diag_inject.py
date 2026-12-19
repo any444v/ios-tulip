@@ -115,4 +115,5 @@ assert "tulip_symlink(const char *target" in Path("bsd/vfs/vfs_syscalls.c").read
 assert "uint64_t tulip_ram_holes[2 * TULIP_MAX_RAM_HOLES];" in Path("osfmk/arm/pmap/pmap.c").read_text(), "2002 wide RAM missing!"
 assert "tulip wide-RAM: pool lives inside" in Path("iokit/Kernel/arm/TopazAdreno.cpp").read_text(), "2003 GPU pool missing!"
 assert "lv_gpu_memacc" in Path("iokit/Kernel/arm/TopazRpm.cpp").read_text(), "2006 GPU mem_acc missing!"
-print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2018 (dual boot)")
+assert "ce_lp_probe();" in cam, "2019 camera LP vendor missing!"
+print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019 (dual boot)")

@@ -1,0 +1,133 @@
+From: tulip <tulip@localhost>
+Subject: [PATCH] tulip: camera files from the logical vendor inside super (LP metadata)
+
+An Android with dynamic partitions (LineageOS 22 on this tulip) keeps the
+ext4 vendor inside super, spread over the GPT partitions system and vendor.
+When the GPT vendor holds no ext4, the camera reads the LP metadata at
+0x3000 of system and goes through the logical vendor's linear extents.
+---
+
+diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
+index 0714158..5a43870 100644
+--- a/bsd/dev/sweet_cam.c
++++ b/bsd/dev/sweet_cam.c
+@@ -300,10 +300,118 @@ struct cam_e4 {
+ 	uint64_t gdt;
+ };
+ 
++/*
++ * tulip: an Android with dynamic partitions keeps the ext4 vendor image inside "super": the LP metadata sits
++ * at 0x3000 of the GPT partition "system" and the logical partition's extents lie on the GPT partitions
++ * "system" and "vendor". When the GPT "vendor" holds no ext4, ce_rd reads the logical "vendor" through them.
++ */
++#define CE_LP_MAX       8
++static struct {
++	uint64_t lstart, len, pstart;   /* bytes: in the logical partition, the length, on the block device */
++	char dev[36];
++} ce_lp[CE_LP_MAX];
++static int ce_lp_n = -1;                /* -1 not looked at yet, 0 the GPT "vendor" itself */
++
++static inline uint32_t le32(const uint8_t *p);
++
++static void
++ce_lp_probe(void)
++{
++	uint8_t m[2] = { 0, 0 }, h[128];
++	const char *why = "no LP metadata in system";
++
++	ce_lp_n = 0;
++	if (sweet_ufs_read_part("vendor", 1024 + 56, m, 2) == 0 && m[0] == 0x53 && m[1] == 0xef) {
++		return;
++	}
++	if (sweet_ufs_read_part("system", 0x3000, h, sizeof(h)) != 0 || le32(h) != 0x414c5030u || (h[4] | h[5] << 8) != 10) {
++		printf("LV CAM: vendor: not ext4, %s\n", why);
++		return;
++	}
++	const uint32_t hsz = le32(h + 8), tsz = le32(h + 44);
++	if (hsz < 128 || hsz > 4096 || tsz == 0 || tsz > 65536) {
++		printf("LV CAM: vendor: LP header size %u tables %u\n", hsz, tsz);
++		return;
++	}
++	uint8_t *t = kalloc_data(tsz, Z_WAITOK | Z_ZERO);
++	if (t == NULL || sweet_ufs_read_part("system", 0x3000 + hsz, t, tsz) != 0) {
++		why = "LP tables unreadable";
++		goto out;
++	}
++	{
++		const uint32_t po = le32(h + 80), pn = le32(h + 84), pe = le32(h + 88);
++		const uint32_t eo = le32(h + 92), en = le32(h + 96), ee = le32(h + 100);
++		const uint32_t bo = le32(h + 116), bn = le32(h + 120), be = le32(h + 124);
++		why = "no logical vendor";
++		if (pe < 52 || ee < 24 || be < 60 || (uint64_t)po + (uint64_t)pn * pe > tsz || (uint64_t)eo + (uint64_t)en * ee > tsz ||
++		    (uint64_t)bo + (uint64_t)bn * be > tsz) {
++			why = "LP tables out of range";
++			goto out;
++		}
++		for (uint32_t i = 0; i < pn; i++) {
++			const uint8_t *e = t + po + (uint64_t)i * pe;
++			if (strncmp((const char *)e, "vendor", 36) != 0 && strncmp((const char *)e, "vendor_a", 36) != 0) {
++				continue;
++			}
++			const uint32_t fe = le32(e + 40), ne = le32(e + 44);
++			uint64_t at = 0;
++			int n = 0;
++			why = "vendor extents not linear";
++			for (uint32_t k = 0; k < ne && fe + k < en; k++) {
++				const uint8_t *x = t + eo + (uint64_t)(fe + k) * ee;
++				const uint64_t ns = le32(x) | (uint64_t)le32(x + 4) << 32, pd = le32(x + 12) | (uint64_t)le32(x + 16) << 32;
++				const uint32_t ty = le32(x + 8), src = le32(x + 20);
++				if (ty != 0 || src >= bn || n == CE_LP_MAX) {
++					n = -1;
++					break;
++				}
++				ce_lp[n].lstart = at;
++				ce_lp[n].len = ns * 512;
++				ce_lp[n].pstart = pd * 512;
++				strlcpy(ce_lp[n].dev, (const char *)t + bo + (uint64_t)src * be + 24, sizeof(ce_lp[n].dev));
++				printf("LV CAM: vendor: LP extent %d: %llu MiB at %s+%llu MiB\n", n, ce_lp[n].len >> 20, ce_lp[n].dev,
++				    ce_lp[n].pstart >> 20);
++				at += ce_lp[n].len;
++				n++;
++			}
++			if (n > 0) {
++				ce_lp_n = n;
++				why = NULL;
++			}
++			break;
++		}
++	}
++out:
++	if (why != NULL) {
++		printf("LV CAM: vendor: not ext4, %s\n", why);
++	}
++	if (t != NULL) {
++		kfree_data(t, tsz);
++	}
++}
++
+ static bool
+ ce_rd(uint64_t off, void *dst, uint64_t len)
+ {
+-	return sweet_ufs_read_part("vendor", off, dst, len) == 0;
++	if (ce_lp_n < 0) {
++		ce_lp_probe();
++	}
++	if (ce_lp_n == 0) {
++		return sweet_ufs_read_part("vendor", off, dst, len) == 0;
++	}
++	for (int i = 0; i < ce_lp_n && len > 0; i++) {
++		if (off < ce_lp[i].lstart || off >= ce_lp[i].lstart + ce_lp[i].len) {
++			continue;
++		}
++		const uint64_t in = off - ce_lp[i].lstart, n = MIN(len, ce_lp[i].len - in);
++		if (sweet_ufs_read_part(ce_lp[i].dev, ce_lp[i].pstart + in, dst, n) != 0) {
++			return false;
++		}
++		off += n;
++		dst = (uint8_t *)dst + n;
++		len -= n;
++	}
++	return len == 0;
+ }
+ 
+ static inline uint32_t
