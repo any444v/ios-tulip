@@ -1,0 +1,168 @@
+diff --git a/iokit/Kernel/arm/LavenderMetrics.cpp b/iokit/Kernel/arm/LavenderMetrics.cpp
+index 3b6eb62..cebcc3f 100644
+--- a/iokit/Kernel/arm/LavenderMetrics.cpp
++++ b/iokit/Kernel/arm/LavenderMetrics.cpp
+@@ -304,7 +304,7 @@ silver_clamp(uint32_t l)
+ 	if (lmax == 0) {
+ 		lmax = 84;
+ 		(void)PE_parse_boot_argn("lv_silver_lmax", &lmax, sizeof(lmax));
+-		if (lmax < 58 || lmax > 96) {
++		if (lmax < 58 || lmax > 105) {
+ 			lmax = 84;
+ 		}
+ 	}
+@@ -323,7 +323,7 @@ extern "C" int lv_silver_set_l(uint32_t l);
+ extern "C" int
+ lv_silver_set_l(uint32_t l)
+ {
+-	if (ml_get_cpu_count() <= 4 || l < 58 || l > 96) {
++	if (ml_get_cpu_count() <= 4 || l < 58 || l > 105) {
+ 		return -1;
+ 	}
+ 	l = silver_clamp(l);              /* tulip: SDM636 limit */
+@@ -341,7 +341,7 @@ silver_set(uint32_t l)
+ 	if (rcg == NULL) {
+ 		rcg = (volatile uint32_t *)ml_io_map(SILVER_RCG_PA, 0x1000);
+ 	}
+-	if (rcg == NULL || pll_silver == NULL || l < 58 || l > 96) {
++	if (rcg == NULL || pll_silver == NULL || l < 58 || l > 105) {
+ 		IOLog("LV SILVER: L %u not set (no mapping or out of 58..96)\n", l);
+ 		return;
+ 	}
+@@ -733,9 +733,11 @@ broken:
+ 
+ #if defined(TOPAZ_4K) || defined(TOPAZ_MIXED)
+ /* ---- lavender (mk_silverdvfs.py): the Silver cluster's clock and rail (PM660 S1) by its load ---- */
+-#define SV_STEPS 3
+-static const uint32_t sv_step[SV_STEPS] = { 58, 73, 91 };       /* 1113.6, 1401.6, 1747.2 MHz */
+-static uint32_t sv_on = 1, sv_volt = 1, sv_mv_lo = 768, sv_mv_mid = 808, sv_min = 58;
++#define SV_STEPS 5
++#define SV_TOP_MV 1080u
++static const uint32_t sv_step[SV_STEPS] = { 58, 73, 91, 96, 105 };       /* 1113.6, 1401.6, 1747.2 MHz */
++static uint32_t sv_on = 1, sv_volt = 1, sv_mv_lo = 768, sv_mv_mid = 808, sv_min = 58, sv_mv_1843 = 960, sv_mv_2016 = 1028, sv_max_arg = 0, sv_lvl = 2;
++static bool sv_apc;
+ static uint32_t sv_cur, sv_max, sv_boot_mv, sv_now_mv, sv_top, sv_below, sv_ups, sv_downs, sv_rounds;
+ static uint32_t sv_lb[4], sv_la[4];
+ static uint64_t sv_at[SV_STEPS], sv_last, sv_said;
+@@ -757,8 +759,9 @@ sv_rd(unsigned reg)
+ static uint32_t
+ sv_mv_for(uint32_t l)
+ {
+-	uint32_t mv = l <= 58 ? sv_mv_lo : l <= 73 ? sv_mv_mid : sv_boot_mv;
+-	return mv > sv_boot_mv ? sv_boot_mv : mv;
++	uint32_t mv = l <= 58 ? sv_mv_lo : l <= 73 ? sv_mv_mid : l <= 91 ? sv_boot_mv : l <= 96 ? sv_mv_1843 : sv_mv_2016;
++	uint32_t cap = (cv_apm != NULL && apcs_common != NULL) ? SV_TOP_MV : sv_boot_mv;
++	return mv > cap ? cap : mv;
+ }
+ 
+ /* one two-byte write, as S3 for Gold; false = not taken */
+@@ -768,7 +771,7 @@ sv_rail(uint32_t mv)
+ 	if (mv == sv_now_mv) {
+ 		return true;
+ 	}
+-	if (mv < 700 || mv > sv_boot_mv) {
++	if (mv < 700 || mv > SV_TOP_MV) {
+ 		return false;
+ 	}
+ 	if (lv_pmic_word((CV_SID << 16) | (0x1400 + 0x40), (uint16_t)mv) != 0 || sv_rd(0x40) != mv) {
+@@ -778,10 +781,37 @@ sv_rail(uint32_t mv)
+ 	return true;
+ }
+ 
++static bool
++sv_goto(uint32_t mv)
++{
++	bool want_apc = mv > CV_APM_MV;
++	uint32_t want_lvl = mv > sv_boot_mv ? 3u : 2u;
++	if (want_lvl < sv_lvl && apcs_common != NULL) {
++		if (!sv_rail(CV_APM_MV)) return false;
++		IODelay(300);
++		apcs_common[0x360 / 4] = 0; apcs_common[0x364 / 4] = 0; sv_lvl = 2;
++	}
++	if (want_apc != sv_apc) {
++		if (cv_apm == NULL || !sv_rail(CV_APM_MV)) return false;
++		IODelay(300);
++		cv_apm[0x04 / 4] = want_apc ? 2u : 0u;
++		uint32_t tg = want_apc ? 3u : 0u;
++		for (int i = 0; i < 100 && (cv_apm[0x0c / 4] & 0x1fu) != tg; i++) IODelay(10);
++		if ((cv_apm[0x0c / 4] & 0x1fu) != tg) return false;
++		sv_apc = want_apc;
++	}
++	if (want_lvl > sv_lvl && apcs_common != NULL) {
++		if (!sv_rail(CV_APM_MV)) return false;
++		IODelay(300);
++		apcs_common[0x360 / 4] = 0; apcs_common[0x364 / 4] = 1u; sv_lvl = 3;
++	}
++	return sv_rail(mv);
++}
++
+ static void
+ sv_volt_off(const char *why)
+ {
+-	bool back = sv_rail(sv_boot_mv);
++	bool back = sv_goto(sv_boot_mv);
+ 
+ 	sv_volt = 0;
+ 	if (!back) {
+@@ -798,7 +828,7 @@ sv_go(uint32_t l)
+ 	uint32_t mv = sv_mv_for(l);
+ 
+ 	if (sv_volt && mv > sv_now_mv) {
+-		if (!sv_rail(mv)) {
++		if (!sv_goto(mv)) {
+ 			sv_volt_off("a step up was not taken");
+ 			if (!sv_on) {
+ 				return;
+@@ -811,7 +841,7 @@ sv_go(uint32_t l)
+ 	sv_ups += l > sv_cur;
+ 	sv_downs += l < sv_cur;
+ 	sv_cur = l;
+-	if (sv_volt && mv < sv_now_mv && !sv_rail(mv)) {
++	if (sv_volt && mv < sv_now_mv && !sv_goto(mv)) {
+ 		sv_volt_off("a step down was not taken");
+ 	}
+ }
+@@ -820,7 +850,7 @@ sv_go(uint32_t l)
+ static void
+ sv_manual(void)
+ {
+-	if (sv_ready && sv_on && sv_volt && !sv_rail(sv_boot_mv)) {
++	if (sv_ready && sv_on && sv_volt && !sv_goto(sv_boot_mv)) {
+ 		IOLog("LVS rail: S1 did not go back to %u mV for a manual clock\n", sv_boot_mv);
+ 	}
+ 	sv_on = 0;
+@@ -866,8 +896,13 @@ sv_turn(bool sampled, bool touch, uint64_t now, uint64_t second_abs)
+ 		(void)PE_parse_boot_argn("lv_silver_mv_lo", &sv_mv_lo, sizeof(sv_mv_lo));
+ 		(void)PE_parse_boot_argn("lv_silver_mv_mid", &sv_mv_mid, sizeof(sv_mv_mid));
+ 		(void)PE_parse_boot_argn("lv_silver_min_l", &sv_min, sizeof(sv_min));
++		(void)PE_parse_boot_argn("lv_silver_max_l", &sv_max_arg, sizeof(sv_max_arg));
++		(void)PE_parse_boot_argn("lv_silver_mv_1843", &sv_mv_1843, sizeof(sv_mv_1843));
++		(void)PE_parse_boot_argn("lv_silver_mv_2016", &sv_mv_2016, sizeof(sv_mv_2016));
+ 		sv_max = sv_cur = pll_silver != NULL ? (pll_silver[1] & 0xffff) : 0;
+-		if (!sv_on || sv_max <= 58 || sv_max > 96) {
++		if (sv_max_arg >= 58 && sv_max_arg <= 105) sv_max = silver_clamp(sv_max_arg);
++		if (cv_apm != NULL) sv_apc = (cv_apm[0x0c / 4] & 0x1fu) == 3u;
++		if (!sv_on || sv_max <= 58 || sv_max > 105) {
+ 			IOLog("LVS: Silver clock steps off (lv_silver_dvfs %u, L %u)\n", sv_on, sv_max);
+ 			sv_on = 0;
+ 			return;
+@@ -922,14 +957,14 @@ sv_turn(bool sampled, bool touch, uint64_t now, uint64_t second_abs)
+ 		sv_go(want);
+ 	}
+ 	if (now - sv_said >= second_abs) {
+-		uint64_t all = sv_at[0] + sv_at[1] + sv_at[2], ns = 0;
++		uint64_t all = sv_at[0] + sv_at[1] + sv_at[2] + sv_at[3] + sv_at[4], ns = 0;
+ 		absolutetime_to_nanoseconds(now - sv_said, &ns);
+ 		if (!quiet && all != 0) {
+-			IOLog("LVS %llu ms: 1113 %llu%% 1401 %llu%% 1747 %llu%% | %u ups %u downs | top %u%% | %u mV\n", ns / 1000000,
+-			    sv_at[0] * 100 / all, sv_at[1] * 100 / all, sv_at[2] * 100 / all, sv_ups, sv_downs, sv_top,
+-			    sv_volt ? sv_now_mv : sv_boot_mv);
++			IOLog("LVS %llu ms: 1113 %llu%% 1401 %llu%% 1747 %llu%% 1843 %llu%% 2016 %llu%% | %u ups %u downs | top %u%% | %u mV %s acc %u\n", ns / 1000000,
++			    sv_at[0] * 100 / all, sv_at[1] * 100 / all, sv_at[2] * 100 / all, sv_at[3] * 100 / all, sv_at[4] * 100 / all, sv_ups, sv_downs, sv_top,
++			    sv_volt ? sv_now_mv : sv_boot_mv, sv_apc ? "apc" : "mx", sv_lvl);
+ 		}
+-		sv_at[0] = sv_at[1] = sv_at[2] = 0;
++		bzero(sv_at, sizeof(sv_at));
+ 		sv_ups = sv_downs = 0;
+ 		sv_said = now;
+ 	}

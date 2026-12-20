@@ -90,3 +90,9 @@ adb shell "dd if=/dev/block/bootdevice/by-name/userdata bs=4096 skip=5830650 cou
 - **Userdata / HFS+ Cozuldu (0 hata):** Journaled `ios16-root-journaled.simg` + `2007-tulip-hfs-safe.patch` (16 MiB log ring rezervi + 15s `TULIP SYNC`) + `lv_hfs_grow=1` -> `iOSRoot 22747 MiB` (~8.5 GB bos, `device 22763 MiB`), `hfs_mark_inconsistent = 0`.
 - **Kernel `1514..1543` (`50525660362`):** CPP (`cpp_firmware_v1_12_0.fw`), HDR (`1517`), 10-bit VFE0/AE (`1535`/`1536`), renk (`1542`, `GRBG` korundu, `1523` `cam_lib_name`), kilit fix (`1524`/`1540`), `lv_panel_sleep=1`.
 - **Userland (`50526111044`):** Yeni `libOSMesa` (`ul-part1`) + `LVMetal` (`ul-part2`, `lv_tg4_nudge`, 6/6 NRF cache) + `tools/irfix.py` + `BOOT-ARGS.md` (486 arg).
+
+## 2026-12-20 — XTRM CPU OC (2.457 / 2.016 GHz) & Camera
+- **Gold 2.457 GHz (`2008`, CI `50548701128`)**: `L=128`, `1028 mV apc acc 3`, `CV_TOP_MV=1080`, `ta_cost[]+=131`. Live verified: `487 s` @ `2457 MHz`, max `68-75°C`, 0 crashes (`LVF downs: 237`).
+- **Silver 2.016 GHz (`2009`, CI `50667997451`)**: `L=96/105` (`1843/2016 MHz`), `960/1028 mV`, APM (`+0x04/+0x0c`) + `pwrcl` mem-acc (`0x179d1360/1364`). Live verified: `430 s` @ `2016 MHz 100%`, `1028 mV apc acc 3`, 0 crashes (`LVS downs: 73`).
+- **Stability**: `lv_stall=0`, `lv_therm_ios=0`, GPU `lv_gpu_hi=430` (`rec 0/0`), HFS+ clean (`22.7 GB`, 0 corrupt).
+- **Camera**: `lv_vfe_still=0` (no shutter freeze), `tulip-mixed-gpu-cam.adt` (`/arm-io/isp` + `/product/camera`) restores Camera icon & Settings; rear+front video OK.
