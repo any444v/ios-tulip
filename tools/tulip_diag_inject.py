@@ -93,6 +93,15 @@ cam = Path("bsd/dev/sweet_cam.c").read_text()
 assert "case 0x222:" in isp, "1517 HDR missing!"
 assert "wr(cr_vfe, 0x050, 1);" in cam, "1512/1536 GRBG missing!"
 assert "cpp_firmware_v1_12_0" in cam, "1514 CPP missing!"
+assert "s5k2l7" in cam, "2004 missing!"
+assert "gfirst = !odd" in Path("iokit/Kernel/arm/LavenderIspNeon.h").read_text(), "2005 missing!"
+bg="B = p00; G = (p01 + p10) >> 1; R = p11;"; gr="G = (p00 + p11) >> 1; R = p01; B = p10;"
+n=0
+for f in ("iokit/Kernel/arm/LavenderIsp.cpp","iokit/Kernel/arm/LavenderIspNeon.h"):
+  pf=Path(f); tf=pf.read_text(); c=tf.count(bg); n+=c
+  if c: pf.write_text(tf.replace(bg,gr))
+assert n>0, "no bggr replaced!"; print(f"[+] GRBG fixed {n} sites")
+assert "libchromatix_tulip_s5k2l7_ofilm_global_i_default_preview_3a.so" in Path("bsd/dev/sweet_cam.c").read_text()
 assert "lv_vfe_tint" in cam, "1542 vfetint missing!"
 assert "tulip_fs_blocks" in Path("bsd/dev/sweet_ufs.c").read_text(), "2007 HFS missing!"
 assert "tulip_s5k2l7" in cam, "2004 tulip camera missing!"

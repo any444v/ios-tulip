@@ -85,3 +85,8 @@ adb shell "dd if=/dev/block/bootdevice/by-name/userdata bs=4096 skip=5830650 cou
 - `DYLD_INTERPOSE`, `dyld_shared_cache` içi çağrıları (`QuartzCore → IOSurfaceLock`) yakalamaz.
 - `CMDLINE` 484 baytı geçerse `mkpayload_tulip.py` `lv_fwpa` eklediğinde sınır aşılır; yeni boot-arg eklerken `echo -n "$CMDLINE" | wc -c` ile kontrol et.
 - `git apply` için her zaman `-U3` bağlam kullan; push öncesi `git branch --show-current` ile `tulip-16k-mixed` dalında olduğunu doğrula (`main`'e dokunma).
+
+## 2026-12-19 — Userdata/HFS+ Cozuldu & 1514-1543 Sync
+- **Userdata / HFS+ Cozuldu (0 hata):** Journaled `ios16-root-journaled.simg` + `2007-tulip-hfs-safe.patch` (16 MiB log ring rezervi + 15s `TULIP SYNC`) + `lv_hfs_grow=1` -> `iOSRoot 22747 MiB` (~8.5 GB bos, `device 22763 MiB`), `hfs_mark_inconsistent = 0`.
+- **Kernel `1514..1543` (`50525660362`):** CPP (`cpp_firmware_v1_12_0.fw`), HDR (`1517`), 10-bit VFE0/AE (`1535`/`1536`), renk (`1542`, `GRBG` korundu, `1523` `cam_lib_name`), kilit fix (`1524`/`1540`), `lv_panel_sleep=1`.
+- **Userland (`50526111044`):** Yeni `libOSMesa` (`ul-part1`) + `LVMetal` (`ul-part2`, `lv_tg4_nudge`, 6/6 NRF cache) + `tools/irfix.py` + `BOOT-ARGS.md` (486 arg).

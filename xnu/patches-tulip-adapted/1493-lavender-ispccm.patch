@@ -60,7 +60,7 @@ index 507bd2b..e8c7368 100644
 +		return;
 +	}
 +	cc->state = 2;
-+	snprintf(name, sizeof(name), "libchromatix_%.*s_default_preview_%s.so", (int)(dot - stem), stem, cam_front ? "bu64297" : "3a");
++	snprintf(name, sizeof(name), "%s", cam_front ? "libchromatix_tulip_s5k3T1_sunny_global_i_default_preview_3a.so" : "libchromatix_tulip_s5k2l7_ofilm_global_i_default_preview_3a.so");
 +	uint8_t *d = ce_file(name, &size);
 +	bool ok = d != NULL && size > 0x5a40 && le32(d) == 0x464c457f;
 +	for (unsigned i = 0; ok && i < 6; i++) {

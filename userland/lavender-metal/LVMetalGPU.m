@@ -229,7 +229,7 @@ lv_gpu(void)
 		}
 #define SYM(f) api.f = dlsym(h, "lvmtl_" #f)
 		SYM(init); SYM(shader_create); SYM(shader_spirv); SYM(sampler_create); SYM(blend_create); SYM(depth_create);
-		SYM(state_destroy); SYM(buffer_create); SYM(texture_create); SYM(texture_iosurface); SYM(texture_upload);
+		SYM(state_destroy); SYM(buffer_create); SYM(texture_create); SYM(texture_iosurface); SYM(texture_iosurface_plane); SYM(texture_buffer); SYM(texture_upload);
 		SYM(res_destroy); SYM(pass_begin); SYM(draw); SYM(pass_end); SYM(flush); SYM(dispatch); SYM(texture_download); SYM(texture_copy); SYM(texture_copy_box); SYM(shader_spirv2); SYM(spirv_nir);
 		SYM(velems_create);
 #undef SYM
@@ -410,6 +410,24 @@ lv_tex_index(const struct lvmc_rec *rec, unsigned i, NSData *specs)
 	return -1;
 }
 
+/* FNV-1a over 64-bit words (the rest byte by byte): the kept shader files' checksum */
+static uint64_t
+lv_sum64(const void *p, size_t n)
+{
+	const uint8_t *b = p;
+	uint64_t h = 1469598103934665603ull ^ n;
+	for (; n >= 8; n -= 8, b += 8) {
+		uint64_t w;
+		memcpy(&w, b, 8);
+		h = (h ^ w) * 1099511628211ull;
+		h ^= h >> 32;
+	}
+	for (; n != 0; n--, b++) {
+		h = (h ^ *b) * 1099511628211ull;
+	}
+	return h;
+}
+
 void *
 lv_shader(const struct lvmc_rec *rec, NSData *specs)
 {
@@ -476,7 +494,7 @@ lv_shader_map(const struct lvmc_rec *rec, NSData *specs, NSData **mapOut)
 		}
 	}
 	if (v == nil && nspecs != 0 && rec->lib < nlibs && lib_size[rec->lib] > (1u << 20) && api.spirv_nir != NULL) {
-		uint64_t h = 1469598103934665603ull ^ 2;     /* (2: since all constants are passed, not the first 256) */
+		uint64_t h = 1469598103934665603ull ^ 3;     /* (3: since the file ends with its checksum) */
 		h = (h ^ mesa_id) * 1099511628211ull;        /* (the Mesa build that wrote it) */
 		const uint8_t *kb = key.bytes;
 		for (NSUInteger k = 0; k < key.length; k++) {
@@ -488,7 +506,13 @@ lv_shader_map(const struct lvmc_rec *rec, NSData *specs, NSData **mapOut)
 		file = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"lvmtl-%016llx.nir",
 		    (unsigned long long)h]];
 		NSData *disk = [NSData dataWithContentsOfFile:file];
-		if (disk.length > LVMTL_SLOTMAP_SIZE) {
+		/* a file cut by a hard reset before its data reached the disk reads as zeros: made again */
+		uint64_t sum = 0;
+		if (disk.length > LVMTL_SLOTMAP_SIZE + 8) {
+			memcpy(&sum, (const uint8_t *)disk.bytes + disk.length - 8, 8);
+			disk = [disk subdataWithRange:NSMakeRange(0, disk.length - 8)];
+		}
+		if (disk.length > LVMTL_SLOTMAP_SIZE && sum == lv_sum64(disk.bytes, disk.length)) {
 			CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
 			s = api.shader_create((int)rec->stage, (const uint8_t *)disk.bytes + LVMTL_SLOTMAP_SIZE, disk.length - LVMTL_SLOTMAP_SIZE);
 			if (s != NULL) {
@@ -520,6 +544,8 @@ lv_shader_map(const struct lvmc_rec *rec, NSData *specs, NSData **mapOut)
 			if (nir != NULL && made1 != NULL && file != nil) {
 				NSMutableData *disk = [NSMutableData dataWithBytes:map length:sizeof(map)];
 				[disk appendBytes:nir length:sz];
+				uint64_t sum = lv_sum64(disk.bytes, disk.length);
+				[disk appendBytes:&sum length:8];
 				BOOL ok = [disk writeToFile:file atomically:YES];
 				fprintf(stderr, "LVMetal: shader %s kept in %s (%zu bytes): %s\n", rec->name, file.lastPathComponent.UTF8String,
 				    sz, ok ? "ok" : "not written");

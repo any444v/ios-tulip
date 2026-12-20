@@ -1,0 +1,90 @@
+diff --git a/iokit/Kernel/arm/LavenderMetrics.cpp b/iokit/Kernel/arm/LavenderMetrics.cpp
+index 6e1c761..3b6eb62 100644
+--- a/iokit/Kernel/arm/LavenderMetrics.cpp
++++ b/iokit/Kernel/arm/LavenderMetrics.cpp
+@@ -241,7 +241,7 @@ core_measure(void)
+ /* ---- the Gold clock set at run time (xnu/src/mk_goldclock.py) ---- */
+ 
+ #define GOLD_L_MIN          16u                 /* 307 MHz */
+-#define GOLD_L_MAX          115u                /* 2208 MHz: the top of speed bin 1 (stock DT) */
++#define GOLD_L_MAX          128u                /* 2208 MHz: the top of speed bin 1 (stock DT) */
+ #define GOLD_SRC_PLL        3u
+ #define GOLD_SRC_GPLL0      4u
+ 
+@@ -465,7 +465,7 @@ lv_gold_set_l(uint32_t l)
+ 
+ /* ---- the Gold clock follows the load (xnu/src/mk_cpudvfs.py) ---- */
+ 
+-static const uint8_t cd_step[] = { 58, 73, 91, 102, 112, 115 };
++static const uint8_t cd_step[] = { 58, 73, 91, 102, 112, 115, 128 };
+ #define CD_STEPS        ((unsigned)sizeof(cd_step))
+ static uint32_t cd_on = 1, cd_ms = 100, cd_up = 70, cd_hold = 3, cd_touch_ms = 1500, cd_min = 58, cd_max = 115;
+ static volatile uint64_t cd_touch_abs;          /* mach time of the last touch report */
+@@ -495,9 +495,9 @@ static const uint16_t cv_base[2] = { 0x1700, 0x1a00 };
+ static uint32_t cv_on, cv_boot, cv_now, cv_lo = 768, cv_mid = 828;
+ /* mk_cpuvolthi.py: the stock voltage above the boot value, through the array power mux */
+ #define CV_APM_MV       872u                    /* stock DT: qcom,apm-threshold-voltage */
+-#define CV_TOP_MV       1020u
++#define CV_TOP_MV       1080u
+ static volatile uint32_t *cv_apm;               /* 0x179d0000: +0x10 mode (2 = APC, 0 = MX), +0x18 status (& 0x1f: 3 / 0) */
+-static uint32_t cv_hi = 1, cv_top, cv_1958 = 885, cv_2150 = 937, cv_2208 = 948;
++static uint32_t cv_hi = 1, cv_top, cv_1958 = 885, cv_2150 = 937, cv_2208 = 948, cv_2457 = 1028;
+ static bool cv_apc;                             /* the arrays are on the APC rail */
+ /*
+  * The cores' memory settings ("mem-acc") have three levels by corner (stock OSM table, last column but one:
+@@ -548,7 +548,7 @@ cv_write(uint32_t mv)
+ static bool
+ cv_set(uint32_t mv)
+ {
+-	if (mv < 768 || mv > cv_top || (mv >> 8) != 3) {
++	if (mv < 768 || mv > cv_top) {
+ 		return false;
+ 	}
+ 	if (mv == cv_now) {
+@@ -620,7 +620,7 @@ cv_goto(uint32_t mv)
+ static uint32_t
+ cv_for(uint32_t l)
+ {
+-	uint32_t mv = l <= 73 ? cv_lo : l <= 91 ? cv_mid : !cv_hi ? cv_boot : l <= 102 ? cv_1958 : l <= 112 ? cv_2150 : cv_2208;
++	uint32_t mv = l <= 73 ? cv_lo : l <= 91 ? cv_mid : !cv_hi ? cv_boot : l <= 102 ? cv_1958 : l <= 112 ? cv_2150 : l <= 115 ? cv_2208 : cv_2457;
+ 
+ 	return mv > cv_top ? cv_top : mv < 768 ? 768 : mv;
+ }
+@@ -643,6 +643,7 @@ cv_start(void)
+ 	(void)PE_parse_boot_argn("lv_cpu_mv_1958", &cv_1958, sizeof(cv_1958));
+ 	(void)PE_parse_boot_argn("lv_cpu_mv_2150", &cv_2150, sizeof(cv_2150));
+ 	(void)PE_parse_boot_argn("lv_cpu_mv_2208", &cv_2208, sizeof(cv_2208));
++	(void)PE_parse_boot_argn("lv_cpu_mv_2457", &cv_2457, sizeof(cv_2457));
+ 	cv_apm = (volatile uint32_t *)ml_io_map(0x179d0000ull, 0x1000);
+ 	if (cv_apm != NULL) {
+ 		uint32_t st = cv_apm[0x18 / 4] & 0x1f;
+@@ -1084,9 +1085,9 @@ cpu_dvfs_thread(__unused void *arg, __unused wait_result_t w)
+ 			}
+ 			absolutetime_to_nanoseconds(now - said, &ns);
+ 			if (!quiet && all != 0) {
+-				IOLog("LVF %llu ms: 1113 %llu%% 1401 %llu%% 1747 %llu%% 1958 %llu%% 2150 %llu%% 2208 %llu%% | %u ups %u downs "
++				IOLog("LVF %llu ms: 1113 %llu%% 1401 %llu%% 1747 %llu%% 1958 %llu%% 2150 %llu%% 2208 %llu%% 2457 %llu%% | %u ups %u downs "
+ 				    "%u touch | top %u%% cap %u | %u mV %s acc %u\n", ns / 1000000, at[0] * 100 / all, at[1] * 100 / all, at[2] * 100 / all,
+-				    at[3] * 100 / all, at[4] * 100 / all, at[5] * 100 / all, ups, downs, boosts, top, (uint32_t)gold_cap,
++				    at[3] * 100 / all, at[4] * 100 / all, at[5] * 100 / all, at[6] * 100 / all, ups, downs, boosts, top, (uint32_t)gold_cap,
+ 				    cv_on ? cv_now : cv_read(0, 0x40), cv_apc ? "apc" : "mx", cv_lvl);
+ 			}
+ 			bzero(at, sizeof(at));
+@@ -1140,7 +1141,7 @@ extern "C" uint64_t lv_gpu_cycles(void);        /* TopazRpm.cpp (mk_gpushare.py)
+ static void
+ thermal_guard(int hottest)
+ {
+-	static const uint8_t step[] = { 58, 73, 91, 102, 112, 115 };
++	static const uint8_t step[] = { 58, 73, 91, 102, 112, 115, 128 };
+ 	static uint32_t cool_s;
+ 	uint32_t l = pll_gold[1] & 0xffff, to = 0;
+ 
+@@ -1645,7 +1646,7 @@ static struct {
+ } ta_pkg[TA_KEYS];                      /* every "...power-target" key of AppleCLPC, the last value of each */
+ static uint32_t ta_gpu_mw = 0xffffffffu, ta_cap = GOLD_L_MAX, ta_other;
+ /* what a Gold step costs, percent of the top one (clock x voltage squared), same order as cd_step */
+-static const uint8_t ta_cost[] = { 27, 41, 61, 76, 94, 100 };
++static const uint8_t ta_cost[] = { 27, 41, 61, 76, 94, 100, 131 };
+ 
+ /* with ta_lock held */
+ static void

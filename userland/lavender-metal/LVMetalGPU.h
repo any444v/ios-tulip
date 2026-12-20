@@ -29,6 +29,8 @@ struct lvmtl_api {
 	lvmtl_res *(*buffer_create)(size_t, void **);
 	lvmtl_res *(*texture_create)(unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned);
 	lvmtl_res *(*texture_iosurface)(uint32_t, unsigned);
+	lvmtl_res *(*texture_iosurface_plane)(uint32_t, unsigned, unsigned, unsigned, uint32_t, uint32_t);
+	lvmtl_res *(*texture_buffer)(lvmtl_res *, unsigned, unsigned, unsigned, size_t, size_t);
 	void (*texture_upload)(lvmtl_res *, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned,
 	                       const void *, size_t, size_t);
 	void (*res_destroy)(lvmtl_res *);

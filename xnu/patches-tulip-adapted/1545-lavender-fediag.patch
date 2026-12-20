@@ -1,0 +1,74 @@
+From bd2fa7b88deee2fa57b78767802d046854ac6c87 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Sat, 19 Dec 2026 21:34:24 +0000
+Subject: [PATCH] lavender: DIAG lv:fe
+
+---
+ bsd/dev/sweet_cam.c | 29 +++++++++++++++++++++++++++++
+ bsd/dev/sweet_usb.c |  3 +++
+ 2 files changed, 32 insertions(+)
+
+diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
+index 047f196..1c9bd57 100644
+--- a/bsd/dev/sweet_cam.c
++++ b/bsd/dev/sweet_cam.c
+@@ -2446,6 +2446,24 @@ vq_on(vm_offset_t v)
+ 	return true;
+ }
+ 
++static uint32_t fe_o[32][2], fe_n, fe_camif;
++void lv_fe_cmd(const char *arg);
++void
++lv_fe_cmd(const char *arg)
++{
++	char *e = NULL;
++	const uint32_t o = (uint32_t)strtoul(arg, &e, 16), v = (uint32_t)strtoul(e, NULL, 16);
++	if (o == 1) {
++		fe_n = fe_camif = 0;
++	} else if (o == 2) {
++		fe_camif = v;
++	} else if ((o & 3) == 0 && o < 0x1000 && fe_n < 32) {
++		fe_o[fe_n][0] = o;
++		fe_o[fe_n++][1] = v;
++	}
++	printf("LV VFE: lv:fe 0x%x = 0x%x, %u kept, camif %u\n", o, v, fe_n, fe_camif);
++}
++
+ /* a: the raw frame's width, height, bytes a line; the picture's bytes a line; white balance R, B and digital gain, 256ths */
+ bool lv_cam_develop(uint64_t raw, uint64_t y, uint64_t c, const uint32_t a[7], const int32_t m[9]);
+ bool
+@@ -2554,6 +2572,17 @@ lv_cam_develop(uint64_t raw, uint64_t y, uint64_t c, const uint32_t a[7], const
+ 	wr(v, 0xcec, 2u << 6);
+ 	wr(v, 0x080, 0x0c);
+ 	wr(v, 0x4ac, 1);
++	for (uint32_t i = 0; i < fe_n; i++) {
++		wr(v, fe_o[i][0], fe_o[i][1]);
++	}
++	if (fe_n != 0) {
++		wr(v, 0x080, 0x0c);
++		wr(v, 0x4ac, 1);
++	}
++	if (fe_camif) {
++		wr(v, 0x478, 4);
++		wr(v, 0x478, 1);
++	}
+ 	/* go */
+ 	const uint64_t t1 = mach_absolute_time();
+ 	wr(v, 0x2f4, (uint32_t)raw);
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index e7db846..7159615 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -1522,6 +1522,9 @@ ud_rx_done(void)
+ 		int htt_busy = topaz_wlan_raw(3, 0, ud_raw_buf, ud_raw_len);
+ 		printf("LV RAW htt, %u bytes: %s\n", ud_raw_len, htt_busy == 0 ? "queued" : "BUSY");
+ 		ud_raw_len = 0;
++	} else if (strncmp(cmd, "lv:fe ", 6) == 0) {
++		extern void lv_fe_cmd(const char *arg);
++		lv_fe_cmd(cmd + 6);
+ 	} else if (strncmp(cmd, "lv:poke ", 8) == 0) {
+ 		ud_poke(cmd + 8);
+ 	} else if (strncmp(cmd, "lv:gold ", 8) == 0) {
+-- 
+2.53.0
+

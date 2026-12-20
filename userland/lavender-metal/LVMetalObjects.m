@@ -226,7 +226,8 @@ typedef struct {
 		_resourceOptions = options;
 		size_t sz = (length + 16383) & ~(size_t)16383;
 		const struct lvmtl_api *g = lv_gpu();
-		if (g != NULL && (_gpu = g->buffer_create(sz ? sz : 16384, &_mem)) != NULL) {
+		/* (64 more: a texture in it may have to begin 32 bytes later, lvmtl_texture_buffer) */
+		if (g != NULL && (_gpu = g->buffer_create(sz >= 1u << 20 ? sz + 64 : sz ? sz : 16384, &_mem)) != NULL) {
 			_freeWhenDone = NO;
 		} else {
 			if (posix_memalign(&_mem, 16384, sz ? sz : 16384) != 0) {
@@ -448,6 +449,22 @@ typedef struct {
 					fprintf(stderr, "LVMetal: IOSurface %u (%lux%lu, two planes) as a YCbCr texture: %s\n",
 					    IOSurfaceGetID(_iosurface), (unsigned long)_width, (unsigned long)_height, _staged ? "staged" : "no");
 				}
+				if (_gpu == NULL && _textureType == MTLTextureType2D && g->texture_iosurface_plane != NULL &&
+				    IOSurfaceGetPlaneCount(_iosurface) == 2 && _iosurfacePlane < 2 && lv_bootarg("lv_mtl_planes", 1) > 0) {
+					/* lavender: the plane in place (R8 luma, RG8 chroma; rows of a multiple of 64 bytes) */
+					const uint8_t *b0 = IOSurfaceGetBaseAddress(_iosurface);
+					const uint8_t *bp = IOSurfaceGetBaseAddressOfPlane(_iosurface, _iosurfacePlane);
+					if (b0 != NULL && bp != NULL && bp >= b0) {
+						_gpu = g->texture_iosurface_plane(IOSurfaceGetID(_iosurface), (unsigned)_pixelFormat, (unsigned)_width,
+						    (unsigned)_height, (uint32_t)(bp - b0), (uint32_t)IOSurfaceGetBytesPerRowOfPlane(_iosurface, _iosurfacePlane));
+					}
+					static unsigned said_in, said_staged;
+					if (_gpu != NULL ? said_in++ < 8 : said_staged++ < 8) {
+						fprintf(stderr, "LVMetal: IOSurface %u plane %lu (%lux%lu fmt %lu, %zu bytes a row): %s\n", IOSurfaceGetID(_iosurface),
+						    (unsigned long)_iosurfacePlane, (unsigned long)_width, (unsigned long)_height, (unsigned long)_pixelFormat,
+						    IOSurfaceGetBytesPerRowOfPlane(_iosurface, _iosurfacePlane), _gpu != NULL ? "in place" : "copied");
+					}
+				}
 				if (_gpu == NULL && _textureType == MTLTextureType2D) {
 					/* (a plane of a two-plane surface too: the camera's rotated preview planes, R32Uint views) */
 					/*
@@ -463,7 +480,20 @@ typedef struct {
 					    IOSurfaceGetID(_iosurface), (unsigned long)_width, (unsigned long)_height, (unsigned long)_pixelFormat,
 					    IOSurfaceGetBytesPerRow(_iosurface), _staged ? "yes" : "no");
 				}
+			} else if (_memOwner != nil && ((LVBuffer *)_memOwner)->_gpu != NULL && g->texture_buffer != NULL &&
+			    lv_bootarg("lv_mtl_linear", 1) > 0 &&
+			    (_gpu = g->texture_buffer(((LVBuffer *)_memOwner)->_gpu, (unsigned)_pixelFormat, (unsigned)_width,
+			    (unsigned)_height, (size_t)(_mem - (uint8_t *)((LVBuffer *)_memOwner)->_mem), _rowBytes)) != NULL) {
+				_inBuffer = YES;
 			} else {
+				if (_memOwner != nil) {
+					static int told;
+					if (told++ < 8) {
+						fprintf(stderr, "LVMetal: texture %lux%lu fmt %lu on a buffer of %lu bytes (at %lu, rows of %lu): a copy\n",
+						    (unsigned long)_width, (unsigned long)_height, (unsigned long)_pixelFormat,
+						    (unsigned long)((LVBuffer *)_memOwner).length, (unsigned long)[self bufferOffset], (unsigned long)_rowBytes);
+					}
+				}
 				_gpu = g->texture_create((unsigned)_pixelFormat, (unsigned)_textureType, (unsigned)_width, (unsigned)_height,
 				    (unsigned)_depth, (unsigned)_arrayLength, 1, (unsigned)_usage);
 				_dirty = YES;
@@ -503,6 +533,9 @@ typedef struct {
 				IOSurfaceUnlock(_iosurface, kIOSurfaceLockReadOnly, NULL);
 			}
 			_stagedSeed = IOSurfaceGetSeed(_iosurface);
+		}
+		if (_inBuffer) {
+			_dirty = NO;
 		}
 		if (_gpu != NULL && _dirty && _mem != NULL) {
 			_dirty = NO;
@@ -656,6 +689,9 @@ lv_diag_check(id enc, const struct lvmtl_api *g)
 
 - (void)lv_gpuWillWrite
 {
+	if (!_gpuWritten && !_staged && _iosurface != NULL) {
+		IOSurfaceSetValue(_iosurface, CFSTR("lv-gpuw"), (__bridge CFNumberRef)@1);     /* the kernel makes it fresh for readers */
+	}
 	_gpuWritten = YES;
 	if (!_staged && _iosurface != NULL && lv_bootarg("lv_mst", 0) > 0) {
 		@synchronized ([LVTexture class]) {
@@ -741,7 +777,8 @@ lv_diag_check(id enc, const struct lvmtl_api *g)
 - (NSUInteger)allocatedSize { return _rowBytes * _height; }
 - (NSUInteger)bufferBytesPerRow { return _rowBytes; }
 - (id<MTLTexture>)parentTexture { return nil; }
-- (id<MTLBuffer>)buffer { return nil; }
+- (id<MTLBuffer>)buffer { return (id<MTLBuffer>)_memOwner; }
+- (NSUInteger)bufferOffset { return _memOwner != nil ? (NSUInteger)(_mem - (uint8_t *)((LVBuffer *)_memOwner)->_mem) : 0; }
 - (id<MTLResource>)rootResource { return nil; }
 - (MTLTextureSwizzleChannels)swizzle { return MTLTextureSwizzleChannelsDefault; }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { (void)state; return MTLPurgeableStateNonVolatile; }

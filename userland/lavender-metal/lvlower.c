@@ -16,6 +16,7 @@
 #include "compiler/spirv/nir_spirv.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_builtin_builder.h"
 
 #ifndef LVMTL_SSBO_SLOTS
 #define LVMTL_SSBO_SLOTS 8      /* (as lvmtl.h) */
@@ -117,23 +118,60 @@ half32_unround(nir_builder *b, nir_alu_instr *a, void *data)
 }
 
 static int
+lower_arg(const char *name)     /* the boot-arg NAME= (1 without it); 1 off the phone */
+{
+   int on = 1;
+#ifdef __APPLE__
+   char ba[1024];
+   size_t n = sizeof(ba) - 1;
+   if (sysctlbyname("kern.bootargs", ba, &n, NULL, 0) == 0) {
+      ba[n] = 0;
+      const char *p = strstr(ba, name);
+      if (p != NULL && (p == ba || p[-1] == ' '))
+         on = atoi(p + strlen(name)) != 0;
+   }
+#endif
+   return on;
+}
+
+static int
 half32_on(void)
 {
    static int on = -1;
-   if (on < 0) {
-      on = 1;
-#ifdef __APPLE__
-      char ba[1024];
-      size_t n = sizeof(ba) - 1;
-      if (sysctlbyname("kern.bootargs", ba, &n, NULL, 0) == 0) {
-         ba[n] = 0;
-         const char *p = strstr(ba, "lv_half32=");
-         if (p != NULL && (p == ba || p[-1] == ' '))
-            on = atoi(p + 10) != 0;
-      }
-#endif
-   }
+   if (on < 0)
+      on = lower_arg("lv_half32=");
    return on;
+}
+
+/*
+ * A gather's 2x2 footprint begins at floor(u * width - 0.5). Metal's shaders gather from texel centres, where that is a whole
+ * number: an error in the last bit of the coordinate takes the footprint one texel back. The camera's noise reduction then got a
+ * few rows of its coarse levels shifted by a row: black strips along hard edges in the photo. The coordinate goes 1/64 of a texel
+ * on: far more than the error, far less than any shader can mean.
+ * Applied where the driver's shader is made (lvmtl.c), so for the cached NIR too. Boot-arg lv_tg4_nudge=0: off.
+ */
+static bool
+tg4_nudge(nir_builder *b, nir_instr *instr, void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *t = nir_instr_as_tex(instr);
+   int i = nir_tex_instr_src_index(t, nir_tex_src_coord);
+   if (t->op != nir_texop_tg4 || t->sampler_dim != GLSL_SAMPLER_DIM_2D || i < 0)
+      return false;
+   b->cursor = nir_before_instr(instr);
+   nir_def *c = t->src[i].src.ssa;
+   nir_def *size = nir_build_texture_query(b, t, nir_texop_txs, t->coord_components, nir_type_int32, false, true);
+   nir_def *n[4];
+   for (unsigned k = 0; k < t->coord_components; k++) {
+      n[k] = nir_channel(b, c, k);
+      if (k < 2) {
+         nir_def *f = nir_fdiv(b, nir_imm_float(b, 1.0f / 64), nir_i2f32(b, nir_channel(b, size, k)));
+         n[k] = nir_fadd(b, n[k], c->bit_size == 32 ? f : nir_f2fN(b, f, c->bit_size));
+      }
+   }
+   nir_src_rewrite(&t->src[i].src, nir_vec(b, n, t->coord_components));
+   return true;
 }
 
 /* a5xx has no 16-bit varyings (ldlv/bary half dst fails validation): pass them as 32-bit */
@@ -219,6 +257,39 @@ unatomic(nir_builder *b, nir_intrinsic_instr *in, void *data)
    nir_store_ssbo(b, w, in->src[0].ssa, in->src[1].ssa, .write_mask = 1, .align_mul = 4,
                   .access = nir_intrinsic_access(in));
    nir_instr_remove(prev);
+   nir_instr_remove(&in->instr);
+   return true;
+}
+
+/*
+ * Metal's atomics in device memory. The slot of a device pointer is in a register; the Adreno 512 takes an SSBO atomic
+ * with the slot in a register for one on a 64-bit address (the fault of T18: data | next register << 32), and does the
+ * same atomic with the slot in the instruction (T3). So one atomic per slot, each behind a test of the pointer's.
+ */
+static bool
+global_atomic(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   (void)data;
+   if (in->intrinsic != nir_intrinsic_global_atomic && in->intrinsic != nir_intrinsic_global_atomic_swap)
+      return false;
+   bool swap = in->intrinsic == nir_intrinsic_global_atomic_swap, used = !nir_def_is_unused(&in->def);
+   b->cursor = nir_before_instr(&in->instr);
+   nir_def *slot = nir_unpack_64_2x32_split_y(b, in->src[0].ssa);
+   nir_def *off = nir_unpack_64_2x32_split_x(b, in->src[0].ssa);
+   nir_def *res = used ? nir_imm_intN_t(b, 0, in->def.bit_size) : NULL;
+   for (unsigned i = 0; i < LVMTL_SSBO_SLOTS; i++) {
+      nir_if *nif = nir_push_if(b, nir_ieq_imm(b, slot, i));
+      nir_def *v = swap
+         ? nir_ssbo_atomic_swap(b, in->def.bit_size, nir_imm_int(b, i), off, in->src[1].ssa, in->src[2].ssa,
+                                .atomic_op = nir_intrinsic_atomic_op(in))
+         : nir_ssbo_atomic(b, in->def.bit_size, nir_imm_int(b, i), off, in->src[1].ssa,
+                           .atomic_op = nir_intrinsic_atomic_op(in));
+      nir_pop_if(b, nif);
+      if (used)
+         res = nir_if_phi(b, v, res);
+   }
+   if (used)
+      nir_def_rewrite_uses(&in->def, res);
    nir_instr_remove(&in->instr);
    return true;
 }
@@ -416,6 +487,7 @@ mem:
    NIR_PASS_V(s, nir_lower_explicit_io, nir_var_mem_push_const, nir_address_format_32bit_offset);
    NIR_PASS_V(s, nir_lower_explicit_io, nir_var_mem_ubo | nir_var_mem_ssbo, nir_address_format_32bit_index_offset);
    NIR_PASS_V(s, nir_lower_explicit_io, nir_var_mem_global, nir_address_format_64bit_global);
+   NIR_PASS_V(s, nir_shader_intrinsics_pass, global_atomic, nir_metadata_none, NULL);
    NIR_PASS_V(s, nir_shader_intrinsics_pass, lower_res, nir_metadata_control_flow, NULL);
    NIR_PASS_V(s, nir_shader_intrinsics_pass, widen_io, nir_metadata_control_flow, NULL);
    const nir_lower_mem_access_bit_sizes_options mo = { .callback = mem32, .modes = nir_var_mem_ssbo | nir_var_mem_ubo | nir_var_mem_shared,

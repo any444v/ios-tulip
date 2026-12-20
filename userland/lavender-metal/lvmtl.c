@@ -40,10 +40,28 @@ extern struct pipe_screen *osmesa_create_screen(void);
 extern int fd_mesa_debug;
 #define LV_FD_DBG_SYSMEM (1u << 9)
 
+/*
+ * A buffer that has textures in its memory (lvmtl_texture_buffer): what was written there, by whom, since the last
+ * submission. The driver orders and flushes per resource and knows nothing of two resources on one memory: before a
+ * view is used whose bytes another one wrote, the work so far is submitted (submissions run in order, each with its
+ * caches flushed).
+ */
+struct lv_mem {
+   unsigned ref, n;
+   uint32_t surface;                   /* an IOSurface's id, 0: a buffer's memory */
+   struct lv_mem *next;                /* (the surfaces' only) */
+   struct {
+      uint32_t off, end;
+      const struct lvmtl_res *who;
+   } w[24];
+};
+
 struct lvmtl_res {
    struct pipe_resource *pr;
    struct pipe_transfer *xfer;
    struct pipe_sampler_view *view;
+   struct lv_mem *mem;
+   uint32_t off, end;                  /* its bytes of mem */
 };
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -236,6 +254,11 @@ vs_find(void *cso)
 static void *
 make_cso(int stage, nir_shader *nir)
 {
+   static int nudge = -1;
+   if (nudge < 0)
+      nudge = lower_arg("lv_tg4_nudge=");
+   if (nudge)
+      NIR_PASS_V(nir, nir_shader_instructions_pass, tg4_nudge, nir_metadata_control_flow, NULL);
    char *err = screen->finalize_nir(screen, nir);
    if (err) {
       fprintf(stderr, "lvmtl: finalize: %s\n", err);
@@ -303,7 +326,9 @@ lvmtl_shader_create(int stage, const void *data, size_t size)
    struct blob_reader r;
    blob_reader_init(&r, data, size);
    nir_shader *nir = nir_deserialize(NULL, o, &r);
-   if (nir && nir->info.stage == st) {
+   if (r.overrun)
+      fprintf(stderr, "lvmtl: a shader of %zu bytes is cut short: not used\n", size);
+   if (nir && !r.overrun && nir->info.stage == st) {
       cso = make_cso(stage, nir);
    } else if (nir) {
       ralloc_free(nir);
@@ -630,6 +655,11 @@ lvmtl_state_destroy(void *state, int kind)
 {
    LOCK;
    if (kind == 0) {
+      /* none stays bound (the next draw or kernel binds its own): a blit in between would read the freed one */
+      void *none[LVMTL_MAX_TEX] = { 0 };
+      pctx->bind_sampler_states(pctx, PIPE_SHADER_VERTEX, 0, LVMTL_MAX_TEX, none);
+      pctx->bind_sampler_states(pctx, PIPE_SHADER_FRAGMENT, 0, LVMTL_MAX_TEX, none);
+      pctx->bind_sampler_states(pctx, PIPE_SHADER_COMPUTE, 0, LVMTL_MAX_TEX, none);
       for (unsigned i = 0; i < ARRAY_SIZE(cs_samp_map); i++) {
          if (cs_samp_map[i].orig == state) {
             pctx->delete_sampler_state(pctx, cs_samp_map[i].cs);
@@ -704,6 +734,213 @@ lvmtl_texture_create(unsigned format, unsigned type, unsigned w, unsigned h, uns
    LOCK;
    if (screen->is_format_supported(screen, t.format, t.target, 0, 0, t.bind))
       r->pr = screen->resource_create(screen, &t);
+   UNLOCK;
+   if (!r->pr) {
+      free(r);
+      return NULL;
+   }
+   return r;
+}
+
+static struct lv_mem *surface_mems;
+
+static bool
+mem_conflict(const lvmtl_res *r)
+{
+   if (!r || !r->mem)
+      return false;
+   for (unsigned i = 0; i < r->mem->n; i++) {
+      if (r->mem->w[i].who != r && r->mem->w[i].off < r->end && r->off < r->mem->w[i].end)
+         return true;
+   }
+   return r->mem->n == ARRAY_SIZE(r->mem->w);
+}
+
+/* the resources of one memory that a draw or a dispatch uses: submit first when one was written through another view */
+static void
+mem_order(lvmtl_res *const *r, unsigned n)
+{
+   struct lv_mem *all[8];
+   unsigned na = 0;
+   bool flush = false;
+   for (unsigned i = 0; i < n; i++) {
+      flush |= mem_conflict(r[i]);
+      if (r[i] && r[i]->mem) {
+         unsigned k = 0;
+         while (k < na && all[k] != r[i]->mem)
+            k++;
+         if (k == na && na < ARRAY_SIZE(all))
+            all[na++] = r[i]->mem;
+      }
+   }
+   if (!flush)
+      return;
+   pctx->flush(pctx, NULL, 0);
+   for (unsigned k = 0; k < na; k++)
+      all[k]->n = 0;
+}
+
+static void
+mem_written(const lvmtl_res *r)
+{
+   if (!r || !r->mem)
+      return;
+   struct lv_mem *m = r->mem;
+   for (unsigned i = 0; i < m->n; i++) {
+      if (m->w[i].who == r)
+         return;
+   }
+   if (m->n < ARRAY_SIZE(m->w)) {
+      m->w[m->n].off = r->off;
+      m->w[m->n].end = r->end;
+      m->w[m->n++].who = r;
+   }
+}
+
+static void
+mem_release(lvmtl_res *r)
+{
+   struct lv_mem *m = r->mem;
+   if (!m)
+      return;
+   for (unsigned i = 0; i < m->n; i++) {
+      if (m->w[i].who == r)
+         m->w[i].who = NULL;           /* (still a write, of nobody who could be asked again) */
+   }
+   if (--m->ref == 0) {
+      for (struct lv_mem **p = &surface_mems; *p; p = &(*p)->next) {
+         if (*p == m) {
+            *p = m->next;
+            break;
+         }
+      }
+      free(m);
+   }
+}
+
+/* (locked) the planes of one surface are seen through several views too: R8, RG8 and R16Uint of the same bytes */
+static void
+mem_of_surface(lvmtl_res *r, uint32_t surface, uint32_t off, uint32_t end)
+{
+   struct lv_mem *m = surface_mems;
+   while (m && m->surface != surface)
+      m = m->next;
+   if (!m) {
+      m = calloc(1, sizeof(*m));
+      if (!m)
+         return;
+      m->surface = surface;
+      m->next = surface_mems;
+      surface_mems = m;
+   }
+   m->ref++;
+   r->mem = m;
+   r->off = off;
+   r->end = end;
+}
+
+/*
+ * lavender: a linear texture in a buffer's own memory, from offset with rows of row_bytes
+ * (-[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:]). Views of one buffer share the bytes, as Metal has it:
+ * Apple's HDR fusion writes a pyramid level as R16Float and reads it as R8 or RG8 (the order: mem_order).
+ * NULL: not a buffer big enough to have a buffer object of its own (small ones are sub-allocated), or rows the GPU
+ * cannot take.
+ */
+LVMTL_EXPORT lvmtl_res *
+lvmtl_texture_buffer(lvmtl_res *buf, unsigned format, unsigned w, unsigned h, size_t offset, size_t row_bytes)
+{
+   if (!buf || !buf->pr || buf->pr->target != PIPE_BUFFER || buf->pr->width0 < (1u << 20) || !h)
+      return NULL;
+   /*
+    * Apple's noise reduction puts the levels of its pyramids at multiples of 32. The Adreno 512 writes a linear
+    * texture there, but samples it from the multiple of 64 below (each row began with the end of the row before: the
+    * fused photo had coloured stripes and every edge twice). Such a texture begins 32 bytes later: the rows are
+    * multiples of 64, so textures that did not overlap still do not, and all the views of a level move together.
+    */
+   if ((offset & 31) == 0)
+      offset = align(offset, 64);
+   if ((row_bytes & 63) != 0 || (offset & 63) != 0 || (uint64_t)offset + (uint64_t)row_bytes * h > buf->pr->width0)
+      return NULL;
+   struct pipe_resource t = { 0 };
+   t.target = PIPE_TEXTURE_2D;
+   t.format = mtl_format(format);
+   if (t.format == PIPE_FORMAT_NONE || util_format_is_compressed(t.format) || util_format_is_depth_or_stencil(t.format) ||
+       row_bytes < (size_t)util_format_get_blocksize(t.format) * w)
+      return NULL;
+   t.width0 = w;
+   t.height0 = h;
+   t.depth0 = t.array_size = 1;
+   t.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHADER_IMAGE;
+   lvmtl_res *r = calloc(1, sizeof(*r));
+   struct winsys_handle hd = { .type = WINSYS_HANDLE_TYPE_KMS };
+   LOCK;
+   if (screen->is_format_supported(screen, t.format, t.target, 0, 0, t.bind | PIPE_BIND_RENDER_TARGET))
+      t.bind |= PIPE_BIND_RENDER_TARGET;
+   if (r && screen->is_format_supported(screen, t.format, t.target, 0, 0, t.bind) &&
+       screen->resource_get_handle(screen, pctx, buf->pr, &hd, 0)) {
+      hd.stride = row_bytes;
+      hd.offset = offset;
+      hd.modifier = 0;                 /* linear */
+      r->pr = screen->resource_from_handle(screen, &t, &hd, 0);
+      if (r->pr && !buf->mem && (buf->mem = calloc(1, sizeof(*buf->mem)))) {
+         buf->mem->ref = 1;
+         buf->end = buf->pr->width0;
+      }
+      if (r->pr && buf->mem) {
+         r->mem = buf->mem;
+         r->mem->ref++;
+         r->off = offset;
+         r->end = offset + row_bytes * h;
+      }
+   }
+   UNLOCK;
+   if (!r || !r->pr) {
+      static int told;
+      if (told++ < 8)
+         fprintf(stderr, "lvmtl: no texture %ux%u fmt %u in a buffer of %u bytes (offset %zu, rows of %zu, handle %u, bind %x)\n",
+                 w, h, format, buf->pr->width0, offset, row_bytes, hd.handle, t.bind);
+      free(r);
+      return NULL;
+   }
+   return r;
+}
+
+/*
+ * lavender: one plane of a two-plane 8-bit 4:2:0 IOSurface ('420f', '420v') as a texture in the surface's own memory:
+ * luma R8, chroma pairs RG8, from offset (bytes from the surface's base) with rows of row_bytes. Without it every such
+ * plane a Metal client used (the camera's video stabilisation in mediaserverd) was copied in by the CPU before and out
+ * after each command buffer: mediaserverd at 130-280 % CPU after a photo, and the capture graph's stop timed out
+ * (mediaserverd SIGTRAP in -[BWGraph stop:]). NULL: not such a plane, or rows the GPU cannot take (the caller copies).
+ */
+LVMTL_EXPORT lvmtl_res *
+lvmtl_texture_iosurface_plane(uint32_t surface_id, unsigned format, unsigned w, unsigned h, uint32_t offset, uint32_t row_bytes)
+{
+   struct redwood_drm_surface s = { .surface = surface_id };
+   if (query_fd < 0 || redwood_drm_surface(query_fd, &s) != 0 || s.planes != 2)
+      return NULL;
+   if (s.pixel_format != 0x34323066 /* '420f' */ && s.pixel_format != 0x34323076 /* '420v' */)
+      return NULL;
+   if ((row_bytes & 63) != 0 || (offset & 63) != 0 || (uint64_t)s.offset + offset + (uint64_t)row_bytes * h > s.size)
+      return NULL;
+   struct pipe_resource t = { 0 };
+   t.target = PIPE_TEXTURE_2D;
+   t.format = mtl_format(format);
+   if (t.format != PIPE_FORMAT_R8_UNORM && t.format != PIPE_FORMAT_R8G8_UNORM && t.format != PIPE_FORMAT_R16_UINT)
+      return NULL;
+   t.width0 = w;
+   t.height0 = h;
+   t.depth0 = t.array_size = 1;
+   t.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET | PIPE_BIND_SHADER_IMAGE;
+   struct winsys_handle hd = { .type = WINSYS_HANDLE_TYPE_FD };
+   hd.handle = surface_id;
+   hd.stride = row_bytes;
+   hd.offset = s.offset + offset;
+   hd.size = s.size;
+   lvmtl_res *r = calloc(1, sizeof(*r));
+   LOCK;
+   r->pr = screen->resource_from_handle(screen, &t, &hd, 0);
+   if (r->pr)
+      mem_of_surface(r, surface_id, offset, offset + row_bytes * h);
    UNLOCK;
    if (!r->pr) {
       free(r);
@@ -842,6 +1079,7 @@ lvmtl_res_destroy(lvmtl_res *r)
       pipe_buffer_unmap(pctx, r->xfer);
    pipe_sampler_view_reference(&r->view, NULL);
    pipe_resource_reference(&r->pr, NULL);
+   mem_release(r);
    UNLOCK;
    free(r);
 }
@@ -865,12 +1103,19 @@ fb_release(void)
    memset(&fb, 0, sizeof(fb));
 }
 
+static lvmtl_res *pass_color[LVMTL_MAX_COLOR];
+
 LVMTL_EXPORT void
 lvmtl_pass_begin(const struct lvmtl_pass *p)
 {
    union pipe_color_union cc[LVMTL_MAX_COLOR];
    unsigned clear = 0;
    LOCK;
+   mem_order(p->color, LVMTL_MAX_COLOR);
+   for (int i = 0; i < LVMTL_MAX_COLOR; i++) {
+      pass_color[i] = p->color[i];
+      mem_written(p->color[i]);
+   }
    fb_release();
    fb.width = p->width;
    fb.height = p->height;
@@ -998,11 +1243,11 @@ bind_stage(enum pipe_shader_type st, const struct lvmtl_stage *s)
    for (unsigned i = 0; i < s->ntex; i++)
       v[i] = s->tex[i] ? view(s->tex[i]) : NULL;
    pctx->set_sampler_views(pctx, st, 0, s->ntex, LVMTL_MAX_TEX - s->ntex, false, v);
-   void *smp[LVMTL_MAX_TEX];
+   /* every slot: freedreno reads all the bound ones for the border colours, also those this shader does not use */
+   void *smp[LVMTL_MAX_TEX] = { 0 };
    for (unsigned i = 0; i < s->nsamp; i++)
       smp[i] = s->samp[i];
-   if (s->nsamp)
-      pctx->bind_sampler_states(pctx, st, 0, s->nsamp, smp);
+   pctx->bind_sampler_states(pctx, st, 0, LVMTL_MAX_TEX, smp);
    if (s->nimg) {
       struct pipe_image_view iv[8];
       memset(iv, 0, sizeof(iv));
@@ -1046,6 +1291,11 @@ lvmtl_draw(const struct lvmtl_draw *d)
       UNLOCK;
       return;
    }
+   mem_order(d->vs.tex, d->vs.ntex);
+   mem_order(d->fs.tex, d->fs.ntex);
+   mem_order(d->ssbo, d->nssbo);
+   for (unsigned n = 0; n < LVMTL_MAX_COLOR; n++)
+      mem_written(pass_color[n]);      /* (again: a submission in the middle of the pass forgot it) */
    struct lvmtl_stage fs = d->fs;
    for (unsigned n = 0; n < LVMTL_MAX_COLOR; n++) {
       unsigned slot = d->fbtex[n];
@@ -1133,6 +1383,13 @@ lvmtl_draw(const struct lvmtl_draw *d)
 static void
 dispatch_locked(const struct lvmtl_dispatch *d)
 {
+   mem_order(d->cs.tex, d->cs.ntex);
+   mem_order(d->cs.img, MIN2(d->cs.nimg, 8));
+   mem_order(d->ssbo, d->nssbo);
+   for (unsigned i = 0; i < d->cs.nimg && i < 8; i++)
+      mem_written(d->cs.img[i]);
+   for (unsigned i = 0; i < d->nssbo; i++)
+      mem_written(d->ssbo[i]);          /* (which of them a kernel writes is not known here) */
    pctx->bind_compute_state(pctx, d->cs.shader);
    struct pipe_shader_buffer sb[LVMTL_MAX_BUF] = { 0 };
    for (unsigned i = 0; i < d->nssbo; i++) {

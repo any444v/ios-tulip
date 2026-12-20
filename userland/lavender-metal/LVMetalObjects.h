@@ -48,6 +48,7 @@ NSUInteger lv_bpp(MTLPixelFormat f);
 	uint32_t _stagedSeed;
 	BOOL _stagedYUV;                /* a whole 4:2:0 two-plane surface (pixel format 540): a Y Cb Cr 1 RGBA8 copy */
 	id _memOwner;                   /* a texture on a buffer's memory (newTextureWithDescriptor:offset:bytesPerRow:): the buffer */
+	BOOL _inBuffer;                 /* _gpu is that memory itself, not a copy */
 }
 @property (nonatomic, readonly) MTLTextureType textureType;
 @property (nonatomic, readonly) MTLPixelFormat pixelFormat;
