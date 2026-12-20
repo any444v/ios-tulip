@@ -1,0 +1,135 @@
+tulip: keep the wall clock across boots as an offset to the PM660 RTC
+
+Writing the RTC is refused (SWEET RTC: set ... -> -4), so every boot began
+in January 1970 until timed set the clock. Daemons stamped their history
+with those dates and then walked the gap day by day: dasd's widget budget
+modulation kept coreduetd at ~100% CPU, Powerlog archived 1991, 1992, ...
+one day at a time. Save wall - RTC to /private/var/db/lv-rtc-offset when
+the clock is set, and apply it in bsd_init before launchd starts.
+
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 7c999c9..6fbe908 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -1025,6 +1025,7 @@ static uint64_t rtc_host_secs, rtc_host_abs;
+ static volatile bool rtc_calendar_ready;
+ 
+ int sweet_rtc_set(uint32_t secs);
++void tulip_rtc_offset_save(uint32_t wall, uint32_t rtc);    /* bsd/dev/topaz_fw.c (tulip 2020) */
+ 
+ int
+ sweet_rtc_get(uint32_t *secs)
+@@ -1073,6 +1074,9 @@ sweet_rtc_set(uint32_t secs)
+ 		r = rtc_read32(&back);
+ 	}
+ 	printf("SWEET RTC: set %u -> %d, reads back %u\n", secs, r, back);
++	if (r != 0 && rtc_read32(&back) == 0) {
++		tulip_rtc_offset_save(secs, back);      /* tulip 2020: the RTC stays as it is: keep an offset to it */
++	}
+ 	return r;
+ }
+ 
+diff --git a/bsd/dev/topaz_fw.c b/bsd/dev/topaz_fw.c
+index 4d52b00..1ae3519 100644
+--- a/bsd/dev/topaz_fw.c
++++ b/bsd/dev/topaz_fw.c
+@@ -742,3 +742,82 @@ lavender_userland_install(void)
+ 	printf("LVINSTALL done: %d file(s) changed%s\n", changed, changed ? " (in effect from the next boot)" : "");
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
++
++/*
++ * tulip 2020: the wall clock across boots. The PM660 RTC counts seconds, but writing it is
++ * refused (SPMI -4: Android keeps the wall clock as an offset to it), so every boot started in
++ * January 1970 until timed set the clock. Daemons stamped their history with those dates and
++ * later walked the gap day by day (dasd widget budgets through coreduetd, Powerlog archives).
++ * Keep the same kind of offset here: saved when the clock is set, applied before launchd.
++ */
++#include <kern/clock.h>
++
++#define TULIP_RTC_OFFSET_FILE   "/private/var/db/lv-rtc-offset"
++#define TULIP_RTC_SANE_SECS     1700000000ULL   /* 2023-11: anything earlier is the bare RTC */
++
++void tulip_rtc_offset_save(uint32_t wall, uint32_t rtc);
++void tulip_rtc_restore(void);
++extern int sweet_rtc_get(uint32_t *secs);       /* bsd/dev/sweet_usb.c */
++
++static uint64_t tulip_rtc_saved;
++
++void
++tulip_rtc_offset_save(uint32_t wall, uint32_t rtc)
++{
++	char buf[24];
++	uint64_t off;
++	int n, err;
++
++	if ((uint64_t)wall < TULIP_RTC_SANE_SECS || rtc >= wall || !topaz_root_mounted()) {
++		return;
++	}
++	off = (uint64_t)wall - rtc;
++	if (tulip_rtc_saved != 0 && (off > tulip_rtc_saved ? off - tulip_rtc_saved : tulip_rtc_saved - off) < 2) {
++		return;
++	}
++	n = snprintf(buf, sizeof(buf), "%llu\n", off);
++	err = lv_write(TULIP_RTC_OFFSET_FILE, (const uint8_t *)buf, (size_t)n);
++	if (err == 0 || err == -1) {
++		tulip_rtc_saved = off;
++	}
++	printf("SWEET RTC: offset %llu saved: %d\n", off, err);
++}
++
++void
++tulip_rtc_restore(void)
++{
++	clock_sec_t secs = 0;
++	clock_usec_t usecs = 0;
++	void *data = NULL;
++	size_t size = 0;
++	uint64_t off = 0, now;
++	uint32_t rtc = 0;
++	int err;
++
++	clock_get_calendar_microtime(&secs, &usecs);
++	if ((uint64_t)secs >= TULIP_RTC_SANE_SECS) {
++		return;
++	}
++	if (sweet_rtc_get(&rtc) != 0) {
++		printf("SWEET RTC: not running, no offset applied\n");
++		return;
++	}
++	secs = rtc;
++	err = topaz_fw_read(TULIP_RTC_OFFSET_FILE, &data, &size);
++	if (err != 0) {
++		printf("SWEET RTC: no saved offset (%d), the clock stays at %lu until it is set\n", err, (unsigned long)secs);
++		return;
++	}
++	for (size_t i = 0; i < size && ((const char *)data)[i] >= '0' && ((const char *)data)[i] <= '9'; i++) {
++		off = off * 10 + (uint64_t)(((const char *)data)[i] - '0');
++	}
++	topaz_fw_free(data, size);
++	now = (uint64_t)secs + off;
++	if (off == 0 || now < TULIP_RTC_SANE_SECS || now > 0xffffffffULL) {
++		printf("SWEET RTC: saved offset %llu not used (clock %lu)\n", off, (unsigned long)secs);
++		return;
++	}
++	tulip_rtc_saved = off;
++	clock_set_calendar_microtime((clock_sec_t)now, 0);
++	printf("SWEET RTC: calendar %lu + saved offset %llu -> %llu\n", (unsigned long)secs, off, now);
++}
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index bb2a2bf..02c2782 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1043,6 +1043,12 @@ bsd_init(void)
+ 	bsd_init_kprintf("calling siginit\n");
+ 	siginit(kernproc);
+ 
++	{
++		/* tulip 2020: the wall clock from the RTC and the saved offset, before launchd (bsd/dev/topaz_fw.c) */
++		extern void tulip_rtc_restore(void);
++		tulip_rtc_restore();
++	}
++
+ 	bsd_init_kprintf("calling bsd_utaskbootstrap\n");
+ 	bsd_utaskbootstrap();
+ 
