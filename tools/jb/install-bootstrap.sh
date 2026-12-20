@@ -51,12 +51,29 @@ apps)
 	scp -q -F $K/config $DL/org.coolstar.sileo_*_iphoneos-arm64.deb $DL/com.opa334.trollstorehelper_*_iphoneos-arm64.deb \
 		$tmp/TrollStore.tar tulip:/var/jb/var/root/
 	rm -rf "$tmp"
+	# Sileo fixes:
+	# - it picks its tool paths (mv, rm, cp...) by jailbreak marker files; with none it uses the
+	#   rootful /bin/mv and friends, which do not exist, so refreshed repo files never land
+	# - its giveMeRoot checks the parent against the hardcoded /Applications/Sileo.app/Sileo
+	# - CFNetwork downloads of a non-container mobile app go to /var/mobile/tmp: without it every
+	#   download fails with "No such file or directory"
+	S 'set -e
+	   touch /var/jb/.procursus_strapped /var/jb/.installed_dopamine
+	   mkdir -p /var/mobile/tmp /Applications/Sileo.app /var/jb/var/lib/apt/sileolists/partial
+	   chown mobile:mobile /var/mobile/tmp; chmod 755 /var/mobile/tmp
+	   chown -R mobile:mobile /var/jb/var/lib/apt/sileolists
+	   ln -sf /var/jb/Applications/Sileo.app/Sileo /Applications/Sileo.app/Sileo'
 	S 'set -e; cd /var/jb/var/root
 	   dpkg -i org.coolstar.sileo_*_iphoneos-arm64.deb com.opa334.trollstorehelper_*_iphoneos-arm64.deb
 	   mkdir -p ts; tar -xf TrollStore.tar -C ts
 	   ts/TrollStore.app/trollstorehelper install-trollstore /var/jb/var/root/TrollStore.tar >/dev/null 2>&1
 	   rm -rf ts *.deb TrollStore.tar
 	   uicache -l | grep -iE "troll|sileo"'
+	# The bootstrap ships libkrw0 without a libkrw0-plugin provider, which leaves apt broken
+	# ("unmet dependencies") and blocks every install; libkrw0-tfp0 provides it (needs Wi-Fi)
+	S 'export PATH=/var/jb/usr/bin:/var/jb/usr/sbin:$PATH
+	   apt-get update -qq && apt-get install -y -qq libkrw0-tfp0 && apt-get check' ||
+		echo "apt: libkrw0-tfp0 not installed, run apt-get install libkrw0-tfp0 on the phone"
 	;;
 *)
 	sed -n '2,13p' "$0"; exit 1;;
