@@ -1,0 +1,239 @@
+From b2ecb17dbf0a0e8cf0885b7189a8a55250559755 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Sun, 20 Dec 2026 02:47:13 +0000
+Subject: [PATCH] lavender: the slots of freed user tables are used again
+
+---
+ osfmk/arm/pmap/pmap_shadow.c | 99 ++++++++++++++++++++++++++++--------
+ 1 file changed, 77 insertions(+), 22 deletions(-)
+
+diff --git a/osfmk/arm/pmap/pmap_shadow.c b/osfmk/arm/pmap/pmap_shadow.c
+index 5512a82..aaf2663 100644
+--- a/osfmk/arm/pmap/pmap_shadow.c
++++ b/osfmk/arm/pmap/pmap_shadow.c
+@@ -60,6 +60,8 @@ struct lvm_tbl {
+ 	uint32_t user;                  /* lavender (mk_mixuser.py): a user table's slot, slices made one by one (0 = none) */
+ 	uint32_t slice[LVM_SLICES];     /* mirror L3 tables, PA >> 12; fixed once the slot is published */
+ 	uint64_t va;                    /* the 32 MiB the primary table maps (mk_mixcore.py: AT self-check) */
++	uint32_t next;                  /* (mk_mixslots.py) its chain: slot number + 1, 0 = the last; kept until the slot is used again */
++	uint32_t fnext;                 /* ... and the free list's */
+ };
+ 
+ uint32_t lv_mix_live;                   /* hooks on; set once by the mirror thread */
+@@ -72,6 +74,10 @@ static uint32_t lvm_max_pages = 4096;
+ 
+ static struct lvm_tbl *lvm_tbls;
+ static uint32_t lvm_ntbls;
++/* lavender (mk_mixslots.py): chains, the free list, slots never used yet (under lvm_hash_lock); lvm_hseq: slots used again */
++static uint32_t *lvm_head, lvm_sfree, lvm_sused, lvm_hseq;
++static uint64_t lvm_sback;
++#define LVM_KSLOTS      1024u           /* slots only a kernel table may take */
+ static pmap_paddr_t *lvm_pages;         /* every 16 KiB page the mirror took, to free it later */
+ static uint32_t lvm_npages;
+ static pmap_paddr_t lvm_pool;           /* free zeroed 4 KiB tables, linked through their first word */
+@@ -140,7 +146,7 @@ static void
+ lvm_missed(void)
+ {
+ 	os_atomic_inc(&lvm_miss, relaxed);
+-	if (os_atomic_load(&lvm_ntbls, relaxed) < lvm_nslots / 2 &&
++	if (os_atomic_load(&lvm_ntbls, relaxed) < lvm_nslots &&
+ 	    (os_atomic_load(&lvm_npages, relaxed) < lvm_max_pages || os_atomic_load(&lvm_pool_n, relaxed) > LVM_SLICES)) {
+ 		pmap_shadow_request_resync();
+ 	}
+@@ -172,23 +178,28 @@ lvm_l2e(tt_entry_t e, const struct lvm_tbl *t, uint32_t n)
+ 	return 0;
+ }
+ 
+-/* lock-free: slots are never removed, the key is published after the slices */
++/* lock-free: the key is published after the slices; see mk_mixslots.py */
+ static struct lvm_tbl *
+ lvm_find(vm_offset_t tbl)
+ {
+-	uint32_t mask = lvm_nslots - 1, h = lvm_hash(tbl) & mask;
++	const uint32_t h = lvm_hash(tbl) & (lvm_nslots - 1);
+ 
+-	for (uint32_t i = 0; i < lvm_nslots; i++) {
+-		uint64_t k = os_atomic_load(&lvm_tbls[h].key, acquire);
+-		if (k == (uint64_t)tbl) {
+-			return &lvm_tbls[h];
++	for (;;) {
++		const uint32_t seq = os_atomic_load(&lvm_hseq, acquire);
++		uint32_t i = os_atomic_load(&lvm_head[h], acquire), n = 0;
++
++		for (; i != 0 && n <= lvm_nslots; n++) {
++			struct lvm_tbl *t = &lvm_tbls[i - 1];
++			if (os_atomic_load(&t->key, acquire) == (uint64_t)tbl) {
++				return t;
++			}
++			i = os_atomic_load(&t->next, acquire);
+ 		}
+-		if (k == 0) {
++		os_atomic_thread_fence(acquire);
++		if (os_atomic_load(&lvm_hseq, relaxed) == seq) {
+ 			return NULL;
+ 		}
+-		h = (h + 1) & mask;
+ 	}
+-	return NULL;
+ }
+ 
+ /* stripe lock of tbl held, tbl not in the hash */
+@@ -198,25 +209,55 @@ lvm_insert(vm_offset_t tbl, vm_map_address_t va, const uint32_t *slice, uint32_t
+ 	struct lvm_tbl *t = NULL;
+ 
+ 	lck_spin_lock(&lvm_hash_lock);
+-	if (lvm_ntbls < lvm_nslots / 2) {
+-		uint32_t mask = lvm_nslots - 1, h = lvm_hash(tbl) & mask;
+-		while (lvm_tbls[h].key != 0) {
+-			h = (h + 1) & mask;
++	if (lvm_ntbls < lvm_nslots - (user ? LVM_KSLOTS : 0)) {
++		const uint32_t h = lvm_hash(tbl) & (lvm_nslots - 1);
++		if (lvm_sfree != 0) {
++			t = &lvm_tbls[lvm_sfree - 1];
++			lvm_sfree = t->fnext;
++			os_atomic_inc(&lvm_hseq, relaxed);      /* a reader may stand on its old link */
++			os_atomic_thread_fence(release);
++		} else {
++			t = &lvm_tbls[lvm_sused++];
+ 		}
+-		t = &lvm_tbls[h];
+ 		for (uint32_t k = 0; k < LVM_SLICES; k++) {
+ 			t->slice[k] = slice[k];
+ 		}
+ 		t->live = user;         /* a user slot is live at once: its slices are made one by one */
+ 		t->user = user;
+ 		t->va = va;
++		os_atomic_store(&t->next, lvm_head[h], release);
+ 		os_atomic_store(&t->key, (uint64_t)tbl, release);
++		os_atomic_store(&lvm_head[h], (uint32_t)(t - lvm_tbls) + 1, release);
+ 		lvm_ntbls++;
+ 	}
+ 	lck_spin_unlock(&lvm_hash_lock);
+ 	return t;
+ }
+ 
++/* stripe lock of tbl held: the slot of a user table that is freed, its slices taken away already */
++static void
++lvm_remove(struct lvm_tbl *t, vm_offset_t tbl)
++{
++	const uint32_t me = (uint32_t)(t - lvm_tbls) + 1;
++
++	lck_spin_lock(&lvm_hash_lock);
++	uint32_t *at = &lvm_head[lvm_hash(tbl) & (lvm_nslots - 1)];
++	while (*at != 0 && *at != me) {
++		at = &lvm_tbls[*at - 1].next;
++	}
++	if (*at == me) {
++		os_atomic_store(&t->key, 0, release);
++		os_atomic_store(at, t->next, release);
++		t->live = 0;
++		t->user = 0;
++		t->fnext = lvm_sfree;
++		lvm_sfree = me;
++		lvm_ntbls--;
++		lvm_sback++;
++	}
++	lck_spin_unlock(&lvm_hash_lock);
++}
++
+ static pmap_paddr_t
+ lvm_take(void)
+ {
+@@ -315,7 +356,7 @@ pmap_shadow_kpte_written(const pt_entry_t *ptep)
+ 	}
+ 	lck_spin_t *l = lvm_stripe_of(tbl);
+ 	boolean_t s = lvm_lock(l);
+-	if (t == NULL) {
++	if (t == NULL || t->key != (uint64_t)tbl) {
+ 		t = lvm_find(tbl);
+ 	}
+ 	if (t != NULL && t->live) {
+@@ -352,7 +393,8 @@ lvm_unuser(struct lvm_tbl *t, vm_offset_t tbl)
+ 	if (ok) {
+ 		lck_spin_t *l = lvm_stripe_of(tbl);
+ 		boolean_t s = lvm_lock(l);
+-		for (uint32_t k = 0; k < LVM_SLICES; k++) {
++		ok = t->key == (uint64_t)tbl;
++		for (uint32_t k = 0; ok && k < LVM_SLICES; k++) {
+ 			if (t->slice[k] == 0) {
+ 				if (n == 0) {
+ 					ok = false;
+@@ -1443,9 +1485,14 @@ lvm_ufill_once(pmap_t pmap, struct lvm_ush *sh, vm_map_address_t va)
+ 	}
+ 	lck_spin_t *l = lvm_stripe_of(tbl);
+ 	boolean_t s = lvm_lock(l);
+-	if (t == NULL) {
++	if (t == NULL || t->key != (uint64_t)tbl) {
+ 		t = lvm_find(tbl);
+ 	}
++	if (spa == 0 && (t == NULL || t->slice[k] == 0)) {
++		lvm_unlock(l, s);
++		ret = -3;               /* (mk_mixslots.py) gone meanwhile: start again, with a table in hand */
++		goto out;
++	}
+ 	if (t == NULL) {
+ 		uint32_t z[LVM_SLICES] = { 0 };
+ 		t = lvm_insert(tbl, va & ~(LVM_L2_SIZE - 1), z, 1);
+@@ -1659,12 +1706,17 @@ pmap_shadow_utable_freed(vm_offset_t tbl)
+ 	}
+ 	lck_spin_t *l = lvm_stripe_of(tbl);
+ 	boolean_t s = lvm_lock(l);
++	if (t->key != (uint64_t)tbl || !t->user) {
++		lvm_unlock(l, s);
++		return;
++	}
+ 	for (uint32_t k = 0; k < LVM_SLICES; k++) {
+ 		if (t->slice[k] != 0) {
+ 			pa[n++] = (pmap_paddr_t)t->slice[k] << 12;
+ 			t->slice[k] = 0;
+ 		}
+ 	}
++	lvm_remove(t, tbl);             /* (mk_mixslots.py) */
+ 	lvm_unlock(l, s);
+ 	if (n == 0) {
+ 		return;
+@@ -1770,12 +1822,13 @@ lvm_utrim(void)
+ 	flush_mmu_tlb();
+ 	for (uint32_t h = 0; h < lvm_nslots && n < lvm_trim_cap; h++) {
+ 		struct lvm_tbl *t = &lvm_tbls[h];
+-		if (os_atomic_load(&t->key, relaxed) == 0 || !t->user) {
++		const uint64_t key = os_atomic_load(&t->key, acquire);
++		if (key == 0 || !t->user) {
+ 			continue;
+ 		}
+-		lck_spin_t *l = lvm_stripe_of((vm_offset_t)t->key);
++		lck_spin_t *l = lvm_stripe_of((vm_offset_t)key);
+ 		lck_spin_lock(l);
+-		for (uint32_t k = 0; k < LVM_SLICES && n < lvm_trim_cap; k++) {
++		for (uint32_t k = 0; t->key == key && t->user && k < LVM_SLICES && n < lvm_trim_cap; k++) {
+ 			if (t->slice[k] != 0) {
+ 				lvm_trim_buf[n++] = (pmap_paddr_t)t->slice[k] << 12;
+ 				t->slice[k] = 0;
+@@ -1819,7 +1872,7 @@ lvm_ucheck(uint64_t *slots, uint64_t *slices, uint64_t *links, uint64_t *first)
+ 		lck_spin_t *l = lvm_stripe_of((vm_offset_t)key);
+ 		boolean_t s = lvm_lock(l);
+ 		for (uint32_t k = 0; k < LVM_SLICES; k++) {
+-			if (t->slice[k] == 0) {
++			if (t->key != key || t->slice[k] == 0) {
+ 				continue;
+ 			}
+ 			(*slices)++;
+@@ -1902,6 +1955,7 @@ lvm_uverify(void)
+ 	    os_atomic_load(&lvm_ufix, relaxed), os_atomic_load(&lvm_ucleared, relaxed), os_atomic_load(&lvm_ufreed, relaxed),
+ 	    os_atomic_load(&lvm_ubroken, relaxed), os_atomic_load(&lvm_uloop, relaxed), os_atomic_load(&lvm_unoslot, relaxed),
+ 	    bad, first, os_atomic_load(&lvm_pool_n, relaxed));
++	printf("LVMIX slots: %u of %u taken, %u ever, %llu given back\n", lvm_ntbls, lvm_nslots, lvm_sused, lvm_sback);
+ 	printf("LVMIX trim: %llu trims, slices freed %llu, user slices now %u (budget %u), pages %u of %u\n", lvm_trims,
+ 	    lvm_trim_freed, os_atomic_load(&lvm_uslices, relaxed), lvm_uslices_max, lvm_npages, lvm_max_pages);
+ 	{
+@@ -2045,6 +2099,7 @@ lvm_startup(void)
+ 		lck_spin_init(&lvm_stripe[i], &lvm_grp, LCK_ATTR_NULL);
+ 	}
+ 	lvm_tbls = zalloc_permanent(sizeof(struct lvm_tbl) * lvm_nslots, ZALIGN(struct lvm_tbl));
++	lvm_head = zalloc_permanent(sizeof(uint32_t) * lvm_nslots, ZALIGN(uint32_t));
+ 	lvm_pages = zalloc_permanent(sizeof(pmap_paddr_t) * lvm_max_pages, ZALIGN(pmap_paddr_t));
+ 	if (kernel_thread_start_priority(lvm_thread, NULL, MINPRI_KERNEL, &th) != KERN_SUCCESS) {
+ 		printf("LVMIX: no thread, mirror off\n");
+-- 
+2.53.0
+

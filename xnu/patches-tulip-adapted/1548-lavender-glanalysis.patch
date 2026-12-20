@@ -1,0 +1,25 @@
+From c218bdd194886e1d1f26f31dd45962c18dc8258d Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Sun, 20 Dec 2026 02:47:13 +0000
+Subject: [PATCH] lavender: the GL loader also into the photo analysis daemons
+
+---
+ bsd/kern/kern_exec.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 8590682..b5167a3 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5654,7 +5654,7 @@ exec_inject_env(struct image_params *imgp, char *env, size_t size)
+ 			strlcpy(exec_inject_conf, arg, sizeof(exec_inject_conf));
+ 		} else if (exec_inject_conf[0] == 0) {
+ 			/* lavender (xnu/src/mk_glsoft.py): the GL loader for CoreImage in mediaserverd (softpipe) */
+-			strlcpy(exec_inject_conf, "/usr/lib/libtopaz-inject.dylib mediaserverd Preferences", sizeof(exec_inject_conf));     /* (mk_glprefs.py) */
++			strlcpy(exec_inject_conf, "/usr/lib/libtopaz-inject.dylib mediaserverd Preferences mediaanalysisd photoanalysisd", sizeof(exec_inject_conf));     /* (mk_glprefs.py) */
+ 		}
+ 		exec_inject_loaded = 1;
+ 	}
+-- 
+2.53.0
+

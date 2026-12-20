@@ -1,0 +1,41 @@
+From d377c5220cd365f5ab6fe2ada92ee57c96556d72 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Sun, 20 Dec 2026 07:50:07 +0000
+Subject: [PATCH] lavender: iOS gets the focus region of every frame
+
+---
+ iokit/Kernel/arm/LavenderIsp.cpp | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/iokit/Kernel/arm/LavenderIsp.cpp b/iokit/Kernel/arm/LavenderIsp.cpp
+index e8bf762..bb4c312 100644
+--- a/iokit/Kernel/arm/LavenderIsp.cpp
++++ b/iokit/Kernel/arm/LavenderIsp.cpp
+@@ -173,6 +173,7 @@ static uint32_t s_isp_meta = 0x9f, s_isp_focus = 128, s_isp_live_ch, s_isp_mean
+ static uint32_t s_af_log = 60, s_af_log_n;                       /* (mk_af.py) lv_af_log: AF step lines */
+ static uint32_t isp_meta_fill(uint8_t *m, uint32_t size, uint32_t at, uint32_t wout, uint32_t hout, uint32_t *offs);
+ static void isp_put16(uint8_t *b, uint32_t len, uint32_t off, uint16_t v);
++static bool isp_af_box(uint32_t *b);    /* (mk_afzoom.py) */
+ extern "C" void lv_cam_live_exp(uint32_t *lines, uint32_t *gain, uint32_t *vts);        /* bsd/dev/sweet_cam.c */
+ struct isp_mot {
+ 	uint64_t ts;
+@@ -3549,7 +3550,15 @@ isp_meta_fill(uint8_t *m, uint32_t size, uint32_t at, uint32_t wout, uint32_t ho
+ 			isp_put32(b, len, 0xad8, s_afs.focustag);
+ 			isp_put32(b, len, 0x09c, 0xffff);
+ 			isp_put16(b, len, 0xaa2, 1);
+-			isp_put32(b, len, 0xd20, 0xffffffff);
++			/* lavender (mk_ispfocus.py): the focus region: its type, then x, y, width, height of 1000 */
++			uint32_t f[4] = { 0, 0, 1000, 1000 };
++			(void)isp_af_box(f);
++			for (uint32_t i = 0; i < 2; i++) {
++				const uint32_t side = f[2 + i] < 300 ? f[2 + i] : 300;
++				isp_put16(b, len, 0xd24 + 2 * i, (uint16_t)(f[i] + (f[2 + i] - side) / 2));
++				isp_put16(b, len, 0xd28 + 2 * i, (uint16_t)side);
++			}
++			isp_put32(b, len, 0xd20, 0);
+ 			isp_put16(b, len, 0xd3c, 1);
+ 			isp_put16(b, len, 0xd3e, focus);
+ 			break;
+-- 
+2.53.0
+

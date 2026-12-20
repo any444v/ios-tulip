@@ -1,0 +1,49 @@
+From 767dd68b090dbdfc5497fcaf52d48a920c33f234 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Sun, 20 Dec 2026 06:33:11 +0000
+Subject: [PATCH] lavender: the GPU's hang report reads memory without mapping
+ it
+
+---
+ iokit/Kernel/arm/TopazAdreno.cpp | 15 ++++++++-------
+ 1 file changed, 8 insertions(+), 7 deletions(-)
+
+diff --git a/iokit/Kernel/arm/TopazAdreno.cpp b/iokit/Kernel/arm/TopazAdreno.cpp
+index 100bafa..3c911ae 100644
+--- a/iokit/Kernel/arm/TopazAdreno.cpp
++++ b/iokit/Kernel/arm/TopazAdreno.cpp
+@@ -1375,6 +1375,7 @@ redwood_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t co
+ }
+ 
+ static uint64_t *l3_for(uint64_t va, bool create);
++extern "C" unsigned int ml_phys_read_word_64(addr64_t paddr);
+ 
+ /* lavender (mk_hangdumpsmmu.py): n dwords at GPU address va behind the SMMU, a page at a time, 8 a line */
+ static void
+@@ -1390,16 +1391,16 @@ hang_words_smmu(const char *why, const char *what, uint64_t va, uint32_t n)
+ 			IOLog("TopazGPU: %s: %s+%03x: GPU address %#llx not mapped\n", why, what, done, at);
+ 			return;
+ 		}
+-		vm_offset_t m = ml_io_map((vm_offset_t)(pte & 0xffffffff000ull), 0x1000);
+-		if (m == 0) {
+-			return;
+-		}
+-		volatile uint32_t *w = (volatile uint32_t *)(m + (at & 0xfff));
++		const uint64_t pa = (pte & 0xffffffff000ull) + (at & 0xfff);
+ 		uint32_t here = (uint32_t)((0x1000 - (at & 0xfff)) / 4);
+ 		here = here < n - done ? here : n - done;
+ 		for (uint32_t i = 0; i < here; i += 8) {
+-			IOLog("TopazGPU: %s: %s+%03x: %08x %08x %08x %08x %08x %08x %08x %08x\n", why, what, done + i, w[i], w[i + 1],
+-			    w[i + 2], w[i + 3], w[i + 4], w[i + 5], w[i + 6], w[i + 7]);
++			uint32_t w[8] = { 0 };
++			for (uint32_t k = 0; k < 8 && i + k < here; k++) {
++				w[k] = ml_phys_read_word_64(pa + 4 * (i + k));  /* (mk_hangread.py) */
++			}
++			IOLog("TopazGPU: %s: %s+%03x: %08x %08x %08x %08x %08x %08x %08x %08x\n", why, what, done + i, w[0], w[1],
++			    w[2], w[3], w[4], w[5], w[6], w[7]);
+ 		}
+ 		done += here;
+ 	}
+-- 
+2.53.0
+

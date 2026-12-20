@@ -1,0 +1,94 @@
+From 27527898c79d7c54a0962115cd573e4fda360587 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Sun, 20 Dec 2026 06:33:10 +0000
+Subject: [PATCH] lavender: mediaserverd has room for the GPU driver that lives
+ in it
+
+---
+ bsd/kern/kern_memorystatus.c | 18 ++++++++++++++++++
+ osfmk/kern/task.c            | 19 +++++++++++++++++++
+ 2 files changed, 37 insertions(+)
+
+diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
+index 24ecbf3..b1dcfb3 100644
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -2358,6 +2358,16 @@ current_task_can_use_entitled_range()
+  *		non-0	Failure
+  */
+ 
++/* lavender (mk_msdlimit.py): the GPU driver's memory is in mediaserverd here: no limit under 75 + lv_msd_extra (60) MB */
++int32_t lv_msd_limit(int32_t mb);
++int32_t
++lv_msd_limit(int32_t mb)
++{
++	uint32_t extra = 60;
++	(void)PE_parse_boot_argn("lv_msd_extra", &extra, sizeof(extra));
++	return mb > 0 && mb < 75 + (int32_t)extra ? 75 + (int32_t)extra : mb;
++}
++
+ int
+ memorystatus_update(proc_t p, int priority, uint64_t user_data, boolean_t is_assertion, boolean_t effective, boolean_t update_memlimit,
+     int32_t memlimit_active, boolean_t memlimit_active_is_fatal,
+@@ -2375,6 +2385,10 @@ memorystatus_update(proc_t p, int priority, uint64_t user_data, boolean_t is_ass
+ 		memlimit_active = memlimit_inactive = -1;
+ 		memlimit_active_is_fatal = memlimit_inactive_is_fatal = FALSE;
+ 	}
++	if (update_memlimit && strcmp(p->p_name, "mediaserverd") == 0) {
++		memlimit_active = lv_msd_limit(memlimit_active);
++		memlimit_inactive = lv_msd_limit(memlimit_inactive);
++	}
+ #endif
+ 
+ 	memorystatus_log_info("memorystatus_update: changing (%s) pid %d: priority %d, user_data 0x%llx\n",
+@@ -7699,6 +7713,10 @@ memorystatus_set_memlimit_properties_internal(proc_t p, memorystatus_memlimit_pr
+ 		p_entry->memlimit_active = p_entry->memlimit_inactive = -1;
+ 		p_entry->memlimit_active_attr = p_entry->memlimit_inactive_attr = 0;
+ 	}
++	if (strcmp(p->p_name, "mediaserverd") == 0) {
++		p_entry->memlimit_active = lv_msd_limit(p_entry->memlimit_active);
++		p_entry->memlimit_inactive = lv_msd_limit(p_entry->memlimit_inactive);
++	}
+ #endif
+ 	int error = 0;
+ 
+diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
+index 67c5f79..1ef918c 100644
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -6840,6 +6840,16 @@ task_footprint_exceeded(int warning, __unused const void *param0, __unused const
+ 	task = current_task();
+ 
+ 	ledger_get_limit(task->ledger, task_ledgers.phys_footprint, &max_footprint);
++	if (get_bsdtask_info(task) != NULL && strcmp(proc_name_address(get_bsdtask_info(task)), "mediaserverd") == 0) {
++		/* lavender (mk_msdlimit.py): a limit that came by another way */
++		extern int32_t lv_msd_limit(int32_t mb);
++		const int had = (int)(max_footprint >> 20), want = lv_msd_limit(had);
++		printf("LV: mediaserverd %s its memory limit: %d MB, ours %d\n", is_warning ? "nears" : "is over", had, want);
++		if (want > had) {
++			ledger_set_limit(task->ledger, task_ledgers.phys_footprint, (ledger_amount_t)want << 20, PHYS_FOOTPRINT_WARNING_LEVEL);
++			return;
++		}
++	}
+ #if CONFIG_DEFERRED_RECLAIM
+ 	if (task->deferred_reclamation_metadata != NULL) {
+ 		/*
+@@ -6933,6 +6943,15 @@ task_set_phys_footprint_limit_internal(
+ 	ledger_amount_t old;
+ 	kern_return_t ret;
+ 
++	if (new_limit_mb > 0 && get_bsdtask_info(task) != NULL &&
++	    strcmp(proc_name_address(get_bsdtask_info(task)), "mediaserverd") == 0) {        /* lavender (mk_msdlimit.py) */
++		extern int32_t lv_msd_limit(int32_t mb);
++		const int asked = new_limit_mb;
++		new_limit_mb = lv_msd_limit(asked);
++		printf("LV: mediaserverd's memory limit: %d MB, asked for %d (%s)\n", new_limit_mb, asked,
++		    memlimit_is_active ? "active" : "inactive");
++	}
++
+ 	ret = ledger_get_limit(task->ledger, task_ledgers.phys_footprint, &old);
+ 
+ 	if (ret != KERN_SUCCESS) {
+-- 
+2.53.0
+

@@ -1,0 +1,44 @@
+From 64e5999c5273d241ea197e2cd6533ce9787ac0ba Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Sun, 20 Dec 2026 13:12:48 +0000
+Subject: [PATCH] lavender: a recorded bus error is told in the log
+
+---
+ iokit/Kernel/arm/LavenderMetrics.cpp | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/iokit/Kernel/arm/LavenderMetrics.cpp b/iokit/Kernel/arm/LavenderMetrics.cpp
+index 8c8d7ee..4a56daf 100644
+--- a/iokit/Kernel/arm/LavenderMetrics.cpp
++++ b/iokit/Kernel/arm/LavenderMetrics.cpp
+@@ -11,6 +11,9 @@
+ #include <kern/clock.h>
+ #include <kern/thread.h>
+ #include <pexpert/pexpert.h>
++#include <mach/vm_param.h>
++extern "C" volatile uint32_t lv_serror_count;   /* osfmk/arm64/sleh.c (mk_serror.py) */
++extern "C" volatile uint64_t lv_serror_info[7];
+ extern "C" void lv_stall_beat_now(void);        /* lavender (mk_stall.py): bsd/dev/sweet_usb.c */
+ 
+ #define LVM_CPUS            4
+@@ -1334,6 +1337,17 @@ metrics_thread(__unused void *arg, __unused wait_result_t w)
+ 	}
+ 	for (;;) {
+ 		lv_stall_beat_now();                    /* lavender (mk_stall.py): the stall watchdog's heartbeat */
++		{
++			/* lavender (mk_serrlog.py) */
++			static uint32_t told;
++			const uint32_t have = lv_serror_count;
++			if (have != told) {
++				IOLog("LVSERR: %u bus errors (%u new): first esr %#llx pc %#llx lr %#llx cpu %llu, last pc %#llx (slide %#llx)\n", have,
++				    have - told, lv_serror_info[0], lv_serror_info[2], lv_serror_info[3], lv_serror_info[4], lv_serror_info[6],
++				    (uint64_t)vm_kernel_slide);
++				told = have;
++			}
++		}
+ 		uint64_t now = mach_absolute_time(), ns = 0;
+ 		unsigned pct[LVM_CPUS];
+ 		char line[420];
+-- 
+2.53.0
+

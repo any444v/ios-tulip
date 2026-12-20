@@ -1,0 +1,104 @@
+From f2603345414d1b14766d32abcd591d22810225f9 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Sun, 20 Dec 2026 02:47:13 +0000
+Subject: [PATCH] lavender: a thread that works on a picture is never left
+ behind
+
+---
+ iokit/Kernel/arm/LavenderIsp.cpp      | 25 ++++++++++++-------------
+ iokit/Kernel/arm/LavenderM2Scaler.cpp | 14 +++++++-------
+ 2 files changed, 19 insertions(+), 20 deletions(-)
+
+diff --git a/iokit/Kernel/arm/LavenderIsp.cpp b/iokit/Kernel/arm/LavenderIsp.cpp
+index b066611..8b6c48b 100644
+--- a/iokit/Kernel/arm/LavenderIsp.cpp
++++ b/iokit/Kernel/arm/LavenderIsp.cpp
+@@ -1778,21 +1778,20 @@ isp_fit_run(void)
+ 	IOLockUnlock(s_band_lock);
+ 	isp_band_timed(0);
+ 	AbsoluteTime end;
++	bool late = false;                 /* (mk_bandwait.py) */
+ 	clock_interval_to_deadline(300, kMillisecondScale, &end);
+ 	IOLockLock(s_band_lock);
+ 	while ((uint32_t)s_job_done < workers) {
+ 		if (IOLockSleepDeadline(s_band_lock, (void *)&s_job_done, end, THREAD_UNINT) == THREAD_TIMED_OUT) {
+-			break;
++			if (!late) {
++				LOG("camera: threads of a photo late (%u of %u done)", (uint32_t)s_job_done, workers);
++			}
++			late = true;
++			clock_interval_to_deadline(1000, kMillisecondScale, &end);
+ 		}
+ 	}
+-	const uint32_t done = (uint32_t)s_job_done;
+ 	IOLockUnlock(s_band_lock);
+ 	s_fit.on = false;
+-	if (done < workers) {
+-		LOG("camera: the band threads did not finish (%u of %u): one band from now on", done, workers);
+-		s_band_threads = 0;
+-		return false;
+-	}
+ 	return true;
+ }
+ 
+@@ -2232,19 +2231,19 @@ isp_fill_camera(SweetSurface *s)
+ 	}
+ 	if (workers != 0) {                     /* lavender (mk_ispwait.py): asleep until the last band wakes us */
+ 		AbsoluteTime end;
++		bool late = false;                 /* (mk_bandwait.py) */
+ 		clock_interval_to_deadline(200, kMillisecondScale, &end);
+ 		IOLockLock(s_band_lock);
+ 		while ((uint32_t)s_job_done < workers) {
+ 			if (IOLockSleepDeadline(s_band_lock, (void *)&s_job_done, end, THREAD_UNINT) == THREAD_TIMED_OUT) {
+-				break;
++				if (!late) {
++					LOG("camera: band threads late (%u of %u done)", (uint32_t)s_job_done, workers);
++				}
++				late = true;
++				clock_interval_to_deadline(1000, kMillisecondScale, &end);
+ 			}
+ 		}
+-		const uint32_t done = (uint32_t)s_job_done;
+ 		IOLockUnlock(s_band_lock);
+-		if (done < workers) {           /* the band threads are stuck; this thread alone from now on */
+-			LOG("camera: the band threads did not finish (%u of %u): one band from now on", done, workers);
+-			s_band_threads = 0;
+-		}
+ 	}
+ 	OSMemoryBarrier();
+ 	uint64_t ysum = 0, asum = 0, asumY = 0, an = 0, gsum = 0, gn = 0;
+diff --git a/iokit/Kernel/arm/LavenderM2Scaler.cpp b/iokit/Kernel/arm/LavenderM2Scaler.cpp
+index 5773a1a..3d7d241 100644
+--- a/iokit/Kernel/arm/LavenderM2Scaler.cpp
++++ b/iokit/Kernel/arm/LavenderM2Scaler.cpp
+@@ -639,20 +639,20 @@ m2s_scale420_split(const struct m2pic *s, const struct m2pic *d, int rot, uint32
+ 	m2s_scale420(s, d, rot, tf, x0, y0, stepx, stepy, dx, dy, dw, dh, nearest, 0, s_sj.j[1]);
+ 	IOLockLock(s_m2s_slock);
+ 	uint64_t dl;
++	bool late = false;
+ 	clock_interval_to_deadline(200, kMillisecondScale, &dl);
+ 	while (s_m2s_sdone < n) {
+ 		if (IOLockSleepDeadline(s_m2s_slock, (void *)&s_m2s_sdone, *(AbsoluteTime *)&dl, THREAD_UNINT) == THREAD_TIMED_OUT) {
+-			break;
++			/* (mk_bandwait.py) they work on this caller's picture: it stays until they are done */
++			if (!late) {
++				LOG("scaled rows: Silver bands late (%u of %u done)", s_m2s_sdone, n);
++			}
++			late = true;
++			clock_interval_to_deadline(1000, kMillisecondScale, &dl);
+ 		}
+ 	}
+-	bool ok = s_m2s_sdone >= n;
+ 	IOLockUnlock(s_m2s_slock);
+ 	OSMemoryBarrier();
+-	if (!ok) {              /* stuck bands: the whole picture here, the bands off from now on */
+-		LOG("scaled rows: the Silver bands did not finish in 200 ms; off from now on");
+-		s_m2s_sthreads = 0;
+-		m2s_scale420(s, d, rot, tf, x0, y0, stepx, stepy, dx, dy, dw, dh, nearest, 0, dh);
+-	}
+ }
+ 
+ extern "C" void lv_neon_move(const uint8_t *s, uint32_t sbpr, uint8_t *d, uint32_t dbpr, uint32_t w, uint32_t h, uint32_t px,
+-- 
+2.53.0
+
