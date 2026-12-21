@@ -19,21 +19,45 @@ if [ -f /var/jb/.tulip_uicache ]; then
 	echo "uicache -a: $?"
 	rm -f /var/jb/.tulip_uicache
 fi
-# TrollStore's apps live in /var/containers and are known to LaunchServices only: its database is built
-# again at boot here, so register them again once SpringBoard is up (refresh-all restarts SpringBoard).
+# LaunchServices may build its database again at boot, without the apps of /var/jb and TrollStore's: put back
+# what is missing, once it answers, and look again for two minutes. Not `trollstorehelper refresh-all`: that
+# builds the whole database again and kills backboardd, so the screen restarted ~3 min after every boot.
+apps() {
+	for m in /var/containers/Bundle/Application/*/_TrollStore; do
+		[ -e "$m" ] && ls -d "${m%/_TrollStore}"/*.app
+	done
+	ls -d /var/jb/Applications/*.app
+}
 (
-	sleep 45
-	for ts in /var/containers/Bundle/Application/*/TrollStore.app; do
-		[ -x "$ts/trollstorehelper" ] || continue
-		"$ts/trollstorehelper" refresh-all >/dev/null 2>&1
-		echo "$(date) trollstorehelper refresh-all: $?"
-		break
+	n=0
+	until uicache -l 2>/dev/null | grep -q '^com.apple.Preferences '; do
+		n=$((n + 1))
+		[ $n -lt 60 ] || break
+		sleep 5
 	done
-	# refresh-all builds the database again without the apps of /var/jb: put them back
-	sleep 20
-	for a in /var/jb/Applications/*.app; do
-		uicache -p "$a"
-		echo "$(date) uicache -p $a: $?"
+	echo "$(date) LaunchServices answers after $n waits"
+	for pass in 1 2 3 4 5; do
+		have=$(uicache -l 2>/dev/null)
+		ts=
+		apps 2>/dev/null | while read -r a; do
+			case "$have" in *"$a"*) continue ;; esac
+			case "$a" in
+			/var/jb/*)
+				uicache -p "$a" >/dev/null 2>&1
+				echo "$(date) pass $pass: uicache -p $a: $?"
+				;;
+			*)
+				[ -z "$ts" ] || continue
+				ts=1            # one refresh registers all of TrollStore's apps
+				for h in /var/containers/Bundle/Application/*/TrollStore.app/trollstorehelper; do
+					"$h" refresh >/dev/null 2>&1
+					echo "$(date) pass $pass: $a missing, trollstorehelper refresh: $?"
+				done
+				;;
+			esac
+		done
+		sleep 30
 	done
+	echo "$(date) apps registered: $(uicache -l 2>/dev/null | grep -c -E '/var/jb/|TrollStore.app')"
 ) &
 echo "== done"
