@@ -86,6 +86,7 @@ jobs:
           python3 userland/lavender-gpu/patch_sidefree.py work/gpu/eagl.c
           python3 userland/lavender-gpu/patch_sideunder.py work/gpu/eagl.c
           python3 userland/lavender-gpu/patch_hwastc.py work/gpu/eagl.c
+          python3 userland/lavender-gpu/patch_ctxref.py work/gpu/eagl.c
           python3 userland/lavender-gpu/patch_tcflush.py work/gpu/eagl.c
           python3 userland/lavender-gpu/patch_scanonce.py work/gpu/eagl.c
           python3 userland/lavender-gpu/patch_bbdnano.py work/gpu/bbd_wrap.c

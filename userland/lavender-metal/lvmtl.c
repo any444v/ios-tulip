@@ -62,9 +62,18 @@ struct lvmtl_res {
    struct pipe_sampler_view *view;
    struct lv_mem *mem;
    uint32_t off, end;                  /* its bytes of mem */
+   /* a view of one level and slice on (lvmtl_texture_view): its first ones, and how many (levels 0: no view) */
+   uint8_t level, levels;
+   uint16_t slice, slices;
+   enum pipe_format as;                /* a view that reads the same bits in another format, else NONE (0) */
+   bool mips;                          /* the levels after the first hold something (a view of one was made) */
 };
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+/* from lvmtl_pass_begin to lvmtl_pass_end: there is one context, and its targets are the pass's. Command buffers are committed on
+ * several threads at once (a photo's fusion beside Portrait's preview): without it one drew into the other's targets, and
+ * a photo came out green or black in parts. */
+static pthread_mutex_t pass_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct pipe_screen *screen;
 static struct pipe_context *pctx;
 static int query_fd = -1, inited;
@@ -126,9 +135,16 @@ mtl_format(unsigned f)
    case 93: return PIPE_FORMAT_R9G9B9E5_FLOAT;
    case 94: return PIPE_FORMAT_B10G10R10A2_UNORM;
    case 105: return PIPE_FORMAT_R32G32_FLOAT;
+   case 103: return PIPE_FORMAT_R32G32_UINT;
+   case 104: return PIPE_FORMAT_R32G32_SINT;
    case 110: return PIPE_FORMAT_R16G16B16A16_UNORM;
+   case 112: return PIPE_FORMAT_R16G16B16A16_SNORM;
+   case 113: return PIPE_FORMAT_R16G16B16A16_UINT;
+   case 114: return PIPE_FORMAT_R16G16B16A16_SINT;  /* (CMImaging's corner detector) */
    case 115: return PIPE_FORMAT_R16G16B16A16_FLOAT;
    case 125: return PIPE_FORMAT_R32G32B32A32_FLOAT;
+   case 123: return PIPE_FORMAT_R32G32B32A32_UINT;
+   case 124: return PIPE_FORMAT_R32G32B32A32_SINT;
    case 170: return PIPE_FORMAT_ETC2_R11_UNORM;
    case 172: return PIPE_FORMAT_ETC2_R11_SNORM;
    case 174: return PIPE_FORMAT_ETC2_RG11_UNORM;
@@ -180,6 +196,7 @@ mtl_format(unsigned f)
 }
 
 extern int fd_lv_pitch64;   /* (userland/mesa/freedreno-lvpitch64.patch) */
+extern int ir3_lv_pack_nir; /* (userland/mesa/freedreno-a5xx-packnir.patch) */
 
 LVMTL_EXPORT int
 lvmtl_init(void)
@@ -187,6 +204,7 @@ lvmtl_init(void)
    LOCK;
    if (!inited) {
       inited = 1;
+      ir3_lv_pack_nir = lower_arg("lv_mtl_packnir=");    /* a compiled shader's NIR serialized (0: kept whole) */
       fd_lv_pitch64 = 1;      /* (sysmem only here: IOSurfaces with rows of 64 bytes are drawn to as they are) */
       /* the GLSL type tables (NIR (de)serialization, spirv_to_nir): made by a GL context, which this process may not have */
       glsl_type_singleton_init_or_ref();
@@ -569,8 +587,10 @@ lvmtl_sampler_create(const struct lvmtl_sampler_desc *d)
    }
    s.max_anisotropy = d->aniso > 1 ? d->aniso : 0;
    s.seamless_cube_map = 1;
-   s.min_lod = d->lod_min;
-   s.max_lod = d->lod_max;
+   /* (a5xx has 4.8 bits for these and takes the low ones of what is given: 65504, constexpr samplers' "no limit", was 0,
+    * so every level read was the first: Portrait's blur) */
+   s.min_lod = CLAMP(d->lod_min, 0.0f, 15.0f);
+   s.max_lod = CLAMP(d->lod_max, 0.0f, 15.0f);
    if (d->border == 1)
       s.border_color.f[3] = 1.0f;
    else if (d->border == 2)
@@ -950,7 +970,7 @@ lvmtl_texture_iosurface_plane(uint32_t surface_id, unsigned format, unsigned w, 
 }
 
 LVMTL_EXPORT lvmtl_res *
-lvmtl_texture_iosurface(uint32_t surface_id, unsigned format)
+lvmtl_texture_iosurface(uint32_t surface_id, unsigned format, unsigned width, unsigned height)
 {
    struct redwood_drm_surface s = { .surface = surface_id };
    if (query_fd < 0 || redwood_drm_surface(query_fd, &s) != 0 || s.planes > 1)
@@ -958,8 +978,9 @@ lvmtl_texture_iosurface(uint32_t surface_id, unsigned format)
    struct pipe_resource t = { 0 };
    t.target = PIPE_TEXTURE_2D;
    t.format = mtl_format(format);
-   t.width0 = s.width;
-   t.height0 = s.height;
+   /* a texture may be smaller than its surface (the depth solver keeps one surface for all the levels of its pyramid) */
+   t.width0 = width && width < s.width ? width : s.width;
+   t.height0 = height && height < s.height ? height : s.height;
    t.depth0 = t.array_size = 1;
    t.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET | PIPE_BIND_SHADER_IMAGE;
    struct winsys_handle h = { .type = WINSYS_HANDLE_TYPE_FD };
@@ -1021,6 +1042,10 @@ lvmtl_texture_copy_box(lvmtl_res *dst, unsigned dst_level, unsigned dst_slice, u
 {
    if (!dst || !src)
       return;
+   dst_level += dst->level;
+   dst_slice += dst->slice;
+   src_level += src->level;
+   src_slice += src->slice;
    unsigned dw = u_minify(dst->pr->width0, dst_level), dh = u_minify(dst->pr->height0, dst_level);
    unsigned sw = u_minify(src->pr->width0, src_level), sh = u_minify(src->pr->height0, src_level);
    if (dx >= dw || dy >= dh || sx >= sw || sy >= sh)
@@ -1050,6 +1075,10 @@ lvmtl_texture_copy(lvmtl_res *dst, unsigned dst_level, unsigned dst_slice, lvmtl
 {
    if (!dst || !src)
       return;
+   dst_level += dst->level;
+   dst_slice += dst->slice;
+   src_level += src->level;
+   src_slice += src->slice;
    struct pipe_blit_info b;
    memset(&b, 0, sizeof(b));
    unsigned w = MIN2(u_minify(dst->pr->width0, dst_level), u_minify(src->pr->width0, src_level));
@@ -1084,13 +1113,41 @@ lvmtl_res_destroy(lvmtl_res *r)
    free(r);
 }
 
+/*
+ * -[MTLTexture newTextureViewWithPixelFormat:textureType:levels:slices:] past the first level or slice: the same memory,
+ * bound from there on (MPS makes its pyramids so: each level is drawn from the one before it). format: another one of as
+ * many bytes a pixel, 0 the texture's own.
+ */
+LVMTL_EXPORT lvmtl_res *
+lvmtl_texture_view(lvmtl_res *tex, unsigned level, unsigned levels, unsigned slice, unsigned slices, unsigned format)
+{
+   if (!tex || !levels || !slices || level + levels > tex->pr->last_level + 1u || slice + slices > tex->pr->array_size)
+      return NULL;
+   lvmtl_res *r = calloc(1, sizeof(*r));
+   if (!r)
+      return NULL;
+   LOCK;
+   pipe_resource_reference(&r->pr, tex->pr);
+   r->level = level;
+   r->levels = levels;
+   r->slice = slice;
+   r->slices = slices;
+   r->as = format ? mtl_format(format) : PIPE_FORMAT_NONE;
+   if (level && !tex->mips) {
+      tex->mips = true;
+      pipe_sampler_view_reference(&tex->view, NULL);
+   }
+   UNLOCK;
+   return r;
+}
+
 static struct pipe_surface *
 surface(lvmtl_res *r, unsigned level, unsigned slice)
 {
    struct pipe_surface t = { 0 };
-   t.format = r->pr->format;
-   t.u.tex.level = level;
-   t.u.tex.first_layer = t.u.tex.last_layer = slice;
+   t.format = r->as ? r->as : r->pr->format;
+   t.u.tex.level = r->level + level;
+   t.u.tex.first_layer = t.u.tex.last_layer = r->slice + slice;
    return pctx->create_surface(pctx, r->pr, &t);
 }
 
@@ -1110,6 +1167,7 @@ lvmtl_pass_begin(const struct lvmtl_pass *p)
 {
    union pipe_color_union cc[LVMTL_MAX_COLOR];
    unsigned clear = 0;
+   pthread_mutex_lock(&pass_lock);
    LOCK;
    mem_order(p->color, LVMTL_MAX_COLOR);
    for (int i = 0; i < LVMTL_MAX_COLOR; i++) {
@@ -1149,6 +1207,7 @@ lvmtl_pass_begin(const struct lvmtl_pass *p)
 LVMTL_EXPORT void
 lvmtl_pass_end(void)
 {
+   pthread_mutex_unlock(&pass_lock);
 }
 
 static struct pipe_sampler_view *
@@ -1156,7 +1215,18 @@ view(lvmtl_res *r)
 {
    if (!r->view) {
       struct pipe_sampler_view t;
-      u_sampler_view_default_template(&t, r->pr, r->pr->format);
+      u_sampler_view_default_template(&t, r->pr, r->as ? r->as : r->pr->format);
+      if (r->levels) {
+         t.u.tex.first_level = r->level;
+         t.u.tex.last_level = r->level + r->levels - 1;
+         t.u.tex.first_layer = r->slice;
+         t.u.tex.last_layer = r->slice + r->slices - 1;
+         if (r->slices == 1 && (t.target == PIPE_TEXTURE_2D_ARRAY || t.target == PIPE_TEXTURE_CUBE ||
+                                t.target == PIPE_TEXTURE_CUBE_ARRAY))
+            t.target = PIPE_TEXTURE_2D;
+      } else if (!r->mips) {
+         t.u.tex.last_level = 0;       /* (only level 0 is filled) */
+      }
       r->view = pctx->create_sampler_view(pctx, r->pr, &t);
    }
    return r->view;
@@ -1255,9 +1325,14 @@ bind_stage(enum pipe_shader_type st, const struct lvmtl_stage *s)
          if (!s->img[i])
             continue;
          iv[i].resource = s->img[i]->pr;
-         iv[i].format = s->img[i]->pr->format;
+         iv[i].format = s->img[i]->as ? s->img[i]->as : s->img[i]->pr->format;
          iv[i].access = iv[i].shader_access = PIPE_IMAGE_ACCESS_READ_WRITE;
          iv[i].u.tex.last_layer = s->img[i]->pr->array_size - 1;
+         if (s->img[i]->levels) {
+            iv[i].u.tex.level = s->img[i]->level;
+            iv[i].u.tex.first_layer = s->img[i]->slice;
+            iv[i].u.tex.last_layer = s->img[i]->slice + s->img[i]->slices - 1;
+         }
       }
       pctx->set_shader_images(pctx, st, 0, s->nimg, 0, iv);
    }
@@ -1379,10 +1454,84 @@ lvmtl_draw(const struct lvmtl_draw *d)
    UNLOCK;
 }
 
+static void dispatch_locked(const struct lvmtl_dispatch *d);
+static nir_shader *cs_begin(nir_builder *b, const char *name);
+static void *cs_end(nir_builder *b);
+
+/* one texel of texture `slot` */
+static nir_def *
+yuv_fetch(nir_builder *b, unsigned slot, nir_def *xy)
+{
+   nir_tex_instr *tx = nir_tex_instr_create(b->shader, 2);
+   tx->op = nir_texop_txf;
+   tx->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tx->coord_components = 2;
+   tx->dest_type = nir_type_float32;
+   tx->texture_index = slot;
+   tx->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, xy);
+   tx->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(b, 0));
+   nir_def_init(&tx->instr, &tx->def, 4, 32);
+   nir_builder_instr_insert(b, &tx->instr);
+   return &tx->def;
+}
+
+/*
+ * Metal's YCbCr pixel formats read as RGB (BT.601: AppleCVAPhoto's composite kernel takes its luma from what it read
+ * as 0.299, 0.587, 0.114). Each pixel gets the chroma of its own 2x2 block, so a picture the kernel leaves alone and
+ * averages again comes out as it was.
+ */
+static void
+yuv_locked(const struct lvmtl_yuv *u)
+{
+   static void *cso[2];
+   const unsigned v = u->video != 0;
+   if (!u->rgb || !u->y || !u->cbcr)
+      return;
+   if (!cso[v]) {
+      nir_builder b;
+      cs_begin(&b, v ? "lv_yuv_video" : "lv_yuv_full");
+      b.shader->info.workgroup_size[0] = b.shader->info.workgroup_size[1] = 8;
+      nir_def *id = nir_load_global_invocation_id(&b, 32), *zero = nir_imm_int(&b, 0);
+      nir_def *xy = nir_channels(&b, id, 3);
+      nir_def *y = nir_channel(&b, yuv_fetch(&b, 0, xy), 0);
+      nir_def *c = yuv_fetch(&b, 1, nir_ushr_imm(&b, xy, 1));
+      nir_def *cb = nir_fadd_imm(&b, nir_channel(&b, c, 0), -128.0 / 255), *cr = nir_fadd_imm(&b, nir_channel(&b, c, 1), -128.0 / 255);
+      if (v) {
+         y = nir_fmul_imm(&b, nir_fadd_imm(&b, y, -16.0 / 255), 255.0 / 219);
+         cb = nir_fmul_imm(&b, cb, 255.0 / 224);
+         cr = nir_fmul_imm(&b, cr, 255.0 / 224);
+      }
+      nir_def *red = nir_fadd(&b, y, nir_fmul_imm(&b, cr, 1.402));
+      nir_def *green = nir_fadd(&b, y, nir_fadd(&b, nir_fmul_imm(&b, cb, -0.344136), nir_fmul_imm(&b, cr, -0.714136)));
+      nir_def *blue = nir_fadd(&b, y, nir_fmul_imm(&b, cb, 1.772));
+      nir_image_store(&b, zero, nir_vec4(&b, nir_channel(&b, id, 0), nir_channel(&b, id, 1), zero, zero), nir_undef(&b, 1, 32),
+                      nir_vec4(&b, red, green, blue, nir_imm_float(&b, 1.0f)), zero,
+                      .image_dim = GLSL_SAMPLER_DIM_2D, .format = PIPE_FORMAT_NONE, .src_type = nir_type_float32);
+      cso[v] = cs_end(&b);
+      if (!cso[v])
+         return;
+   }
+   struct lvmtl_dispatch d;
+   memset(&d, 0, sizeof(d));
+   d.cs.shader = cso[v];
+   d.cs.tex[0] = u->y;
+   d.cs.tex[1] = u->cbcr;
+   d.cs.ntex = 2;
+   d.cs.img[0] = u->rgb;
+   d.cs.nimg = 1;
+   d.block[0] = d.block[1] = 8;
+   d.block[2] = d.grid[2] = 1;
+   d.grid[0] = DIV_ROUND_UP(u->rgb->pr->width0, 8);
+   d.grid[1] = DIV_ROUND_UP(u->rgb->pr->height0, 8);
+   dispatch_locked(&d);
+}
+
 /* a kernel: its stage (pointer UBO, textures, samplers), all buffers as writable SSBOs, then launch_grid */
 static void
 dispatch_locked(const struct lvmtl_dispatch *d)
 {
+   for (unsigned i = 0; i < d->nyuv; i++)
+      yuv_locked(&d->yuv[i]);
    mem_order(d->cs.tex, d->cs.ntex);
    mem_order(d->cs.img, MIN2(d->cs.nimg, 8));
    mem_order(d->ssbo, d->nssbo);
@@ -1544,6 +1693,7 @@ cs_count(const char *name, struct pipe_resource *big, uint32_t add)
    return good == 2048;
 }
 
+static unsigned cs_again;       /* cs_run: so many more dispatches behind the first, in the same submission */
 static int
 cs_run(const char *name, void *cso, struct pipe_resource *ssbo, struct pipe_resource *img, struct pipe_resource *tex,
        void *samp, uint32_t want)
@@ -1589,6 +1739,8 @@ cs_run(const char *name, void *cso, struct pipe_resource *ssbo, struct pipe_reso
       g.grid[i] = cs_grid[i];
    }
    pctx->launch_grid(pctx, &g);
+   for (unsigned i = 0; i < cs_again; i++)
+      pctx->launch_grid(pctx, &g);
    struct pipe_fence_handle *f = NULL;
    pctx->flush(pctx, &f, 0);
    if (f) {
@@ -2034,32 +2186,160 @@ lvmtl_cstest(void)
    /*
     * T20: threadgroup memory (ir3 stl / ldl) and the threadgroup barrier, which no kernel run so far has used
     * (Metal threadgroup variables; a kernel imageblock would need them if its threads read each other's elements).
-    * 2048 threads in groups of 32: each stores its neighbour's number (thread x ^ 1 of the group) into the
+    * 2048 threads in groups of 32, 64 and 128: each stores its neighbour's number (thread x ^ 1 of the group) into the
     * neighbour's word of the group's memory, all meet at the barrier, then each copies its own word - written by
     * the neighbour - into its record (ir3: stl.u32, fence.l.r.w, bar.g.l, ldl.u32). Last on purpose: a hang here
     * costs one GPU reset and no other test.
     */
-   uint32_t *clear = ok && big ? calloc(2048, 40) : NULL;
-   if (clear) {
+   /* threads of a group, and where its words are: the far end of 16 KB shows whether groups share memory */
+   static const struct { const char *name; unsigned n, at; } t20[] = {
+      { "T20 32 threads", 32, 0 }, { "T20 64 threads", 64, 0 }, { "T20 64 threads, 16 KB", 64, 16384 - 256 },
+      { "T20 128 threads", 128, 0 }, { "T20 128 threads, 16 KB", 128, 16384 - 512 },
+   };
+   for (unsigned t = 0; t < ARRAY_SIZE(t20) && big; t++) {
+      uint32_t *clear = calloc(2048, 40);
+      if (!clear)
+         break;
       pipe_buffer_write(pctx, big, 0, 2048 * 40, clear);
       free(clear);
-      cs_block[0] = 32;
-      cs_grid[0] = 64;
+      cs_block[0] = t20[t].n;
+      cs_grid[0] = 2048 / t20[t].n;
       nir_shader *sh = cs_begin(&b, "lv_t20");
-      sh->info.workgroup_size[0] = 32;
-      sh->info.shared_size = 32 * 4;
-      nir_def *first = nir_ishl_imm(&b, nir_channel(&b, nir_load_workgroup_id(&b), 0), 5);
+      sh->info.workgroup_size[0] = t20[t].n;
+      sh->info.shared_size = t20[t].at + t20[t].n * 4;
+      nir_def *first = nir_imul_imm(&b, nir_channel(&b, nir_load_workgroup_id(&b), 0), t20[t].n);
       nir_def *x = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
       nir_def *other = nir_ixor(&b, x, nir_imm_int(&b, 1));
-      nir_store_shared(&b, nir_iadd_imm(&b, nir_iadd(&b, first, other), 0x2000), nir_ishl_imm(&b, other, 2),
+      nir_store_shared(&b, nir_iadd_imm(&b, nir_iadd(&b, first, other), 0x2000), nir_iadd_imm(&b, nir_ishl_imm(&b, other, 2), t20[t].at),
                        .write_mask = 1, .align_mul = 4);
       nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
                   .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
-      nir_def *v = nir_load_shared(&b, 1, 32, nir_ishl_imm(&b, x, 2), .align_mul = 4);
+      nir_def *v = nir_load_shared(&b, 1, 32, nir_iadd_imm(&b, nir_ishl_imm(&b, x, 2), t20[t].at), .align_mul = 4);
       nir_store_ssbo(&b, v, nir_imm_int(&b, 0), nir_imul_imm(&b, nir_iadd(&b, first, x), 40), .write_mask = 1,
                      .align_mul = 4);
-      cs_run("T20 threadgroup memory + barrier", cs_end(&b), big, NULL, NULL, samp, 0x2000);
-      ok = cs_count("T20", big, 0x2000);
+      cs_run(t20[t].name, cs_end(&b), big, NULL, NULL, samp, 0x2000);
+      cs_count(t20[t].name, big, 0x2000);
+      cs_block[0] = 1;
+      cs_grid[0] = 1;
+   }
+   /*
+    * T24: groups of 32 threads that use the far end of 16 KB for a while: each keeps its number there over 600 rounds
+    * of arithmetic and a barrier. With the size told to the GPU too small (fd5_lv_shared 1, as Mesa had it) and right.
+    */
+   extern int fd5_lv_shared;
+   for (int wrong = 1; wrong >= 0 && big; wrong--) {
+      uint32_t *clear = calloc(2048, 40);
+      if (!clear)
+         break;
+      pipe_buffer_write(pctx, big, 0, 2048 * 40, clear);
+      free(clear);
+      cs_block[0] = 32;
+      cs_grid[0] = 2048 / 32;
+      nir_shader *sh = cs_begin(&b, "lv_t24");
+      sh->info.workgroup_size[0] = 32;
+      sh->info.shared_size = 16384;
+      nir_def *x = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *me = nir_iadd(&b, nir_imul_imm(&b, nir_channel(&b, nir_load_workgroup_id(&b), 0), 32), x);
+      nir_def *at = nir_iadd_imm(&b, nir_ishl_imm(&b, x, 2), 16384 - 128);
+      nir_store_shared(&b, nir_iadd_imm(&b, me, 0x2000), at, .write_mask = 1, .align_mul = 4);
+      nir_def *h = me;
+      for (unsigned k = 0; k < 600; k++)
+         h = nir_ixor(&b, nir_imul_imm(&b, h, 0x27d4eb2d + k), nir_ushr_imm(&b, h, 15));
+      nir_store_ssbo(&b, h, nir_imm_int(&b, 0), nir_iadd_imm(&b, nir_imul_imm(&b, me, 40), 4), .write_mask = 1, .align_mul = 4);
+      nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared | nir_var_mem_ssbo);
+      nir_store_ssbo(&b, nir_load_shared(&b, 1, 32, at, .align_mul = 4), nir_imm_int(&b, 0), nir_imul_imm(&b, me, 40),
+                     .write_mask = 1, .align_mul = 4);
+      const char *name = wrong ? "T24 16 KB a group, 2 told" : "T24 16 KB a group";
+      fd5_lv_shared = wrong;
+      const int64_t t0 = os_time_get_nano();
+      cs_run(name, cs_end(&b), big, NULL, NULL, samp, 0x2000);
+      fprintf(stderr, "lvmtl: cstest %s: %lld us\n", name, (long long)(os_time_get_nano() - t0) / 1000);
+      cs_count(name, big, 0x2000);
+      fd5_lv_shared = 0;
+      cs_block[0] = 1;
+      cs_grid[0] = 1;
+   }
+   /*
+    * T22: T20's 128 threads with what the network and pyramid kernels have besides, one thing at a time:
+    * 1 half4 values (stl.u16 x 4), 2 a branch that splits the threads between the barriers, 4 a loop around them,
+    * 8 a program longer than the 512 instructions loaded ahead, 16 six dispatches behind one another
+    */
+   /* and T23: many values live across the barrier (32), which hang when the threads do not all fit the registers */
+   static const struct { const char *name; unsigned how, rounds, threads; } t22[] = {
+      { "T22 half4", 1, 0, 128 }, { "T22 branch", 2, 0, 128 }, { "T22 loop", 4, 0, 128 },
+      { "T22 six dispatches", 16, 0, 128 }, { "T22 half4 branch loop", 7, 0, 128 },
+      { "T23 long", 8, 300, 128 }, { "T23 long, 64 threads", 8, 300, 64 }, { "T23 many registers", 32, 80, 128 },
+      { "T23 many registers, 64 threads", 32, 150, 64 },
+   };
+   for (unsigned t = 0; t < ARRAY_SIZE(t22) && big; t++) {
+      const unsigned how = t22[t].how;
+      uint32_t *clear = calloc(2048, 40);
+      if (!clear)
+         break;
+      pipe_buffer_write(pctx, big, 0, 2048 * 40, clear);
+      free(clear);
+      const unsigned threads = t22[t].threads;
+      cs_block[0] = threads;
+      cs_grid[0] = 2048 / threads;
+      cs_ubo[2] = 3;
+      nir_shader *sh = cs_begin(&b, "lv_t22");
+      sh->info.workgroup_size[0] = threads;
+      sh->info.shared_size = threads * 8;
+      nir_def *u = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 1), nir_imm_int(&b, 0), .align_mul = 16, .range = ~0);
+      nir_def *first = nir_imul_imm(&b, nir_channel(&b, nir_load_workgroup_id(&b), 0), threads);
+      nir_def *x = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *other = nir_ixor(&b, x, nir_imm_int(&b, 1));
+      nir_def *give = nir_iadd_imm(&b, nir_iadd(&b, first, other), 0x2000);
+      nir_def *rec = nir_imul_imm(&b, nir_iadd(&b, first, x), 40);
+      nir_variable *n = nir_local_variable_create(b.impl, glsl_uint_type(), "n");
+      nir_variable *got = nir_local_variable_create(b.impl, glsl_uint_type(), "got");
+      nir_store_var(&b, n, nir_imm_int(&b, 0), 1);
+      nir_def *many[160];
+      for (unsigned k = 0; how & 32 && k < t22[t].rounds; k++)
+         many[k] = nir_ixor(&b, nir_imul_imm(&b, nir_iadd_imm(&b, rec, k), 0x1003 + k), nir_channel(&b, u, 0));
+      nir_loop *loop = how & 4 ? nir_push_loop(&b) : NULL;
+      if (how & 1) {
+         nir_def *h = nir_u2u16(&b, give);
+         nir_store_shared(&b, nir_vec4(&b, h, h, h, h), nir_ishl_imm(&b, other, 3), .write_mask = 0xf, .align_mul = 8);
+      } else {
+         nir_store_shared(&b, give, nir_ishl_imm(&b, other, 3), .write_mask = 1, .align_mul = 4);
+      }
+      nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+      nir_def *v = how & 1 ? nir_u2u32(&b, nir_channel(&b, nir_load_shared(&b, 4, 16, nir_ishl_imm(&b, x, 3), .align_mul = 8), 3))
+                           : nir_load_shared(&b, 1, 32, nir_ishl_imm(&b, x, 3), .align_mul = 4);
+      nir_store_var(&b, got, v, 1);
+      if (how & 8) {
+         nir_def *h = v;
+         for (unsigned k = 0; k < t22[t].rounds; k++)
+            h = nir_ixor(&b, nir_imul_imm(&b, h, 0x27d4eb2d + k), nir_ushr_imm(&b, h, 15));
+         nir_store_ssbo(&b, h, nir_imm_int(&b, 0), nir_iadd_imm(&b, rec, 4), .write_mask = 1, .align_mul = 4);
+      }
+      if (how & 32) {
+         nir_def *h = v;
+         for (unsigned k = 0; k < t22[t].rounds; k++)
+            h = nir_iadd(&b, nir_ushr_imm(&b, h, 1), many[k]);
+         nir_store_ssbo(&b, h, nir_imm_int(&b, 0), nir_iadd_imm(&b, rec, 4), .write_mask = 1, .align_mul = 4);
+      }
+      if (how & 2) {
+         nir_push_if(&b, nir_ult_imm(&b, x, 26));
+         nir_store_ssbo(&b, nir_imm_int(&b, 7), nir_imm_int(&b, 0), nir_iadd_imm(&b, rec, 8), .write_mask = 1, .align_mul = 4);
+         nir_pop_if(&b, NULL);
+      }
+      nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+      if (loop) {
+         nir_store_var(&b, n, nir_iadd_imm(&b, nir_load_var(&b, n), 1), 1);
+         nir_break_if(&b, nir_uge(&b, nir_load_var(&b, n), nir_channel(&b, u, 2)));
+         nir_pop_loop(&b, loop);
+      }
+      nir_store_ssbo(&b, nir_load_var(&b, got), nir_imm_int(&b, 0), rec, .write_mask = 1, .align_mul = 4);
+      NIR_PASS_V(sh, nir_lower_vars_to_ssa);
+      cs_again = how & 16 ? 5 : 0;
+      cs_run(t22[t].name, cs_end(&b), big, NULL, NULL, samp, 0x2000);
+      cs_count(t22[t].name, big, 0x2000);
+      cs_again = 0;
       cs_block[0] = 1;
       cs_grid[0] = 1;
    }

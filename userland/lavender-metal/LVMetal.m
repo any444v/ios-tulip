@@ -477,6 +477,42 @@ lv_flow_install(void)
 }
 
 /*
+ * The turn of Portrait's depth map. H10ISP delivers the live map upright (240x320) on the ISP platform we answer (0xa1: a
+ * telephoto, no infrared camera), but AppleCVAPhoto takes its settings by the model, and iPhone X's expect it lying
+ * (320x240, no turn): the pipeline was refused ("must have the same aspect ratio") and Portrait had no blur. The
+ * settings of the platform's own model turn the map by 3 quarters counterclockwise; the same here when the map's sides
+ * are the other way round. Boot-arg lv_depth_turn=0: as iOS has it.
+ */
+static void
+lv_depth_turn_install(void)
+{
+	static int done;
+	Class c = objc_getClass("CVAVideoPipelineLibrary");
+	if (done || c == Nil) {
+		return;
+	}
+	done = 1;
+	SEL s = sel_registerName("portraitVideoPipelineWithProperties:error:");
+	Method m = class_getClassMethod(c, s);
+	if (m == NULL || !lv_bootarg("lv_depth_turn", 1)) {
+		return;
+	}
+	IMP o = method_getImplementation(m);
+	method_setImplementation(m, imp_implementationWithBlock(^id(id me, id p, NSError **err) {
+		unsigned long (*get)(id, SEL) = (unsigned long (*)(id, SEL))objc_msgSend;
+		const unsigned long iw = get(p, sel_registerName("inputDisparityPixelBufferWidth"));
+		const unsigned long ih = get(p, sel_registerName("inputDisparityPixelBufferHeight"));
+		const unsigned long ow = get(p, sel_registerName("outputDisparityPixelBufferWidth"));
+		const unsigned long oh = get(p, sel_registerName("outputDisparityPixelBufferHeight"));
+		if (iw != 0 && iw != ih && iw * ow == ih * oh && get(p, sel_registerName("inputToOutputDisparityPixelBufferRotation")) == 0) {
+			((void (*)(id, SEL, unsigned long))objc_msgSend)(p, sel_registerName("setInputToOutputDisparityPixelBufferRotation:"), 3);
+			fprintf(stderr, "LVMetal: the depth map %lux%lu is turned to %lux%lu\n", iw, ih, ow, oh);
+		}
+		return ((id (*)(id, SEL, id, NSError **))o)(me, s, p, err);
+	}));
+}
+
+/*
  * The sideband time sync of the motion coprocessor. On an iPhone the AOP feeds its gyro samples straight to the ISP
  * and CoreMotion only tells the camera how the AOP clock runs against the host clock
  * (-[CMMotionManager setSidebandTimeSyncHandler:], asked by H10ISP's motion manager when the camera powers on);
@@ -536,6 +572,7 @@ static void
 lv_camdiag_install(void)
 {
 	lv_sideband_install();
+	lv_depth_turn_install();
 	static int on = -1;
 	if (on < 0) {
 		on = lv_bootarg("lv_camdiag", 0);

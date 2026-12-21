@@ -2,6 +2,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <IOSurface/IOSurfaceRef.h>
+#include <stdatomic.h>
 #import "LVMetalGPU.h"
 
 NSUInteger lv_bpp(MTLPixelFormat f);
@@ -19,7 +20,8 @@ NSUInteger lv_bpp(MTLPixelFormat f);
 
 @interface LVBuffer : LVObject <MTLBuffer, LVGPUResource> {
 @public
-	void *_mem;
+	void *_mem;                     /* (from -lv_back: the first use) */
+	void *_Atomic _backed;          /* ... the same, to be read without the lock */
 	BOOL _freeWhenDone;
 	lvmtl_res *_gpu;                /* stage 3: the memory is a gallium buffer's (persistent map) */
 	/* newBufferWithIOSurface: the contents are the surface's memory; the GPU works on a copy (_mem), kept in step
@@ -32,6 +34,7 @@ NSUInteger lv_bpp(MTLPixelFormat f);
 - (instancetype)initWithDevice:(id<MTLDevice>)device length:(NSUInteger)length options:(MTLResourceOptions)options
                          bytes:(const void *)bytes;
 - (instancetype)initWithDevice:(id<MTLDevice>)device iosurface:(IOSurfaceRef)surface;
+- (void *)lv_back;
 - (void)lv_surfaceIn;
 - (void)lv_surfaceOut;
 @end
@@ -49,6 +52,10 @@ NSUInteger lv_bpp(MTLPixelFormat f);
 	BOOL _stagedYUV;                /* a whole 4:2:0 two-plane surface (pixel format 540): a Y Cb Cr 1 RGBA8 copy */
 	id _memOwner;                   /* a texture on a buffer's memory (newTextureWithDescriptor:offset:bytesPerRow:): the buffer */
 	BOOL _inBuffer;                 /* _gpu is that memory itself, not a copy */
+	LVTexture *_parent;             /* a view of that texture, from this level and slice on */
+	NSUInteger _viewLevel, _viewSlice;
+	LVTexture *_yuv[2];             /* pixel format 500: the surface's planes, made RGB in _gpu before each use */
+	BOOL _yuvVideo, _gpuShared;     /* video range; _gpu belongs to all such textures of this size */
 }
 @property (nonatomic, readonly) MTLTextureType textureType;
 @property (nonatomic, readonly) MTLPixelFormat pixelFormat;
@@ -61,7 +68,7 @@ NSUInteger lv_bpp(MTLPixelFormat f);
                    bytesPerRow:(NSUInteger)bpr owner:(id)owner;
 - (void)lv_clear:(MTLClearColor)c;
 - (void)lv_gpuWillWrite;        /* the command buffer being made writes it (a staged copy goes back after the commit) */
-+ (void)lv_stagedBack;          /* after the commit's flush: staged copies the GPU wrote back into their surfaces */
++ (void)lv_stagedBack:(NSMutableArray *)list;  /* after the commit's flush: staged copies its work wrote back into their surfaces */
 @end
 
 @interface LVState : LVObject <MTLRenderPipelineState, MTLComputePipelineState, MTLSamplerState, MTLDepthStencilState>
@@ -135,20 +142,23 @@ NSUInteger lv_bpp(MTLPixelFormat f);
 	void *_emb[32];
 	NSString *_name;
 	NSData *_specs;
-	BOOL _toldNoKernel;
+	BOOL _toldNoKernel, _toldUnbound;
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)device function:(id<MTLFunction>)f;
 - (void *)lv_shaderForBlock:(MTLSize)b;
 - (NSData *)lv_mapForBlock:(MTLSize)b;   /* the slot map of that shader (nil: identity) */
 @end
 
+/* (MPS binds the second half of its arrays of textures from index 48 on) */
+#define LV_KERNEL_TEXTURES 128
 @interface LVComputeEncoder : LVObject <MTLComputeCommandEncoder> {
 @public
 	NSMutableArray *_records;        /* NSData of struct lvmtl_dispatch */
 	NSMutableArray *_keep;
+	NSMutableArray *_wrote;          /* LVTexture its kernels write: marked at the commit */
 	id _buf[31];
 	NSUInteger _off[31];
-	id _tex[31], _samp[16];
+	id _tex[LV_KERNEL_TEXTURES], _samp[16];
 	LVComputePipeline *_pipe;
 }
 @property (nonatomic) NSUInteger dispatches;

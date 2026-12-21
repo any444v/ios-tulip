@@ -25,7 +25,7 @@ main(int argc, char **argv)
    }
    bool print = false;
    const char *out = NULL;
-   struct nir_spirv_specialization spec[1024];
+   struct nir_spirv_specialization spec[1027];
    unsigned nspec = 0;
    int pack = 0;   /* -m: pack the slots as on the phone (lvmtl_shader_spirv2) */
    for (int i = 4; i < argc; i++) {
@@ -42,6 +42,17 @@ main(int argc, char **argv)
          spec[nspec].id = strtoul(argv[i], NULL, 0);
          spec[nspec].value.u64 = strtoull(eq + 1, NULL, 0);
          nspec++;
+      }
+   }
+   /* a kernel's threadgroup size is SpecIds 0-2 (the phone sets it per dispatch); 0 would divide by zero in ir3 */
+   if (argv[3][0] == 'k') {
+      bool has = false;
+      for (unsigned i = 0; i < nspec; i++)
+         has |= spec[i].id == 0;
+      for (unsigned i = 0; !has && i < 3; i++) {
+         memset(&spec[nspec], 0, sizeof(spec[nspec]));
+         spec[nspec].id = i;
+         spec[nspec++].value.u64 = i < 2 ? 8 : 1;
       }
    }
    FILE *f = fopen(argv[1], "rb");

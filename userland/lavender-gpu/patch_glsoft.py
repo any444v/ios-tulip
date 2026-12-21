@@ -8,7 +8,7 @@ and calls glDisable through an empty function table (pc 0): mediaserverd dies wh
 the lock screen asks for the flashlight.
 
 The loader (topaz_inject.c) now also gives our EAGLContext (libtopaz-gl) to the programs named in the
-boot-arg lv_gl_soft (comma list, default Preferences), with OSMESA_SOFTWARE=1: Mesa draws with softpipe on the CPU.
+boot-arg lv_gl_soft (comma list, default Preferences and the photo analysis daemons), with OSMESA_SOFTWARE=1: Mesa draws with softpipe on the CPU.
 The kernel inserts the loader into mediaserverd (xnu 1383, topaz_inject default). backboardd is unchanged.
 
 mediaserverd used to be in the default list. It has a Metal device now (LVMetal's default lv_metal_procs), and
@@ -42,7 +42,7 @@ static int
 lv_gl_soft(const char *name, const char *args)
 {
 	const char *list = strstr(args, "lv_gl_soft=");
-	char want[256] = "Preferences";        /* Settings: IconServices' CoreImage icon compositor */
+	char want[256] = "Preferences,mediaanalysisd,photoanalysisd";        /* Settings: IconServices' CoreImage icon compositor */
 
 	if (list != NULL) {
 		size_t n = strcspn(list + 11, " ");

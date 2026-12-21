@@ -1,0 +1,59 @@
+--- a/src/freedreno/ir3/ir3_legalize.c
++++ b/src/freedreno/ir3/ir3_legalize.c
+@@ -6,6 +6,7 @@
+  *    Rob Clark <robclark@freedesktop.org>
+  */
+ 
++#include <stdlib.h>
+ #include "util/ralloc.h"
+ #include "util/u_math.h"
+ 
+@@ -1423,6 +1424,38 @@
+             struct ir3_instruction *nop = ir3_NOP(&build);
+             nop->flags |= IR3_INSTR_SS | IR3_INSTR_SY;
+          }
++      }
++   }
++}
++
++/* A5xx: a compute wave can stall for good when the end instruction itself is
++ * where its threads come together again: a branch lands right on "(jp)end".
++ * The shader block then only fetches and walks flow control, the submission
++ * never finishes and the GPU is reset.  Seen with a loop whose exit branch
++ * targets the end while a second process keeps the GPU busy (Portrait depth
++ * photos); a delay in front of the end makes it go away.  Default on,
++ * FD_IR3_ENDNOP=0 turns it off.
++ */
++static bool
++a5xx_end_delay(const struct ir3_shader_variant *so)
++{
++   static int on = -1;
++   if (on < 0) {
++      const char *e = getenv("FD_IR3_ENDNOP");
++      on = e ? (int)strtol(e, NULL, 0) : 1;
++   }
++   return on > 0 && so->compiler->gen == 5 && so->type == MESA_SHADER_COMPUTE;
++}
++
++static void
++a5xx_end_delay_sched(struct ir3 *ir)
++{
++   foreach_block (block, &ir->block_list) {
++      foreach_instr_safe (instr, &block->instr_list) {
++         if (instr->opc != OPC_END)
++            continue;
++         struct ir3_builder build = ir3_builder_at(ir3_before_instr(instr));
++         ir3_NOP(&build)->repeat = 5;
+       }
+    }
+ }
+@@ -1842,6 +1875,9 @@
+       dbg_nop_sched(ir, so);
+    }
+ 
++   if (a5xx_end_delay(so))
++      a5xx_end_delay_sched(ir);
++
+    bool cfg_changed = false;
+    while (opt_jump(ir))
+       cfg_changed = true;

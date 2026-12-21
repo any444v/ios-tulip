@@ -129,6 +129,12 @@ struct lvmtl_dispatch {
 	lvmtl_res *ssbo[LVMTL_MAX_BUF];
 	unsigned nssbo;
 	unsigned grid[3], block[3];             /* threadgroups, threads per threadgroup */
+	/* a YCbCr texture the kernel reads (no such format on a5xx): its two planes turned into `rgb` right before */
+	struct lvmtl_yuv {
+		lvmtl_res *rgb, *y, *cbcr;
+		unsigned video;                 /* 0: full range */
+	} yuv[4];
+	unsigned nyuv;
 };
 void lvmtl_dispatch(const struct lvmtl_dispatch *d);
 void lvmtl_shader_destroy(void *shader, int stage);
@@ -145,7 +151,7 @@ lvmtl_res *lvmtl_buffer_create(size_t size, void **map);
 /* textures: type MTLTextureType; usage MTLTextureUsage */
 lvmtl_res *lvmtl_texture_create(unsigned format, unsigned type, unsigned w, unsigned h, unsigned depth,
                                 unsigned layers, unsigned levels, unsigned usage);
-lvmtl_res *lvmtl_texture_iosurface(uint32_t surface_id, unsigned format);
+lvmtl_res *lvmtl_texture_iosurface(uint32_t surface_id, unsigned format, unsigned w, unsigned h);
 /* one plane of a two-plane 4:2:0 surface (R8 luma, RG8 chroma) in place; NULL: copy it instead */
 lvmtl_res *lvmtl_texture_buffer(lvmtl_res *buf, unsigned format, unsigned w, unsigned h, size_t offset, size_t row_bytes);
 lvmtl_res *lvmtl_texture_iosurface_plane(uint32_t surface_id, unsigned format, unsigned w, unsigned h, uint32_t offset,
@@ -153,6 +159,10 @@ lvmtl_res *lvmtl_texture_iosurface_plane(uint32_t surface_id, unsigned format, u
 void lvmtl_texture_upload(lvmtl_res *tex, unsigned level, unsigned slice, unsigned x, unsigned y, unsigned z,
                           unsigned w, unsigned h, unsigned d, const void *data, size_t row_bytes, size_t image_bytes);
 /* read a texture back (after the GPU drew into it): waits for the GPU work that writes it */
+/* a view of levels and slices of a texture (the memory is shared; NULL: it has not got them) */
+/* format: how its bits are read, 0 as the texture's */
+lvmtl_res *lvmtl_texture_view(lvmtl_res *tex, unsigned level, unsigned levels, unsigned slice, unsigned slices,
+                              unsigned format);
 void lvmtl_texture_download(lvmtl_res *tex, unsigned level, unsigned slice, unsigned x, unsigned y, unsigned w,
                             unsigned h, void *data, size_t row_bytes);
 void lvmtl_res_destroy(lvmtl_res *res);

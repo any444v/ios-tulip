@@ -28,7 +28,7 @@ struct lvmtl_api {
 	void (*state_destroy)(void *, int);
 	lvmtl_res *(*buffer_create)(size_t, void **);
 	lvmtl_res *(*texture_create)(unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned);
-	lvmtl_res *(*texture_iosurface)(uint32_t, unsigned);
+	lvmtl_res *(*texture_iosurface)(uint32_t, unsigned, unsigned, unsigned);
 	lvmtl_res *(*texture_iosurface_plane)(uint32_t, unsigned, unsigned, unsigned, uint32_t, uint32_t);
 	lvmtl_res *(*texture_buffer)(lvmtl_res *, unsigned, unsigned, unsigned, size_t, size_t);
 	void (*texture_upload)(lvmtl_res *, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned,
@@ -39,6 +39,7 @@ struct lvmtl_api {
 	void (*pass_end)(void);
 	void (*flush)(int);
 	void (*dispatch)(const struct lvmtl_dispatch *);
+	lvmtl_res *(*texture_view)(lvmtl_res *, unsigned, unsigned, unsigned, unsigned, unsigned);
 	void (*texture_download)(lvmtl_res *, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void *, size_t);
 	void (*texture_copy)(lvmtl_res *, unsigned, unsigned, lvmtl_res *, unsigned, unsigned);
 	void (*texture_copy_box)(lvmtl_res *, unsigned, unsigned, unsigned, unsigned, lvmtl_res *, unsigned, unsigned, unsigned,
@@ -50,6 +51,9 @@ struct lvmtl_api {
 const struct lvmtl_api *lv_gpu(void);
 /* the cache record of a function (stage 0 vertex, 1 fragment, 2 kernel), NULL when not cached */
 const struct lvmc_rec *lv_shader_rec(NSString *name, unsigned stage);
+/* the record of the function made on the host for exactly these constants (lv_function_specs), NULL when there is none */
+#define LVMC_VARIANT 0xffffffffu        /* lvmc_rec.lib: nir_off and nir_size are the function's own SPIR-V */
+const struct lvmc_rec *lv_variant_rec(NSString *name, unsigned stage, NSData *specs);
 /* the gallium shader of a function: its constants (lv_function_specs) specialize the SPIR-V; none: the prebuilt NIR */
 void *lv_shader(const struct lvmc_rec *rec, NSData *specs);
 /* the same, and the shader's slot map (LVMTL_SLOTMAP_SIZE bytes: Iridium slot -> gallium slot, 0xff unused) */

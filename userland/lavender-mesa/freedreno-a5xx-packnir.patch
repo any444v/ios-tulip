@@ -1,0 +1,133 @@
+diff -urN a/src/freedreno/ir3/ir3_shader.c b/src/freedreno/ir3/ir3_shader.c
+--- a/src/freedreno/ir3/ir3_shader.c	2026-12-20 00:39:50.084782082 +0000
++++ b/src/freedreno/ir3/ir3_shader.c	2026-12-20 00:39:50.266987823 +0000
+@@ -18,6 +18,8 @@
+ #include "ir3_compiler.h"
+ #include "ir3_nir.h"
+ #include "ir3_parser.h"
++#include "nir_serialize.h"
++#include "util/blob.h"
+ #include "ir3_shader.h"
+ 
+ #include "freedreno/isa/ir3-isa.h"
+@@ -428,6 +430,42 @@
+    return create_variant(shader, key, keep_ir, NULL);
+ }
+ 
++/*
++ * lavender: a process that keeps a hundred shaders (mediaserverd prepares all
++ * of the camera's at its start) kept their whole NIR for a variant that may
++ * never be asked for, ~0.4 MB each. With ir3_lv_pack_nir (LVMetal sets it) the
++ * NIR is serialized after the initial variants and its body freed; the
++ * nir_shader itself stays for the readers of its info. A later variant works
++ * on the NIR read back.
++ */
++int ir3_lv_pack_nir = 0;
++
++void
++ir3_lv_shader_pack(struct ir3_shader *shader)
++{
++   nir_shader *nir = shader->nir;
++
++   if (!ir3_lv_pack_nir)
++      return;
++   mtx_lock(&shader->variants_lock);
++   if (!shader->lv_packed && shader->nir_finalized) {
++      struct blob blob;
++      blob_init(&blob);
++      nir_serialize(&blob, nir, true);
++      if (!blob.out_of_memory && (shader->lv_packed = malloc(blob.size))) {
++         memcpy(shader->lv_packed, blob.data, blob.size);
++         shader->lv_packed_size = blob.size;
++         exec_list_make_empty(&nir->functions);
++         exec_list_make_empty(&nir->variables);
++         nir->constant_data = NULL;
++         nir->constant_data_size = 0;
++         nir_sweep(nir);
++      }
++      blob_finish(&blob);
++   }
++   mtx_unlock(&shader->variants_lock);
++}
++
+ static inline struct ir3_shader_variant *
+ shader_variant(struct ir3_shader *shader, const struct ir3_shader_key *key)
+ {
+@@ -452,7 +490,17 @@
+ 
+    if (!v) {
+       /* compile new variant if it doesn't exist already: */
++      nir_shader *info = shader->nir;
++      if (shader->lv_packed) {
++         struct blob_reader r;
++         blob_reader_init(&r, shader->lv_packed, shader->lv_packed_size);
++         shader->nir = nir_deserialize(NULL, info->options, &r);
++      }
+       v = create_variant(shader, key, write_disasm, shader);
++      if (shader->nir != info) {
++         ralloc_free(shader->nir);
++         shader->nir = info;
++      }
+       if (v) {
+          v->next = shader->variants;
+          shader->variants = v;
+@@ -523,6 +571,7 @@
+       }
+    }
+    ralloc_free(shader->nir);
++   free(shader->lv_packed);
+    mtx_destroy(&shader->variants_lock);
+    ralloc_free(shader);
+ }
+diff -urN a/src/freedreno/ir3/ir3_shader.h b/src/freedreno/ir3/ir3_shader.h
+--- a/src/freedreno/ir3/ir3_shader.h	2026-12-20 00:39:50.085015890 +0000
++++ b/src/freedreno/ir3/ir3_shader.h	2026-12-20 00:39:50.266553316 +0000
+@@ -990,6 +990,11 @@
+ 
+    bool nir_finalized;
+    struct nir_shader *nir;
++   /* lavender (ir3_lv_pack_nir): the NIR serialized once the initial variants
++    * are made; nir keeps its info only.
++    */
++   void *lv_packed;
++   size_t lv_packed_size;
+    struct ir3_stream_output_info stream_output;
+ 
+    /* per shader stage specific info: */
+@@ -1141,6 +1146,9 @@
+ }
+ 
+ void *ir3_shader_assemble(struct ir3_shader_variant *v);
++extern int ir3_lv_pack_nir;
++void ir3_lv_shader_pack(struct ir3_shader *shader);
++
+ struct ir3_shader_variant *
+ ir3_shader_create_variant(struct ir3_shader *shader,
+                           const struct ir3_shader_key *key,
+diff -urN a/src/gallium/drivers/freedreno/ir3/ir3_gallium.c b/src/gallium/drivers/freedreno/ir3/ir3_gallium.c
+--- a/src/gallium/drivers/freedreno/ir3/ir3_gallium.c	2026-12-20 00:39:50.131636611 +0000
++++ b/src/gallium/drivers/freedreno/ir3/ir3_gallium.c	2026-12-20 00:39:50.267098363 +0000
+@@ -229,6 +229,7 @@
+    }
+ 
+    shader->initial_variants_done = true;
++   ir3_lv_shader_pack(shader);
+ }
+ 
+ static void
+@@ -254,6 +255,7 @@
+ 
+    ir3_shader_variant(shader, key, false, &debug);
+    shader->initial_variants_done = true;
++   ir3_lv_shader_pack(shader);
+ }
+ 
+ /* a bit annoying that compute-shader and normal shader state objects
+@@ -328,6 +330,7 @@
+       static struct ir3_shader_key key; /* static is implicitly zeroed */
+       ir3_shader_variant(shader, key, false, &ctx->debug);
+       shader->initial_variants_done = true;
++   ir3_lv_shader_pack(shader);
+    } else {
+       struct fd_screen *screen = ctx->screen;
+       util_queue_add_job(&screen->compile_queue, hwcso, &hwcso->ready,

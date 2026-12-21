@@ -1,0 +1,36 @@
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_compute.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_compute.c
+@@ -14,6 +14,8 @@
+ #include "fd5_context.h"
+ #include "fd5_emit.h"
+ 
++int fd5_lv_shared = 0;        /* not 0: that value instead (lvmtl's self-test) */
++
+ /* maybe move to fd5_program? */
+ static void
+ cs_program_emit(struct fd_context *ctx, struct fd_ringbuffer *ring, struct ir3_shader_variant *v) assert_dt
+@@ -80,7 +82,13 @@
+                      A5XX_HLSQ_CS_CNTL_0_UNK0(regid(63, 0)) |
+                      A5XX_HLSQ_CS_CNTL_0_UNK1(regid(63, 0)) |
+                      A5XX_HLSQ_CS_CNTL_0_LOCALIDREGID(local_invocation_id));
+-   OUT_RING(ring, 0x1); /* HLSQ_CS_CNTL_1 */
++   /* lavender: how much threadgroup memory a group has, in KB less one (as a6xx's SHARED_SIZE; 0xe5f9 is its twin in
++    * the SP). It always said 1: groups that use more ran into each other's memory.
++    */
++   unsigned shared = fd5_lv_shared ? (unsigned)fd5_lv_shared : CLAMP(DIV_ROUND_UP(v->shared_size, 1024), 2, 32) - 1;
++   OUT_RING(ring, shared); /* HLSQ_CS_CNTL_1 */
++   OUT_PKT4(ring, 0xe5f9, 1);
++   OUT_RING(ring, shared); /* SP_CS_CNTL_1 */
+ 
+    if (instrlen > 0)
+       fd5_emit_shader(ring, v);
+@@ -176,4 +184,9 @@
+       OUT_RING(ring, CP_EXEC_CS_2_NGROUPS_Y(info->grid[1]));
+       OUT_RING(ring, CP_EXEC_CS_3_NGROUPS_Z(info->grid[2]));
+    }
++
++   /* lavender: nothing begins behind a kernel that still runs. A submission starts with an invalidation of the caches
++    * and waits only then: with a kernel of the one before still at work the GPU hung now and then.
++    */
++   OUT_WFI5(ring);
+ }

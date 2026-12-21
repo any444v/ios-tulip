@@ -1,0 +1,81 @@
+// CMImaging's point matcher: where the piece of picture around each point of the first camera is in the second's, among
+// the places of a small square, by normalised cross-correlation. The original has a thread for every place and a barrier
+// behind which the first one picks the best: all 49 have to be in one threadgroup. iOS makes the groups as large as the
+// device allows (16 x 49 on an iPhone); with the 128 threads that the A512 gets here a group held 7, and the choice was
+// made among numbers that were not there yet. Here the first thread tries all the places; the others have nothing to do.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;
+
+struct Corner { int16_t x, y; float score; };
+struct Pair { float x1, y1, x2, y2, weight; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Params {
+	int16_t radius, diameter;       // of the search
+	uint16_t places;
+	int16_t half_;                  // of the piece: it is 2 * half_ + 1 wide
+	int16_t least, pad;
+	float unused, scale;
+	int x0, x1, y0, y1;             // the part of the picture that counts
+	uint level, fresh;              // fresh: no guess from a coarser level yet
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Corners { Corner c[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Scores { float s[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Pairs { Pair p[]; };
+layout(set = 0, binding = 0) uniform Buffers { Params par; Corners first; Corners second; Scores work; Pairs pairs; };
+layout(set = 0, binding = 1) uniform texture2D ref;
+layout(set = 0, binding = 2) uniform texture2D tgt;
+
+// All the threads take the same steps (what lies outside counts as nothing): with loops whose length depended on the point
+// the GPU stayed in here now and then.
+void
+main()
+{
+	const uint i = gl_GlobalInvocationID.x;
+	const int level = int(par.level & 31u), d = int(par.diameter), n = int(uint(par.places)), r = int(par.half_);
+	if (gl_GlobalInvocationID.y != 0u) {
+		return;
+	}
+	const ivec2 a = ivec2(int(first.c[i].x), int(first.c[i].y)) >> level;
+	const ivec2 from = (par.fresh != 0u ? a : ivec2(int(second.c[i].x), int(second.c[i].y))) - int(par.radius);
+	const ivec2 lo = ivec2(par.x0, par.y0) >> level, hi = (ivec2(par.x1, par.y1) >> level) - 1;
+	const ivec2 up = min(ivec2(r), a);
+
+	int best = n / 2;                       // of equal ones the middle: it is tried first
+	float score = -1.0;
+	for (int k = -1; k < n; k++) {
+		const int at = k < 0 ? n / 2 : k;
+		const ivec2 b = from + ivec2(at % d, at / d), down = min(ivec2(r), hi - max(a, b));
+		const bool in_ = all(greaterThanEqual(b - up, lo)) && all(lessThanEqual(b + down, hi)) && all(greaterThanEqual(down, -up));
+		vec2 sum = vec2(0.0), sq = vec2(0.0);
+		float both = 0.0;
+		for (int y = -r; y <= r; y++)
+		for (int x = -r; x <= r; x++) {
+			const ivec2 o = ivec2(x, y);
+			const float w = float(all(greaterThanEqual(o, -up)) && all(lessThanEqual(o, down)));
+			const vec2 v = w * vec2(texelFetch(ref, clamp(a + o, ivec2(0), hi), 0).x, texelFetch(tgt, clamp(b + o, ivec2(0), hi), 0).x);
+			sum += v;
+			sq += v * v;
+			both += v.x * v.y;
+		}
+		const ivec2 size = max(up + down + 1, ivec2(1));
+		const float m = 1.0 / float(size.x * size.y), f = m * 65025.0;
+		const vec2 var = max((sq - sum * sum * m) * f, vec2(1e-8));
+		const vec2 sure = clamp((var - 8.0) * 0.125, 0.0, 1.0);         // a piece without detail says nothing
+		const float s = in_ ? max(0.0, inversesqrt(var.x * var.y) * f * (both - sum.x * sum.y * m) * sure.x * sure.y) : 0.0;
+		best = s > score ? at : best;
+		score = max(s, score);
+	}
+	ivec2 to = from + ivec2(best % d, best / d);
+	if ((par.level & 0xffffu) != 0u) {
+		to *= 2;                        // the guess for the next finer level
+	} else {
+		score = score < float(par.least) ? 0.0 : score;
+		pairs.p[i] = Pair(float(a.x) * par.scale, float(a.y) * par.scale, float(to.x) * par.scale, float(to.y) * par.scale, score);
+		second.c[i].score = score;
+	}
+	second.c[i].x = int16_t(to.x);
+	second.c[i].y = int16_t(to.y);
+}

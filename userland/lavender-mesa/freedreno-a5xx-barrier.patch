@@ -1,0 +1,42 @@
+--- a/src/freedreno/ir3/ir3_ra.c
++++ b/src/freedreno/ir3/ir3_ra.c
+@@ -2651,6 +2651,25 @@
+    d("\thalf: %u", limit_pressure.half);
+    d("\tshared: %u", limit_pressure.shared);
+ 
++   /* lavender: an a5xx (full and half registers apart) keeps every thread of a workgroup with a barrier in its
++    * registers, or the waves inside wait at the barrier for ever for those that did not fit. Measured on the A512
++    * (lvmtl's self-test T23): 4 waves of 32 threads run with 10 vec4 and hang with 21, 2 waves run with 20 and hang
++    * with 35, one runs with 40: half of what reg_size_vec4 says for a pair of waves. Two half vec4 count as one.
++    */
++   unsigned lv_room = 0;
++   if (!v->mergedregs && gl_shader_stage_is_compute(v->type) && v->has_barrier && !v->local_size_variable) {
++      const struct ir3_compiler *c = v->compiler;
++      unsigned pair = c->threadsize_base * c->wave_granularity;
++      bool dbl = ir3_should_double_threadsize(v, 0);
++      unsigned threads = v->local_size[0] * v->local_size[1] * v->local_size[2];
++      lv_room = c->reg_size_vec4 / 2 / (DIV_ROUND_UP(threads, pair * (dbl ? 2 : 1)) * (dbl ? 2 : 1));
++      lv_room = MAX2(lv_room, 6);
++      if (DIV_ROUND_UP(max_pressure.full, 8) + DIV_ROUND_UP(max_pressure.half, 8) > lv_room) {
++         limit_pressure.full = lv_room * 2 / 3 * 8;
++         limit_pressure.half = lv_room * 2 / 3 * 4;
++      }
++   }
++
+    /* In the worst case, each half register could block one full register, so
+     * add shared_half in case of fragmentation. In addition, full registers can
+     * block half registers so we have to consider the total pressure against the
+@@ -2698,6 +2717,13 @@
+    if (!v->mergedregs)
+       ctx->half.size = RA_HALF_SIZE;
+ 
++   if (lv_room) {    /* lavender: what is left over is shared out, so that neither file grows past the room */
++      unsigned full = DIV_ROUND_UP(max_pressure.full, 8), half = DIV_ROUND_UP(max_pressure.half, 8);
++      unsigned spare = lv_room > full + half ? lv_room - full - half : 0;
++      ctx->full.size = MIN2((full + spare / 2) * 8, RA_FULL_SIZE);
++      ctx->half.size = MIN2((half + spare - spare / 2) * 8, RA_HALF_SIZE);
++   }
++
+    ctx->shared.size = RA_SHARED_SIZE;
+ 
+    ctx->full.start = ctx->half.start = ctx->shared.start = 0;

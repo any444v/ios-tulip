@@ -320,6 +320,11 @@ lower_image(nir_builder *b, nir_intrinsic_instr *in, void *data)
    if (deref->deref_type == nir_deref_type_array)
       index = nir_iadd(b, index, deref->arr.index.ssa);
    nir_rewrite_image_intrinsic(in, index, false);
+   /* a load from a read_write texture: ir3 takes the raw path (ldgb, with dimension constants it does not set up for a
+    * load that is not coherent, and no format conversion); as a sampled fetch it reads any format. What another thread
+    * of the same dispatch wrote is not seen - Metal promises that only behind a texture fence */
+   if (in->intrinsic == nir_intrinsic_image_load)
+      nir_intrinsic_set_access(in, nir_intrinsic_access(in) | ACCESS_CAN_REORDER);
    return true;
 }
 

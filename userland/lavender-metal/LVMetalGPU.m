@@ -230,7 +230,7 @@ lv_gpu(void)
 #define SYM(f) api.f = dlsym(h, "lvmtl_" #f)
 		SYM(init); SYM(shader_create); SYM(shader_spirv); SYM(sampler_create); SYM(blend_create); SYM(depth_create);
 		SYM(state_destroy); SYM(buffer_create); SYM(texture_create); SYM(texture_iosurface); SYM(texture_iosurface_plane); SYM(texture_buffer); SYM(texture_upload);
-		SYM(res_destroy); SYM(pass_begin); SYM(draw); SYM(pass_end); SYM(flush); SYM(dispatch); SYM(texture_download); SYM(texture_copy); SYM(texture_copy_box); SYM(shader_spirv2); SYM(spirv_nir);
+		SYM(res_destroy); SYM(pass_begin); SYM(draw); SYM(pass_end); SYM(flush); SYM(dispatch); SYM(texture_download); SYM(texture_view); SYM(texture_copy); SYM(texture_copy_box); SYM(shader_spirv2); SYM(spirv_nir);
 		SYM(velems_create);
 #undef SYM
 		if (api.init == NULL || api.flush == NULL || api.draw == NULL || api.shader_spirv == NULL) {
@@ -239,6 +239,9 @@ lv_gpu(void)
 		}
 		if (!lv_bootarg("glhwastc", 1)) {
 			setenv("FD_A5XX_ASTC", "0", 1);         /* as eagl (userland/gpu/patch_hwastc.py): no ASTC from the GPU */
+		}
+		if (!lv_bootarg("lv_endnop", 1)) {
+			setenv("FD_IR3_ENDNOP", "0", 1);        /* freedreno-a5xx-enddelay.patch: no delay before the end of compute programs */
 		}
 		ok = api.init();
 		fprintf(stderr, "LVMetal: GPU path %s\n", ok ? "on" : "not available (lvmtl_init failed)");
@@ -578,17 +581,21 @@ lv_shader_map(const struct lvmc_rec *rec, NSData *specs, NSData **mapOut)
 		unsigned n = (unsigned)(specs.length / sizeof(struct lvmtl_spec));
 		if (n == 0) {
 			s = api.shader_create((int)rec->stage, cache + rec->nir_off, rec->nir_size);
-		} else if (rec->lib < nlibs && lib_size[rec->lib] != 0) {
+		} else if (rec->lib == LVMC_VARIANT || (rec->lib < nlibs && lib_size[rec->lib] != 0)) {
+			const bool variant = rec->lib == LVMC_VARIANT;
+			const uint32_t *words = (const uint32_t *)(cache + (variant ? rec->nir_off : lib_off[rec->lib]));
+			const size_t nwords = (variant ? rec->nir_size : lib_size[rec->lib]) / 4;
 			char name[65];
 			memcpy(name, rec->name, 64);
 			name[64] = 0;
+			name[strcspn(name, "#")] = 0;
 			if (api.shader_spirv2 != NULL) {
 				uint8_t map[LVMTL_SLOTMAP_SIZE];
-				s = api.shader_spirv2((int)rec->stage, (const uint32_t *)(cache + lib_off[rec->lib]), lib_size[rec->lib] / 4,
+				s = api.shader_spirv2((int)rec->stage, words, nwords,
 				    name, specs.bytes, n, map);
 				maps[key] = [NSData dataWithBytes:map length:sizeof(map)];
 			} else {
-				s = api.shader_spirv((int)rec->stage, (const uint32_t *)(cache + lib_off[rec->lib]), lib_size[rec->lib] / 4,
+				s = api.shader_spirv((int)rec->stage, words, nwords,
 				    name, specs.bytes, n);
 			}
 		}
@@ -765,6 +772,25 @@ lv_specs_from(id cv, id base)
 		memcpy(&sp[0].bits, p, sz != 0 && sz <= 8 ? sz : 4);
 		sp[1].id = (uint32_t)(3 + 65536 + c.index);
 		sp[1].bits = 1;
+		/* a vector (Portrait's renderer: ushort4): its other parts have SpecIds of their own */
+		static const MTLDataType scalar[] = { MTLDataTypeFloat, MTLDataTypeHalf, MTLDataTypeInt, MTLDataTypeUInt, MTLDataTypeShort,
+			                              MTLDataTypeUShort, MTLDataTypeChar, MTLDataTypeUChar };
+		for (unsigned k = 0; sz == 0 && k < sizeof(scalar) / sizeof(scalar[0]); k++) {
+			if (c.type <= scalar[k] || c.type > scalar[k] + 3) {
+				continue;
+			}
+			const unsigned one = lv_type_size(scalar[k]);
+			sp[0].bits = 0;
+			memcpy(&sp[0].bits, p, one);
+			for (unsigned part = 1; part <= c.type - scalar[k]; part++) {
+				struct lvmtl_spec more[2];
+				memset(more, 0, sizeof(more));
+				more[0].id = (uint32_t)(0x40000 + 4 * c.index + part);
+				memcpy(&more[0].bits, (const uint8_t *)p + part * one, one);
+				more[1] = sp[1];
+				[out appendBytes:more length:sizeof(more)];
+			}
+		}
 		[out appendBytes:sp length:sizeof(sp)];
 		set++;
 	}
@@ -926,6 +952,57 @@ lv_function_specs(id<MTLFunction> f)
 		[out appendBytes:s length:sizeof(s)];
 	}
 	return out;
+}
+
+/*
+ * Variants made on the host. MetalPerformanceShaders' network kernels pick their texture arguments, and where they are
+ * bound, by function constants: the SPIR-V cannot stay general, so metalcache.py translates such a function once per
+ * set of constants (lib:function@index=value,...) and keeps it under "<name>#<FNV-1a of the sorted constants>".
+ * A set nobody translated is written out in that syntax.
+ */
+static int
+lv_spec_order(const void *a, const void *b)
+{
+	const uint32_t x = ((const struct lvmtl_spec *)a)->id, y = ((const struct lvmtl_spec *)b)->id;
+	return x < y ? -1 : x > y;
+}
+
+const struct lvmc_rec *
+lv_variant_rec(NSString *name, unsigned stage, NSData *specs)
+{
+	const NSUInteger n = specs.length / sizeof(struct lvmtl_spec);
+	if (n == 0 || name == nil) {
+		return NULL;
+	}
+	NSMutableData *sorted = [specs mutableCopy];
+	struct lvmtl_spec *sp = sorted.mutableBytes;
+	qsort(sp, n, sizeof(*sp), lv_spec_order);
+	NSMutableString *line = [NSMutableString string];
+	uint32_t h = 2166136261u;
+	for (NSUInteger k = 0; k < n; k++) {
+		if (sp[k].id >= 3 + 65536 && sp[k].id < 0x40000) {
+			continue;       /* (the "is defined" flags) */
+		}
+		NSString *one = sp[k].id < 0x40000 ? [NSString stringWithFormat:@"%u=%llu", sp[k].id - 3, (unsigned long long)sp[k].bits] :
+		    [NSString stringWithFormat:@"%u.%u=%llu", (sp[k].id - 0x40000) / 4, (sp[k].id - 0x40000) % 4, (unsigned long long)sp[k].bits];
+		[line appendFormat:@"%s%@", line.length ? "," : "", one];
+	}
+	for (const char *c = line.UTF8String; *c; c++) {
+		h = (h ^ (uint8_t)*c) * 16777619u;
+	}
+	const struct lvmc_rec *r = lv_shader_rec([NSString stringWithFormat:@"%@#%08x", name, h], stage);
+	if (r == NULL && lv_shader_rec(name, stage) == NULL) {
+		static NSMutableSet *told;
+		@synchronized ([NSNull null]) {
+			told = told ?: [NSMutableSet set];
+			NSString *w = [NSString stringWithFormat:@"%@@%@", name, line];
+			if (![told containsObject:w]) {
+				[told addObject:w];
+				fprintf(stderr, "LVMetal: no variant %s\n", w.UTF8String);
+			}
+		}
+	}
+	return r;
 }
 
 /*

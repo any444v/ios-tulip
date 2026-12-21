@@ -16,6 +16,7 @@
 #import <IOSurface/IOSurfaceRef.h>
 #import <objc/runtime.h>
 #include <stdio.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <dlfcn.h>
@@ -38,8 +39,10 @@ lv_bpp(MTLPixelFormat f)
 		return 2;
 	case MTLPixelFormatRGBA16Float: case MTLPixelFormatRG32Float: case MTLPixelFormatBGRA10_XR:
 	case MTLPixelFormatBGRA10_XR_sRGB: case MTLPixelFormatDepth32Float_Stencil8: case MTLPixelFormatRGBA16Unorm:
+	case MTLPixelFormatRGBA16Snorm: case MTLPixelFormatRGBA16Uint: case MTLPixelFormatRGBA16Sint: case MTLPixelFormatRG32Uint:
+	case MTLPixelFormatRG32Sint:
 		return 8;
-	case MTLPixelFormatRGBA32Float:
+	case MTLPixelFormatRGBA32Float: case MTLPixelFormatRGBA32Uint: case MTLPixelFormatRGBA32Sint:
 		return 16;
 	default:
 		return 4;
@@ -217,30 +220,60 @@ typedef struct {
 @end
 
 /* ---- MTLBuffer ---- */
+/*
+ * The memory comes with the first use (-lv_back: the CPU asks for the contents, the GPU for the buffer, a texture is
+ * made on it), as on a device where an untouched page costs nothing. iOS makes whole sets of effects it only wants
+ * prepared (mediaserverd at its start: AppleCVAPhoto's portrait pipeline for each of 39 models, 31 buffers each).
+ * lv_mtl_lazybuf=0: at once.
+ */
 @implementation LVBuffer
 - (instancetype)initWithDevice:(id<MTLDevice>)device length:(NSUInteger)length options:(MTLResourceOptions)options
                          bytes:(const void *)bytes
 {
 	if ((self = [super initWithDevice:device])) {
+		static int lazy = -1;
+		if (lazy < 0) {
+			lazy = lv_bootarg("lv_mtl_lazybuf", 1);
+		}
 		_length = length;
 		_resourceOptions = options;
-		size_t sz = (length + 16383) & ~(size_t)16383;
-		const struct lvmtl_api *g = lv_gpu();
-		/* (64 more: a texture in it may have to begin 32 bytes later, lvmtl_texture_buffer) */
-		if (g != NULL && (_gpu = g->buffer_create(sz >= 1u << 20 ? sz + 64 : sz ? sz : 16384, &_mem)) != NULL) {
-			_freeWhenDone = NO;
-		} else {
-			if (posix_memalign(&_mem, 16384, sz ? sz : 16384) != 0) {
+		if (bytes != NULL || !lazy) {
+			if ([self lv_back] == NULL) {
 				return nil;
 			}
-			_freeWhenDone = YES;
-		}
-		memset(_mem, 0, sz ? sz : 16384);
-		if (bytes != NULL) {
-			memcpy(_mem, bytes, length);
+			if (bytes != NULL) {
+				memcpy(_mem, bytes, length);
+			}
 		}
 	}
 	return self;
+}
+
+- (void *)lv_back
+{
+	void *m = atomic_load_explicit(&_backed, memory_order_acquire);
+	if (m != NULL) {
+		return m;
+	}
+	@synchronized (self) {
+		if (_mem == NULL) {
+			size_t sz = (_length + 16383) & ~(size_t)16383;
+			const struct lvmtl_api *g = lv_gpu();
+			/* (64 more: a texture in it may have to begin 32 bytes later, lvmtl_texture_buffer) */
+			if (g != NULL && (_gpu = g->buffer_create(sz >= 1u << 20 ? sz + 64 : sz ? sz : 16384, &_mem)) != NULL) {
+				_freeWhenDone = NO;
+			} else {
+				if (posix_memalign(&_mem, 16384, sz ? sz : 16384) != 0) {
+					_mem = NULL;
+					return NULL;
+				}
+				_freeWhenDone = YES;
+			}
+			memset(_mem, 0, sz ? sz : 16384);
+			atomic_store_explicit(&_backed, _mem, memory_order_release);
+		}
+	}
+	return _mem;
 }
 
 - (instancetype)initWithDevice:(id<MTLDevice>)device iosurface:(IOSurfaceRef)surface
@@ -268,12 +301,12 @@ typedef struct {
 	}
 }
 
-- (lvmtl_res *)lv_gpuRes { return _gpu; }
+- (lvmtl_res *)lv_gpuRes { (void)[self lv_back]; return _gpu; }
 
 /* the surface's bytes into the GPU's copy, when the surface changed since the copy was made or written back */
 - (void)lv_surfaceIn
 {
-	if (_surface == NULL || IOSurfaceGetSeed(_surface) == _surfaceSeed) {
+	if (_surface == NULL || IOSurfaceGetSeed(_surface) == _surfaceSeed || [self lv_back] == NULL) {
 		return;
 	}
 	if (IOSurfaceLock(_surface, kIOSurfaceLockReadOnly, NULL) == 0) {
@@ -289,7 +322,7 @@ typedef struct {
 /* the GPU's copy back into the surface (after the kernels that may have written it) */
 - (void)lv_surfaceOut
 {
-	if (_surface == NULL) {
+	if (_surface == NULL || [self lv_back] == NULL) {
 		return;
 	}
 	if (IOSurfaceLock(_surface, 0, NULL) == 0) {
@@ -302,7 +335,7 @@ typedef struct {
 	_surfaceSeed = IOSurfaceGetSeed(_surface);      /* (what the surface holds is the GPU's copy) */
 }
 
-- (void *)contents { return _surface != NULL ? IOSurfaceGetBaseAddress(_surface) : _mem; }
+- (void *)contents { return _surface != NULL ? IOSurfaceGetBaseAddress(_surface) : [self lv_back]; }
 - (NSUInteger)allocatedSize { return _length; }
 - (MTLStorageMode)storageMode { return MTLStorageModeShared; }
 - (MTLCPUCacheMode)cpuCacheMode { return MTLCPUCacheModeDefaultCache; }
@@ -311,7 +344,7 @@ typedef struct {
 /* textures on this buffer's memory (CMCapture's pools: heaps of buffers seen as linear textures) */
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bpr
 {
-	if (offset >= _length) {
+	if (offset >= _length || [self lv_back] == NULL) {
 		return nil;
 	}
 	return [[LVTexture alloc] initWithDevice:self.device descriptor:d memory:(uint8_t *)_mem + offset bytesPerRow:bpr owner:self];
@@ -322,7 +355,7 @@ typedef struct {
 	(void)bpi;
 	return [self newTextureWithDescriptor:d offset:offset bytesPerRow:bpr];
 }
-- (uint64_t)gpuAddress { return (uint64_t)(uintptr_t)_mem; }
+- (uint64_t)gpuAddress { return (uint64_t)(uintptr_t)[self lv_back]; }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { (void)state; return MTLPurgeableStateNonVolatile; }
 - (BOOL)isAliasable { return NO; }
 - (void)makeAliasable { }
@@ -409,9 +442,81 @@ typedef struct {
 	if (_iosurface != NULL) {
 		CFRelease(_iosurface);
 	}
-	if (_gpu != NULL) {
+	if (_gpu != NULL && !_gpuShared) {
 		lv_gpu()->res_destroy(_gpu);
 	}
+}
+
+/* a view of levels and slices of another texture (not from its first ones: those are the texture itself, see
+ * newTextureViewWithPixelFormat:) */
+- (instancetype)initViewOf:(LVTexture *)t format:(MTLPixelFormat)format type:(MTLTextureType)type levels:(NSRange)levels
+                    slices:(NSRange)slices
+{
+	if ((self = [super initWithDevice:t.device])) {
+		_parent = t->_parent ?: t;
+		_viewLevel = t->_viewLevel + levels.location;
+		_viewSlice = t->_viewSlice + slices.location;
+		_textureType = type;
+		_pixelFormat = format;
+		_width = MAX(t->_width >> levels.location, 1u);
+		_height = MAX(t->_height >> levels.location, 1u);
+		_depth = 1;
+		_mipmapLevelCount = levels.length;
+		_slices = slices.length;
+		_arrayLength = (type == MTLTextureTypeCube || type == MTLTextureTypeCubeArray) ? MAX(slices.length / 6, 1u) : slices.length;
+		_sampleCount = t->_sampleCount;
+		_usage = t->_usage;
+		_storageMode = t->_storageMode;
+		NSUInteger bw, bh, bb;
+		lv_block(_pixelFormat, &bw, &bh, &bb);
+		_rowBytes = (((_width + bw - 1) / bw) * bb + 63) & ~(NSUInteger)63;
+		_rows = (_height + bh - 1) / bh;
+	}
+	return self;
+}
+
+/*
+ * Pixel format 500: a whole 4:2:0 surface read as RGB (Portrait's colour guide and composite, AppleCVAPhoto). The
+ * planes are textures of their own, and each dispatch that reads this one turns them into RGB first (lv_yuv:). The big
+ * ones share one picture for that: a pool of them would cost mediaserverd 13 MB each.
+ */
+- (void)lv_yuvPlanes:(const struct lvmtl_api *)g
+{
+	for (NSUInteger p = 0; p < 2; p++) {
+		MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:p == 0 ? MTLPixelFormatR8Unorm : MTLPixelFormatRG8Unorm
+		    width:p == 0 ? _width : (_width + 1) / 2 height:p == 0 ? _height : (_height + 1) / 2 mipmapped:NO];
+		d.usage = MTLTextureUsageShaderRead;
+		_yuv[p] = [[LVTexture alloc] initWithDevice:self.device descriptor:d iosurface:_iosurface plane:p];
+	}
+	_yuvVideo = IOSurfaceGetPixelFormat(_iosurface) == '420v';
+	const unsigned usage = (unsigned)(MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+	if (_width * _height <= 512 * 512) {
+		_gpu = g->texture_create(MTLPixelFormatRGBA16Float, MTLTextureType2D, (unsigned)_width, (unsigned)_height, 1, 1, 1, usage);
+		return;
+	}
+	static NSMutableDictionary<NSString *, NSValue *> *shared;
+	@synchronized ([LVTexture class]) {
+		if (shared == nil) {
+			shared = [NSMutableDictionary dictionary];
+		}
+		NSString *key = [NSString stringWithFormat:@"%lux%lu", (unsigned long)_width, (unsigned long)_height];
+		if (shared[key] == nil) {
+			lvmtl_res *r = g->texture_create(MTLPixelFormatRGBA16Float, MTLTextureType2D, (unsigned)_width, (unsigned)_height, 1, 1, 1, usage);
+			if (r != NULL) {
+				shared[key] = [NSValue valueWithPointer:r];
+			}
+		}
+		_gpu = shared[key].pointerValue;
+		_gpuShared = YES;
+	}
+}
+- (BOOL)lv_yuv:(struct lvmtl_yuv *)u
+{
+	if (_yuv[0] == nil) {
+		return NO;
+	}
+	*u = (struct lvmtl_yuv){ .rgb = _gpu, .y = [_yuv[0] lv_gpuRes], .cbcr = [_yuv[1] lv_gpuRes], .video = _yuvVideo };
+	return YES;
 }
 
 /* the gallium texture (made at first use: an IOSurface imported, else level 0 of our memory uploaded) */
@@ -421,10 +526,27 @@ typedef struct {
 	if (g == NULL) {
 		return NULL;
 	}
+	if (_parent != nil) {
+		lvmtl_res *whole = [_parent lv_gpuRes];         /* (what the CPU wrote there goes up too) */
+		@synchronized (self) {
+			if (_gpu == NULL && !_gpuTried && whole != NULL && g->texture_view != NULL) {
+				_gpuTried = YES;
+				_gpu = g->texture_view(whole, (unsigned)_viewLevel, (unsigned)_mipmapLevelCount, (unsigned)_viewSlice, (unsigned)_slices,
+				    _pixelFormat != _parent->_pixelFormat ? (unsigned)_pixelFormat : 0);
+				if (_gpu == NULL) {
+					fprintf(stderr, "LVMetal: no view of %lux%lu fmt %lu, level %lu, slice %lu\n", (unsigned long)_parent->_width,
+					    (unsigned long)_parent->_height, (unsigned long)_pixelFormat, (unsigned long)_viewLevel, (unsigned long)_viewSlice);
+				}
+			}
+			return _gpu;
+		}
+	}
 	@synchronized (self) {
 		if (!_gpuTried) {
 			_gpuTried = YES;
-			if (_iosurface != NULL) {
+			if (_pixelFormat == 500 && _iosurface != NULL && IOSurfaceGetPlaneCount(_iosurface) == 2) {
+				[self lv_yuvPlanes:g];
+			} else if (_iosurface != NULL) {
 				/*
 				 * Extended range formats on an 8-bit 'BGRA' surface (tulip: the Astronomy poster draws BGR10_XR_sRGB into
 				 * PosterBoard's BGRA surfaces): the GPU must write what the surface holds, 8 bits a channel, or
@@ -434,7 +556,7 @@ typedef struct {
 				if (gfmt >= 552 && gfmt <= 555 && IOSurfaceGetPixelFormat(_iosurface) == 'BGRA') {
 					gfmt = (gfmt == 553 || gfmt == 555) ? MTLPixelFormatBGRA8Unorm_sRGB : MTLPixelFormatBGRA8Unorm;
 				}
-				_gpu = g->texture_iosurface(IOSurfaceGetID(_iosurface), gfmt);
+				_gpu = g->texture_iosurface(IOSurfaceGetID(_iosurface), gfmt, (unsigned)_width, (unsigned)_height);
 				if (_gpu == NULL && _textureType == MTLTextureType2D && _pixelFormat == 540 &&
 				    IOSurfaceGetPlaneCount(_iosurface) == 2) {
 					/*
@@ -495,7 +617,8 @@ typedef struct {
 					}
 				}
 				_gpu = g->texture_create((unsigned)_pixelFormat, (unsigned)_textureType, (unsigned)_width, (unsigned)_height,
-				    (unsigned)_depth, (unsigned)_arrayLength, 1, (unsigned)_usage);
+				    (unsigned)_depth, (unsigned)_arrayLength,
+				    (_usage & MTLTextureUsageShaderWrite) ? (unsigned)_mipmapLevelCount : 1, (unsigned)_usage);
 				_dirty = YES;
 			}
 			if (_gpu == NULL) {
@@ -553,7 +676,9 @@ typedef struct {
 	}
 }
 
-static NSMutableArray *lv_staged_written;
+/* the staged textures that the command buffer being committed on this thread has written (-[LVCommandBuffer commit]). One
+ * list for all the threads let one copy back a picture that another had only begun to draw. */
+static __thread void *lv_staged_written;
 
 /* lv_mst=N: N lines of staged-texture traffic (surface, plane, view, bytes in the middle) */
 static void
@@ -689,6 +814,7 @@ lv_diag_check(id enc, const struct lvmtl_api *g)
 
 - (void)lv_gpuWillWrite
 {
+	[_parent lv_gpuWillWrite];
 	if (!_gpuWritten && !_staged && _iosurface != NULL) {
 		IOSurfaceSetValue(_iosurface, CFSTR("lv-gpuw"), (__bridge CFNumberRef)@1);     /* the kernel makes it fresh for readers */
 	}
@@ -703,24 +829,19 @@ lv_diag_check(id enc, const struct lvmtl_api *g)
 			}
 		}
 	}
-	if (_staged) {
-		@synchronized ([LVTexture class]) {
-			if (lv_staged_written == nil) {
-				lv_staged_written = [NSMutableArray array];
-			}
-			if (![lv_staged_written containsObject:self]) {
-				[lv_staged_written addObject:self];
-			}
+	if (_staged && lv_staged_written != NULL) {
+		NSMutableArray *list = (__bridge NSMutableArray *)lv_staged_written;
+		if (![list containsObject:self]) {
+			[list addObject:self];
 		}
 	}
 }
 
-+ (void)lv_stagedBack
++ (void)lv_stagedBack:(NSMutableArray *)written
 {
-	NSArray *list = nil, *seen = nil;
+	NSArray *list = [written copy], *seen = nil;
+	[written removeAllObjects];
 	@synchronized ([LVTexture class]) {
-		list = lv_staged_written;
-		lv_staged_written = nil;
 		seen = lv_written_seen;
 		lv_written_seen = nil;
 	}
@@ -776,7 +897,9 @@ lv_diag_check(id enc, const struct lvmtl_api *g)
 - (MTLResourceOptions)resourceOptions { return MTLResourceStorageModeShared; }
 - (NSUInteger)allocatedSize { return _rowBytes * _height; }
 - (NSUInteger)bufferBytesPerRow { return _rowBytes; }
-- (id<MTLTexture>)parentTexture { return nil; }
+- (id<MTLTexture>)parentTexture { return _parent; }
+- (NSUInteger)parentRelativeLevel { return _viewLevel; }
+- (NSUInteger)parentRelativeSlice { return _viewSlice; }
 - (id<MTLBuffer>)buffer { return (id<MTLBuffer>)_memOwner; }
 - (NSUInteger)bufferOffset { return _memOwner != nil ? (NSUInteger)(_mem - (uint8_t *)((LVBuffer *)_memOwner)->_mem) : 0; }
 - (id<MTLResource>)rootResource { return nil; }
@@ -790,6 +913,11 @@ lv_diag_check(id enc, const struct lvmtl_api *g)
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes
           bytesPerRow:(NSUInteger)bpr bytesPerImage:(NSUInteger)bpi
 {
+	if (_parent != nil) {
+		[_parent replaceRegion:region mipmapLevel:level + _viewLevel slice:slice + _viewSlice withBytes:bytes bytesPerRow:bpr
+		    bytesPerImage:bpi];
+		return;
+	}
 	(void)bpi;
 	uint8_t *base = [self lv_base];
 	NSUInteger bw, bh, bb;
@@ -814,6 +942,11 @@ lv_diag_check(id enc, const struct lvmtl_api *g)
 - (void)getBytes:(void *)out bytesPerRow:(NSUInteger)bpr bytesPerImage:(NSUInteger)bpi fromRegion:(MTLRegion)region
      mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice
 {
+	if (_parent != nil) {
+		[_parent getBytes:out bytesPerRow:bpr bytesPerImage:bpi fromRegion:region mipmapLevel:level + _viewLevel
+		    slice:slice + _viewSlice];
+		return;
+	}
 	(void)bpi;
 	const struct lvmtl_api *g = lv_gpu();
 	if (_gpuWritten && _gpu != NULL && g != NULL && g->texture_download != NULL && _iosurface == NULL) {
@@ -847,25 +980,57 @@ lv_diag_check(id enc, const struct lvmtl_api *g)
 
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat
 {
-	(void)pixelFormat;
-	return self;
+	return [self newTextureViewWithPixelFormat:pixelFormat textureType:_textureType levels:NSMakeRange(0, _mipmapLevelCount)
+	    slices:NSMakeRange(0, _slices)];
+}
+
+/* formats of whole numbers: a kernel reads the bits as they are (the photo's depth: RGBA8 pixels as R32Uint) */
+static bool
+lv_integer(MTLPixelFormat f)
+{
+	switch ((NSUInteger)f) {
+	case 13: case 14: case 23: case 24: case 33: case 34: case 53: case 54: case 63: case 64: case 73: case 74: case 91:
+	case 103: case 104: case 113: case 114: case 123: case 124:
+		return true;
+	default:
+		return false;
+	}
 }
 
 /*
- * views with another type / level / slice range (MPS CNN filters view a 2D-array texture as 2D): no real
- * sub-views yet - the texture itself (slice 0, level 0 are right; other slices would read slice 0)
+ * views with another type / level / slice range: from the first level and slice on it is the texture itself (MPS CNN
+ * filters view a 2D-array texture as 2D); further ones are views of their own (MPS's pyramids: level N from N - 1)
  */
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat textureType:(MTLTextureType)type
                                          levels:(NSRange)levels slices:(NSRange)slices
 {
-	static int told;
-	if ((slices.location != 0 || levels.location != 0) && told++ < 8) {
-		fprintf(stderr, "LVMetal: texture view type %lu -> %lu, levels %lu+%lu, slices %lu+%lu: the whole texture\n",
-		    (unsigned long)_textureType, (unsigned long)type, (unsigned long)levels.location, (unsigned long)levels.length,
-		    (unsigned long)slices.location, (unsigned long)slices.length);
+	/* (other formats than those of whole numbers are still the texture's own: an sRGB view is not one) */
+	const bool bits = pixelFormat != _pixelFormat && lv_integer(pixelFormat) != lv_integer(_pixelFormat) &&
+	    lv_bpp(pixelFormat) == lv_bpp(_pixelFormat);
+	if (bits && (_iosurface != NULL || _memOwner != nil) && _mipmapLevelCount == 1 && _slices == 1) {
+		/* on a surface or a buffer: one more texture on that memory */
+		MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pixelFormat width:_width height:_height
+		    mipmapped:NO];
+		d.usage = _usage;
+		d.storageMode = _storageMode;
+		return _iosurface != NULL ? [[LVTexture alloc] initWithDevice:self.device descriptor:d iosurface:_iosurface plane:_iosurfacePlane]
+		    : [[LVTexture alloc] initWithDevice:self.device descriptor:d memory:_mem bytesPerRow:_rowBytes owner:_memOwner];
 	}
-	(void)pixelFormat;
-	return self;
+	const bool can = _iosurface == NULL && _memOwner == nil && levels.length != 0 && slices.length != 0 &&
+	    NSMaxRange(levels) <= _mipmapLevelCount && NSMaxRange(slices) <= _slices && _textureType != MTLTextureType3D &&
+	    (levels.location == 0 || (_usage & MTLTextureUsageShaderWrite)) &&
+	    (!bits || (_usage & MTLTextureUsageShaderWrite) || !(_usage & MTLTextureUsageRenderTarget));        /* (a target may be compressed) */
+	if (levels.location == 0 && slices.location == 0 && !bits) {
+		return self;
+	}
+	static int told;
+	if (told++ < 8) {
+		fprintf(stderr, "LVMetal: texture view format %lu -> %lu, type %lu -> %lu, levels %lu+%lu, slices %lu+%lu, usage %lu: %s\n",
+		    (unsigned long)_pixelFormat, (unsigned long)pixelFormat, (unsigned long)_textureType, (unsigned long)type,
+		    (unsigned long)levels.location, (unsigned long)levels.length,
+		    (unsigned long)slices.location, (unsigned long)slices.length, (unsigned long)_usage, can ? "a view" : "the whole texture");
+	}
+	return can ? [[LVTexture alloc] initViewOf:self format:bits ? pixelFormat : _pixelFormat type:type levels:levels slices:slices] : self;
 }
 
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat textureType:(MTLTextureType)type
@@ -1274,7 +1439,7 @@ lv_default_depth(void)
 		const uint8_t *map = _pipe->_map[st].length >= LVMTL_SLOTMAP_SIZE ? _pipe->_map[st].bytes : NULL;
 		for (unsigned i = 0; i < rec->ntex && i < 64; i++) {
 			int mi = lv_tex_index(rec, i, _pipe->_fspecs[st]);
-			unsigned m = mi >= 0 ? (unsigned)mi : 99, slot = rec->tex[i].slot;
+			unsigned m = mi >= 0 ? (unsigned)mi : LV_KERNEL_TEXTURES, slot = rec->tex[i].slot;
 			if (map != NULL) {      /* (the slots packed after specialization: 0xff not used) */
 				unsigned to = map[(slot & 0x80 ? 256 : 0) + (slot & 0x7f)];
 				if (to == 0xff) {
@@ -1532,8 +1697,8 @@ lv_default_depth(void)
 		_name = f.name ?: @"-";
 		_byBlock = [NSMutableDictionary dictionary];
 		_mapByBlock = [NSMutableDictionary dictionary];
-		_rec = lv_shader_rec(f.name, 2);
 		_specs = lv_function_specs(f);
+		_rec = lv_variant_rec(f.name, 2, _specs) ?: lv_shader_rec(f.name, 2);
 		const struct lvmtl_api *g = lv_gpu();
 		if (g != NULL && _rec != NULL) {
 			for (unsigned e = 0; e < _rec->nemb && e < 32; e++) {
@@ -1708,7 +1873,7 @@ lv_tt_texture(LVComputePipeline *p, id<MTLTexture> t, NSUInteger i)
 }
 - (void)setTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i
 {
-	if (i < 31) {
+	if (i < LV_KERNEL_TEXTURES) {
 		_tex[i] = t;
 	}
 	if (lv_tt_on(_pipe)) {
@@ -1750,6 +1915,16 @@ lv_tt_texture(LVComputePipeline *p, id<MTLTexture> t, NSUInteger i)
 	if (_pipe == nil || _pipe->_rec == NULL || lv_gpu() == NULL) {
 		return;
 	}
+	if ([_pipe->_name isEqualToString:@"kernelNccMatch"]) {
+		/* (ours, kernels/kernelNccMatch.comp: only the first row of a group works; 16 x 7 threads, a wave and three
+		 * quarters, stopped the GPU now and then) */
+		groups.height = block.height = 1;
+	}
+	if ([_pipe->_name isEqualToString:@"ksepGP7x7_4cf_0_1_half_half4"] && block.width > 32 && block.width % 32 == 0) {
+		/* (ours too: no memory or barrier of the group, so a wave at a time; in groups of 128 it stopped the GPU) */
+		groups.width *= block.width / 32;
+		block.width = 32;
+	}
 	const struct lvmc_rec *rec = _pipe->_rec;
 	struct lvmtl_dispatch d;
 	memset(&d, 0, sizeof(d));
@@ -1784,7 +1959,7 @@ lv_tt_texture(LVComputePipeline *p, id<MTLTexture> t, NSUInteger i)
 	const uint8_t *map = mapData.length >= LVMTL_SLOTMAP_SIZE ? mapData.bytes : NULL;
 	for (unsigned i = 0; i < rec->ntex && i < 64; i++) {
 		int mi = lv_tex_index(rec, i, _pipe->_specs);
-		unsigned m = mi >= 0 ? (unsigned)mi : 99, slot = rec->tex[i].slot;
+		unsigned m = mi >= 0 ? (unsigned)mi : LV_KERNEL_TEXTURES, slot = rec->tex[i].slot;
 		if (map != NULL) {      /* (the slots packed after specialization: 0xff not used) */
 			unsigned to = map[(slot & 0x80 ? 256 : 0) + (slot & 0x7f)];
 			if (to == 0xff) {
@@ -1792,7 +1967,7 @@ lv_tt_texture(LVComputePipeline *p, id<MTLTexture> t, NSUInteger i)
 			}
 			slot = (slot & 0x80) | to;
 		}
-		id tx = m < 31 ? _tex[m] : nil;
+		id tx = m < LV_KERNEL_TEXTURES ? _tex[m] : nil;
 		lvmtl_res *tr = [tx respondsToSelector:@selector(lv_gpuRes)] ? [tx lv_gpuRes] : NULL;
 		if (tx != nil) {
 			[_keep addObject:tx];
@@ -1800,7 +1975,8 @@ lv_tt_texture(LVComputePipeline *p, id<MTLTexture> t, NSUInteger i)
 		if (slot & 0x80) {          /* a written texture: an image */
 			slot &= 0x7f;
 			if ([tx isKindOfClass:[LVTexture class]]) {
-				[(LVTexture *)tx lv_gpuWillWrite];
+				_wrote = _wrote ?: [NSMutableArray array];
+				[_wrote addObject:tx];
 			}
 			if (slot < 8) {
 				d.cs.img[slot] = tr;
@@ -1813,6 +1989,9 @@ lv_tt_texture(LVComputePipeline *p, id<MTLTexture> t, NSUInteger i)
 		}
 		d.cs.tex[slot] = tr;
 		d.cs.ntex = MAX(d.cs.ntex, slot + 1);
+		if (d.nyuv < 4 && [tx isKindOfClass:[LVTexture class]] && [(LVTexture *)tx lv_yuv:&d.yuv[d.nyuv]]) {
+			d.nyuv++;
+		}
 	}
 	for (unsigned i = 0; i < rec->nsamp && i < 64; i++) {
 		int m = rec->samp[i].metal;
@@ -1836,8 +2015,8 @@ lv_tt_texture(LVComputePipeline *p, id<MTLTexture> t, NSUInteger i)
 	/* a texture or image the kernel uses and nothing bound there: no dispatch (a5xx reads the empty slot: crash) */
 	for (unsigned i = 0; i < d.cs.ntex + d.cs.nimg; i++) {
 		if ((i < d.cs.ntex ? (void *)d.cs.tex[i] : (void *)d.cs.img[i - d.cs.ntex]) == NULL && map != NULL) {
-			static int said;
-			if (said++ < 8) {
+			if (!_pipe->_toldUnbound) {
+				_pipe->_toldUnbound = YES;
 				fprintf(stderr, "LVMetal: %s: %s %u not bound, dispatch skipped\n", _pipe->_name.UTF8String,
 				    i < d.cs.ntex ? "texture" : "image", i < d.cs.ntex ? i : i - d.cs.ntex);
 				/* the function constants it was made with (SpecId = value), then what the encoder has at the kernel's
@@ -1850,7 +2029,7 @@ lv_tt_texture(LVComputePipeline *p, id<MTLTexture> t, NSUInteger i)
 					int mk = lv_tex_index(rec, k, _pipe->_specs);
 					unsigned sl = rec->tex[k].slot;
 					unsigned to = map[(sl & 0x80 ? 256 : 0) + (sl & 0x7f)];
-					id tk = mk >= 0 && mk < 31 ? _tex[mk] : nil;
+					id tk = mk >= 0 && mk < LV_KERNEL_TEXTURES ? _tex[mk] : nil;
 					fprintf(stderr, "LVMetal:   texture index %d: slot %#x -> %#x, bound %s %p, GPU %p\n", mk, sl, to,
 					    tk != nil ? object_getClassName(tk) : "nil", (__bridge void *)tk,
 					    [tk respondsToSelector:@selector(lv_gpuRes)] ? (void *)[tk lv_gpuRes] : NULL);
@@ -2036,11 +2215,50 @@ lv_tt_texture(LVComputePipeline *p, id<MTLTexture> t, NSUInteger i)
 	if (!any) {
 		return all;
 	}
-	g->pass_begin(&p);
-	for (NSData *r in e->_records) {
-		g->draw(r.bytes);
+	/*
+	 * A photo-sized pass goes to the GPU in bands of about lv_metal_band kilopixels (0: whole), each a submission of its own:
+	 * the fusion of a 12 megapixel photo takes up to 1.2 s a pass, and with the passes before it the GPU looked hung (the
+	 * watchdog's 2 s). The screen's frames get in between them too.
+	 */
+	static int kpix = -1;
+	if (kpix < 0) {
+		kpix = lv_bootarg("lv_metal_band", 1500);
 	}
-	g->pass_end();
+	const uint64_t area = (uint64_t)p.width * p.height;
+	unsigned bands = kpix > 0 && area >= 3000000 && dr == NULL ? (unsigned)(area / ((unsigned)kpix * 1000u)) : 1;
+	for (NSData *r in e->_records) {
+		for (unsigned i = 0; i < LVMTL_MAX_COLOR; i++) {
+			bands = ((const struct lvmtl_draw *)r.bytes)->fbtex[i] != 0 ? 1 : bands;    /* (reads the target: in one go) */
+		}
+	}
+	const unsigned rows = bands > 1 ? (p.height / bands + 31) & ~31u : p.height;
+	for (unsigned top = 0; top < p.height; top += rows) {
+		if (top != 0) {
+			memset(p.load, 1 /* load */, sizeof(p.load));
+		}
+		g->pass_begin(&p);
+		for (NSData *r in e->_records) {
+			if (bands <= 1) {
+				g->draw(r.bytes);
+				continue;
+			}
+			struct lvmtl_draw d = *(const struct lvmtl_draw *)r.bytes;
+			if (d.scissor[2] == 0) {
+				d.scissor[2] = (int)p.width;
+				d.scissor[3] = (int)p.height;
+			}
+			const int y0 = MAX(d.scissor[1], (int)top), y1 = MIN(d.scissor[1] + d.scissor[3], (int)(top + rows));
+			if (y1 > y0) {
+				d.scissor[1] = y0;
+				d.scissor[3] = y1 - y0;
+				g->draw(&d);
+			}
+		}
+		g->pass_end();
+		if (area >= 3000000) {
+			g->flush(0);
+		}
+	}
 	/*
 	 * resolveTexture (storeAction MultisampleResolve / StoreAndMultisampleResolve): the pass draws into a memoryless
 	 * (multisampled) target and the picture goes to the resolve texture - PridePoster's IOSurface (run prdc). Our
@@ -2101,7 +2319,7 @@ lv_thumb(id enc, unsigned commit)
 			}
 			/* the kernel's buffers: did it write anything (first words, as the CPU sees them)? */
 			id b = ce->_buf[i];
-			if ([b isKindOfClass:[LVBuffer class]] && ((LVBuffer *)b)->_mem != NULL) {
+			if ([b isKindOfClass:[LVBuffer class]] && [(LVBuffer *)b lv_back] != NULL) {
 				const uint32_t *w = (const uint32_t *)((const uint8_t *)((LVBuffer *)b)->_mem + ce->_off[i]);
 				fprintf(stderr, "LVMetal: thumb commit %u kernel %s buf %lu (%lu bytes, off %lu): %08x %08x %08x %08x %08x %08x %08x %08x\n",
 				    commit, ce->_pipe != nil ? ce->_pipe->_name.UTF8String : "-", (unsigned long)i,
@@ -2159,10 +2377,15 @@ lv_thumb(id enc, unsigned commit)
 	BOOL whole = YES;
 	NSUInteger kernels = 0;
 	NSMutableArray<LVBuffer *> *surfaceBuffers = nil;
+	NSMutableArray *const staged = [NSMutableArray array];
+	lv_staged_written = (__bridge void *)staged;
 	for (id enc in _passes) {
 		if ([enc isKindOfClass:[LVComputeEncoder class]]) {
 			LVComputeEncoder *ce = enc;
 			kernels += ce.dispatches;
+			for (LVTexture *t in ce->_wrote) {
+				[t lv_gpuWillWrite];
+			}
 			/*
 			 * Buffers on IOSurfaces (newBufferWithIOSurface:; the stabiliser's kernel that repeats a picture's last
 			 * rows into its padding): the GPU has a copy. It is filled from the surface before the encoder's
@@ -2178,7 +2401,7 @@ lv_thumb(id enc, unsigned commit)
 			}
 			if (mine != nil && g != NULL) {
 				g->flush(1);
-				[LVTexture lv_stagedBack];
+				[LVTexture lv_stagedBack:staged];
 				for (LVBuffer *b in surfaceBuffers) {
 					[b lv_surfaceOut];
 				}
@@ -2205,6 +2428,16 @@ lv_thumb(id enc, unsigned commit)
 				for (NSData *r in ce->_records) {
 					if (compute < 0 || ran++ < compute) {
 						g->dispatch(r.bytes);
+						/* a network (0.1 s a kernel) in one submission passed the GPU watchdog's 2 s; the display's
+						 * work gets in between too. lv_metal_split=N: so many kernels a submission, 0 all */
+						static int split = -1;
+						static _Atomic unsigned since;
+						if (split < 0) {
+							split = lv_bootarg("lv_metal_split", 8);
+						}
+						if (split > 0 && ++since % (unsigned)split == 0) {
+							g->flush(0);
+						}
 					}
 				}
 				lv_diag_check(ce, g);
@@ -2236,11 +2469,12 @@ lv_thumb(id enc, unsigned commit)
 	}
 	if (g != NULL) {
 		g->flush(1);
-		[LVTexture lv_stagedBack];
+		[LVTexture lv_stagedBack:staged];
 		for (LVBuffer *b in surfaceBuffers) {
 			[b lv_surfaceOut];
 		}
 	}
+	lv_staged_written = NULL;
 	extern volatile unsigned lv_commits;
 	lv_commits++;
 	told++;
