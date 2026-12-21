@@ -226,6 +226,8 @@ typedef struct {
  * prepared (mediaserverd at its start: AppleCVAPhoto's portrait pipeline for each of 39 models, 31 buffers each).
  * lv_mtl_lazybuf=0: at once.
  */
+static bool lv_heaplog(void);
+
 @implementation LVBuffer
 - (instancetype)initWithDevice:(id<MTLDevice>)device length:(NSUInteger)length options:(MTLResourceOptions)options
                          bytes:(const void *)bytes
@@ -346,6 +348,11 @@ typedef struct {
 {
 	if (offset >= _length || [self lv_back] == NULL) {
 		return nil;
+	}
+	if (lv_heaplog()) {
+		fprintf(stderr, "LVMetal: buffer %p (%lu bytes): texture at %#lx: %lux%lu fmt %lu usage %lu, %lu bytes a row\n",
+		    (__bridge void *)self, (unsigned long)_length, (unsigned long)offset, (unsigned long)d.width, (unsigned long)d.height,
+		    (unsigned long)d.pixelFormat, (unsigned long)d.usage, (unsigned long)bpr);
 	}
 	return [[LVTexture alloc] initWithDevice:self.device descriptor:d memory:(uint8_t *)_mem + offset bytesPerRow:bpr owner:self];
 }
@@ -2588,6 +2595,17 @@ lv_texture_bytes(MTLTextureDescriptor *d)
 	return (n + 0xffff) & ~(NSUInteger)0xffff;
 }
 
+/* boot-arg lv_heaplog=N: the first N heaps and textures made in heaps or on buffers (which ones share memory) */
+static bool
+lv_heaplog(void)
+{
+	static int left = -1;
+	if (left < 0) {
+		left = lv_bootarg("lv_heaplog", 0);
+	}
+	return left > 0 && left-- > 0;
+}
+
 @implementation LVHeap
 - (instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(MTLHeapDescriptor *)d
 {
@@ -2595,6 +2613,10 @@ lv_texture_bytes(MTLTextureDescriptor *d)
 		_size = d.size;
 		_options = d.resourceOptions;
 		_type = d.type;
+		if (lv_heaplog()) {
+			fprintf(stderr, "LVMetal: heap %p: type %lu, %lu bytes, options %#lx\n", (__bridge void *)self, (unsigned long)_type,
+			    (unsigned long)_size, (unsigned long)_options);
+		}
 	}
 	return self;
 }
@@ -2628,8 +2650,13 @@ lv_texture_bytes(MTLTextureDescriptor *d)
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)o
 {
-	(void)o;
-	return [self newTextureWithDescriptor:d];
+	id<MTLTexture> t = [self newTextureWithDescriptor:d];
+	if (lv_heaplog()) {
+		fprintf(stderr, "LVMetal: heap %p: texture %p at %#lx: %lux%lu fmt %lu usage %lu levels %lu\n", (__bridge void *)self,
+		    (__bridge void *)t, (unsigned long)o, (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.pixelFormat,
+		    (unsigned long)d.usage, (unsigned long)d.mipmapLevelCount);
+	}
+	return t;
 }
 @end
 
