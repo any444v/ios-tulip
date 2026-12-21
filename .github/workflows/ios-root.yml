@@ -147,9 +147,9 @@ jobs:
 
           # locate the new file's blocks inside the image and extract them
           sig = new[:4096]
-          img = open('/home/runner/work/ios-vince/ios-vince/ios16-root.img', 'rb')
+          img = open('ios16-root.img', 'rb')
           BLOCK = 4096
-          imgsize = os.path.getsize('/home/runner/work/ios-vince/ios-vince/ios16-root.img')
+          imgsize = os.path.getsize('ios16-root.img')
           pos = 0
           hit = -1
           while pos < imgsize:

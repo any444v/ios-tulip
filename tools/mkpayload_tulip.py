@@ -151,7 +151,14 @@ FW_ZAPMEM = 0x10000
 USERLAND_FILES = ("libOSMesa.8.dylib", "libtopaz-gl.dylib", "libtopaz-inject.dylib", "backboardd", "LVMetal", "LVMetal.plist", "LVMetal.cache")
 ROOT_FILES = ("launchd.plist", "CoreWiFi.plist")
 
+USERLAND_REQUIRED = ("libOSMesa.8.dylib", "libtopaz-gl.dylib", "libtopaz-inject.dylib", "backboardd")
+
 def fw_archive(folder, userland=None, rootfiles=None):
+    if userland and not any((Path(userland)/n).is_file() for n in USERLAND_FILES):
+        raise SystemExit(f"userland {userland} has no valid files")
+    for n in FW_FILES:
+        if not (Path(folder) / n).exists():
+            print(f"warning: firmware file not found, skipped: {n}", file=sys.stderr)
     files = [(n, (Path(folder) / n).read_bytes()) for n in FW_FILES if (Path(folder) / n).exists()]
     if userland:
         files += [(n, (Path(userland) / n).read_bytes()) for n in USERLAND_FILES if (Path(userland) / n).exists()]
@@ -216,6 +223,8 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None, trustcache_path=Non
         trustcache = None
 
     fw_info = None
+    if (userland_dir or rootfiles_dir) and not fw_dir:
+        raise SystemExit('--userland and --rootfiles need --fw')
     if fw_dir:
         fw_blob = fw_archive(fw_dir, userland_dir, rootfiles_dir)
         fw_size = (len(fw_blob) + 0xffff) & ~0xffff
@@ -242,7 +251,9 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None, trustcache_path=Non
     struct.pack_into('<8sII', out, 0, b'VINCEXNU', 1, len(pieces))
     struct.pack_into('<7Q', out, 0x10, virt_base, m['entry'], adt_off, len(adt_blob), kernel_end,
                      phys_base, mem_size)
-    cl = cmdline.encode()[:BOOT_LINE_LENGTH - 1]
+    cl = cmdline.encode()
+    if len(cl) > BOOT_LINE_LENGTH - 1:
+        raise SystemExit(f'cmdline is {len(cl)} bytes, the limit is {BOOT_LINE_LENGTH - 1} (including lv_fwpa)')
     out[CMDLINE:CMDLINE + len(cl)] = cl
     for i, t in enumerate(seg_table):
         struct.pack_into('<4Q', out, SEG_TABLE + 32 * i, *t)

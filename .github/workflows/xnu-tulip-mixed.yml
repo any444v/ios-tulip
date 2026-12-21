@@ -43,9 +43,18 @@ jobs:
           git clone --depth 1 "$TOPAZ_REPO" topaz
           cp topaz/xnu/patches/*.patch topaz/xnu/patches/*.sh dxb/patches/ || true
           # python3 tools/adapt_lavender_for_tulip.py  # keep committed 1455..1476 + 2004-tulip-camera.patch
-          cp xnu/patches-tulip-adapted/*.patch dxb/patches/ || true
+          cp xnu/patches-tulip-adapted/*.patch dxb/patches/
 
           python3 -c 'p="dxb/build.sh"; t=open(p).read(); o="        cd \"${WORK_DIR}\""; assert t.count(o)>=1; open(p,"w").write(t.replace(o, "        python3 \"${GITHUB_WORKSPACE}/tools/tulip_diag_inject.py\" || exit 1\n" + o, 1))'
+          # dxb only warns when a patch does not apply; fail for the numbered (port) patches
+          python3 - <<'PY'
+          p = "dxb/build.sh"
+          t = open(p).read()
+          old = 'warning "Skipping patch ${PATCH}'
+          assert t.count(old) == 1
+          new = '[[ $(basename "$PATCH") != [0-9]* ]] || { echo "::error::patch does not apply: $PATCH: $APPLY_CHECK"; exit 1; }\n                ' + old
+          open(p, "w").write(t.replace(old, new))
+          PY
           sed -i '' 's/ARCHS="x86_64 arm64e" VALID_ARCHS="x86_64 arm64e"/ARCHS="arm64" VALID_ARCHS="arm64" OTHER_CFLAGS="-mkernel -nostdinc -Wno-packed -mcpu=cortex-a53"/' dxb/build.sh
           grep -c 'OTHER_CFLAGS="-mkernel -nostdinc -Wno-packed -mcpu=cortex-a53"' dxb/build.sh
 

@@ -17,7 +17,7 @@ on:
     branches: [main]
     paths:
       - "userland/**"
-      - ".github/workflows/userland.yml"
+      - ".github/workflows/userland-lavender.yml"
 
 concurrency:
   group: userland-${{ github.ref }}
@@ -122,7 +122,7 @@ jobs:
           path: |
             work/build-mesa/out
             work/sym
-          key: mesa-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('work/mesa/**', '.github/workflows/userland.yml') }}
+          key: mesa-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('work/mesa/**', '.github/workflows/userland-lavender.yml') }}
 
       - name: Mesa (freedreno + softpipe, OSMesa)
         if: steps.mesacache.outputs.cache-hit != 'true'
