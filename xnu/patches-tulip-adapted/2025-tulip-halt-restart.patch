@@ -1,0 +1,166 @@
+tulip 2025: restart and power off from iOS
+
+No driver set PE_halt_restart and the platform expert had no haltRestart: reboot(2) (the power-off
+slider, launchd shutdown, `reboot`) ended in halt_all_cpus spinning forever. SweetPlatformExpert::haltRestart
+now syncs the file systems and the card cache, then restarts with PSCI SYSTEM_RESET (lv_restart_fastboot=1:
+into the bootloader) or powers off through the PM660 PS_HOLD reset type SHUTDOWN.
+
+diff --color -ruN a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files	2026-12-21 23:27:38.901709231 +0500
++++ b/bsd/conf/files	2026-12-21 23:28:10.040952337 +0500
+@@ -123,6 +123,7 @@
+ bsd/dev/sweet_mux.c			standard
+ bsd/dev/sweet_cam.c			standard
+ bsd/dev/sweet_torch.c			standard
++bsd/dev/sweet_halt.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --color -ruN a/bsd/dev/sweet_halt.c b/bsd/dev/sweet_halt.c
+--- a/bsd/dev/sweet_halt.c	1970-01-01 06:00:00.000000000 +0600
++++ b/bsd/dev/sweet_halt.c	2026-12-21 23:27:55.385626247 +0500
+@@ -0,0 +1,102 @@
++/*
++ * tulip 2025: restart and power off for iOS (reboot(2): launchd's shutdown, the power-off slider, `reboot`,
++ * `halt`). No driver gave the platform expert a way to do either: both ended in halt_all_cpus' endless loop
++ * with the phone frozen (SweetPlatformExpert::haltRestart now calls this). The file systems and the card's
++ * write cache are written out first, as for lv:reset (bsd/dev/sweet_usb.c), then:
++ *   restart    PSCI SYSTEM_RESET with the restart reason cleared, as lv:reset: the installed system starts.
++ *              Boot-arg lv_restart_fastboot=1: restart reason BOOTLOADER and a warm PS_HOLD reset instead,
++ *              as lv:fastboot, so that the iOS image can be booted again with fastboot boot.
++ *   power off  the PM660's PS_HOLD reset type SHUTDOWN, then PS_HOLD low (Linux: qpnp-pon, msm-poweroff).
++ *              With a charger in, the phone's bootloader may start again for its charging screen.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <pexpert/pexpert.h>
++
++extern int lv_pmic_byte(int write, unsigned addr, uint8_t *val);        /* bsd/dev/sweet_usb.c: slave << 16 | register */
++extern int sync_internal(void);                                         /* bsd/vfs/vfs_syscalls.c */
++extern int sweet_ufs_flush(void);                                       /* bsd/dev/sweet_ufs.c */
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++
++int sweet_halt_restart(int restart);
++
++#define PON_SOFT_RB_SPARE       0x88f   /* restart reason in bits 7:1 */
++#define PON_PS_HOLD_RST_CTL     0x85a   /* reset type in bits 3:0 */
++#define PON_PS_HOLD_RST_CTL2    0x85b   /* bit 7: reset enabled */
++#define PON_TYPE_WARM_RESET     1
++#define PON_TYPE_SHUTDOWN       4
++#define PON_REASON_BOOTLOADER   2
++#define PS_HOLD_PA              0x010ac000u     /* DT restart@10ac000 */
++
++/* Read, change the masked bits, write back (PMIC 0). */
++static int
++pon_update(unsigned addr, uint8_t mask, uint8_t bits)
++{
++	uint8_t v = 0;
++	int r = lv_pmic_byte(0, addr, &v);
++	if (r == 0) {
++		v = (uint8_t)((v & ~mask) | bits);
++		r = lv_pmic_byte(1, addr, &v);
++	}
++	return r;
++}
++
++/* The PMIC's reaction to PS_HOLD going low, then PS_HOLD low. Returns only if the phone is still running. */
++static void
++pon_ps_hold(uint8_t type)
++{
++	int r = pon_update(PON_PS_HOLD_RST_CTL2, 0x80, 0);         /* off while the type changes */
++	delay(500);
++	if (r == 0) {
++		r = pon_update(PON_PS_HOLD_RST_CTL, 0x0f, type);
++	}
++	if (r == 0) {
++		r = pon_update(PON_PS_HOLD_RST_CTL2, 0x80, 0x80);
++		delay(500);
++	}
++	printf("SWEET: PS_HOLD reset type %u: %s (%d)\n", type, r == 0 ? "set" : "FAILED", r);
++	vm_offset_t ps = r == 0 ? ml_io_map(PS_HOLD_PA, 0x1000) : 0;
++	if (ps != 0) {
++		*(volatile uint32_t *)ps = 0;
++		__asm__ volatile ("dsb sy" ::: "memory");
++		delay(2000000);
++	}
++}
++
++/* PSCI SYSTEM_RESET: a cold reset (the restart reason is not kept). */
++static void
++psci_system_reset(void)
++{
++	register uint64_t x0 __asm__("x0") = 0x84000009ULL;
++	__asm__ volatile ("smc #0" : "+r"(x0) : : "x1", "x2", "x3", "memory");
++}
++
++int
++sweet_halt_restart(int restart)
++{
++	printf("SWEET: %s requested\n", restart ? "restart" : "power off");
++	uint64_t t0 = mach_absolute_time(), ns;
++	(void)sync_internal();
++	int f = sweet_ufs_flush();
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	printf("SWEET: file systems synced, card cache flush %d, in %llu ms\n", f, ns / 1000000);
++	if (restart) {
++		int fastboot = 0;
++		(void)PE_parse_boot_argn("lv_restart_fastboot", &fastboot, sizeof(fastboot));
++		if (fastboot) {
++			int r = pon_update(PON_SOFT_RB_SPARE, 0xfe, (uint8_t)(PON_REASON_BOOTLOADER << 1));
++			printf("SWEET: restart reason bootloader: %s (%d)\n", r == 0 ? "set" : "FAILED", r);
++			pon_ps_hold(PON_TYPE_WARM_RESET);
++		}
++		(void)pon_update(PON_SOFT_RB_SPARE, 0xfe, 0);
++		psci_system_reset();
++	} else {
++		(void)pon_update(PON_SOFT_RB_SPARE, 0xfe, 0);
++		pon_ps_hold(PON_TYPE_SHUTDOWN);
++	}
++	printf("SWEET: still running, the phone was not %s\n", restart ? "restarted" : "powered off");
++	return -1;
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --color -ruN a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp	2026-12-21 23:27:38.902404976 +0500
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp	2026-12-21 23:28:10.041009876 +0500
+@@ -14,6 +14,7 @@
+ extern "C" void lavender_perf_start(void);
+ extern "C" int sweet_rtc_get(uint32_t *secs);
+ extern "C" int sweet_rtc_set(uint32_t secs);
++extern "C" int sweet_halt_restart(int restart);
+ 
+ class SweetPlatformExpert : public IODTPlatformExpert {
+ 	OSDeclareDefaultStructors(SweetPlatformExpert);
+@@ -25,6 +26,7 @@
+ 	const char *excludeList(void) APPLE_KEXT_OVERRIDE;
+ 	long getGMTTimeOfDay(void) APPLE_KEXT_OVERRIDE;
+ 	void setGMTTimeOfDay(long secs) APPLE_KEXT_OVERRIDE;
++	int haltRestart(unsigned int type) APPLE_KEXT_OVERRIDE;
+ };
+ 
+ OSDefineMetaClassAndStructors(SweetPlatformExpert, IODTPlatformExpert);
+@@ -60,6 +62,22 @@
+ 	}
+ }
+ 
++/*
++ * tulip 2025: restart and power off (bsd/dev/sweet_halt.c). Without them reboot(2) ended in halt_all_cpus'
++ * endless loop: the phone froze on the power-off slider and on `reboot`. Panics keep their own path.
++ */
++int
++SweetPlatformExpert::haltRestart(unsigned int type)
++{
++	if (type == kPEUPSDelayHaltCPU) {
++		type = kPEHaltCPU;
++	}
++	if (type == kPEHaltCPU || type == kPERestartCPU) {
++		(void)sweet_halt_restart(type == kPERestartCPU);
++	}
++	return IODTPlatformExpert::haltRestart(type);
++}
++
+ const char *
+ SweetPlatformExpert::deleteList(void)
+ {
