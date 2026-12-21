@@ -1,0 +1,274 @@
+tulip: the flashlight up to 100 mA and the rear LED flash for photos
+
+Registers after Linux's leds-qcom-flash.c and sdm636-xiaomi-tulip.dts
+(pm660l_flash, two white LEDs on channels 0 and 1, torch 100 mA, flash
+1500 mA, 1.28 s):
+
+- the torch sets the torch clamp (0xea) to 100 mA, as Linux does at probe;
+- the flashlight's full level is 100 mA a LED (60 on lavender);
+- lv_flash_fire/lv_flash_off light the LEDs in flash mode (12.5 mA steps,
+  hardware safety timer); diag: lv:torch f MA MS;
+- ISP op 0x629 (1) arms the flash for the next still; the capture command
+  (0x21c) then fires it (lv_isp_led_flash_ma, 500), the still waits
+  lv_isp_flash_wait ms and its metadata says the flash fired; the LEDs go
+  off when the still is out. lv_isp_led_flash=0: never. Ops 0x629/0x62a
+  are logged whole.
+
+diff --git a/bsd/dev/sweet_torch.c b/bsd/dev/sweet_torch.c
+--- a/bsd/dev/sweet_torch.c
++++ b/bsd/dev/sweet_torch.c
+@@ -18,6 +18,11 @@
+ static volatile UInt32 torch_busy;
+ static volatile uint32_t torch_stop;
+ static uint32_t torch_ma, torch_ms;
++/*
++ * tulip (2022): the torch clamp (0xea, PMI8998 layout) caps every channel's torch current in 5 mA steps; Linux sets it
++ * at probe (sdm636-xiaomi-tulip: led-max-microamp 100000), nobody does here, and its reset value is unknown.
++ */
++#define TORCH_CLAMP     0xeau
+ static volatile uint32_t torch_new_ma;  /* lavender (mk_isp7.py): a new current while lit until off */
+ 
+ static int
+@@ -60,6 +65,14 @@
+ 	}
+ 	printf("LV TORCH: before: timer %02x %02x itarget %02x %02x module %02x ires %02x strobe %02x %02x enable %02x\n",
+ 	    old[0], old[1], old[3], old[4], old[6], old[7], old[9], old[10], old[12]);
++	{
++		uint8_t clamp = 0;
++		v = (uint8_t)(TORCH_MAX_MA / 5 - 1);
++		if (treg(0, TORCH_CLAMP, &clamp) != 0 || clamp < v) {
++			int r = treg(1, TORCH_CLAMP, &v);
++			printf("LV TORCH: clamp %02x -> %02x (%s)\n", clamp, v, r ? "FAILED" : "ok");
++		}
++	}
+ 	/* off first, as Linux's brightness_set does */
+ 	v = old[12] & ~3u;
+ 	bad |= treg(1, 0x4c, &v);
+@@ -124,6 +137,104 @@
+ 	torch_busy = 0;
+ }
+ 
++/*
++ * tulip (2022): the rear LEDs in flash mode for a photo (leds-qcom-flash.c's strobe_set): 12.5 mA steps, the
++ * hardware safety timer ends it after ms even if nobody turns it off. Not while the torch is lit. 0 when lit.
++ */
++static uint8_t flash_old[0x0d];
++static volatile uint32_t flash_lit;
++
++int lv_flash_fire(uint32_t ma, uint32_t ms);
++void lv_flash_off(void);
++
++int
++lv_flash_fire(uint32_t ma, uint32_t ms)
++{
++	uint8_t v, type = 0, sub = 0;
++	int bad = 0;
++
++	if (!OSCompareAndSwap(0, 1, &torch_busy)) {
++		printf("LV FLASH: the torch is lit: no flash\n");
++		return -1;
++	}
++	if (treg(0, 0x04, &type) != 0 || treg(0, 0x05, &sub) != 0 || type != 0x18 || sub != 0x03) {
++		printf("LV FLASH: not the module expected (type %#x subtype %#x)\n", type, sub);
++		torch_busy = 0;
++		return -1;
++	}
++	for (unsigned i = 0; i < sizeof(flash_old); i++) {
++		bad |= treg(0, 0x40 + i, &flash_old[i]);
++	}
++	if (bad) {
++		torch_busy = 0;
++		return -1;
++	}
++	ma = ma < 25 ? 25 : ma > 1500 ? 1500 : ma;
++	ms = ms < 10 ? 10 : ms > 1280 ? 1280 : ms;
++	v = (uint8_t)(flash_old[12] & ~3u);
++	bad |= treg(1, 0x4c, &v);
++	for (unsigned ch = 0; ch < 2; ch++) {
++		v = (uint8_t)(0x80 | (ms / 10 - 1));                    /* the safety timer, 10 ms steps */
++		bad |= treg(1, 0x40 + ch, &v);
++		v = (uint8_t)(ma * 2 / 25 - 1);                         /* 12.5 mA steps */
++		bad |= treg(1, 0x43 + ch, &v);
++		v = 0x01;                                               /* software strobe, level, active high */
++		bad |= treg(1, 0x49 + ch, &v);
++	}
++	v = (uint8_t)(flash_old[7] & ~0x0fu);                           /* channels 0 and 1: 12.5 mA resolution */
++	bad |= treg(1, 0x47, &v);
++	v = (uint8_t)(flash_old[6] | 0x80);
++	bad |= treg(1, 0x46, &v);
++	if (!bad) {
++		v = (uint8_t)(flash_old[12] | 3);
++		bad |= treg(1, 0x4c, &v);
++	}
++	flash_lit = 1;
++	printf("LV FLASH: on, %u mA a LED, at most %u ms (writes %s)\n", ma, ms, bad ? "FAILED" : "ok");
++	if (bad) {
++		lv_flash_off();
++		return -1;
++	}
++	return 0;
++}
++
++void
++lv_flash_off(void)
++{
++	uint8_t v, st[3] = { 0, 0, 0 };
++
++	if (!OSCompareAndSwap(1, 0, &flash_lit)) {
++		return;
++	}
++	(void)treg(0, 0x08, &st[0]);
++	(void)treg(0, 0x09, &st[1]);
++	(void)treg(0, 0x0a, &st[2]);
++	v = (uint8_t)(flash_old[12] & ~3u);
++	(void)treg(1, 0x4c, &v);
++	(void)treg(1, 0x46, &flash_old[6]);
++	(void)treg(1, 0x47, &flash_old[7]);
++	for (unsigned ch = 0; ch < 2; ch++) {
++		(void)treg(1, 0x40 + ch, &flash_old[ch]);
++		(void)treg(1, 0x43 + ch, &flash_old[3 + ch]);
++		(void)treg(1, 0x49 + ch, &flash_old[9 + ch]);
++	}
++	printf("LV FLASH: off (status %02x %02x %02x)\n", st[0], st[1], st[2]);
++	torch_busy = 0;
++}
++
++static uint32_t flash_diag_ma, flash_diag_ms;
++
++static void
++flash_diag_thread(void *arg, wait_result_t wr)
++{
++	(void)arg;
++	(void)wr;
++	if (lv_flash_fire(flash_diag_ma, flash_diag_ms) == 0) {
++		IOSleep(flash_diag_ms);
++		lv_flash_off();
++	}
++}
++
+ void
+ lv_torch_cmd(const char *arg)
+ {
+@@ -143,6 +254,30 @@
+ 			n[k] = n[k] * 10 + (uint32_t)(*p++ - '0');
+ 		}
+ 	}
++	if (arg[0] == 'f') {
++		/* tulip (2022): lv:torch f MA MS - the flash for MS ms */
++		uint32_t f[2] = { 300, 200 };
++		const char *p = arg + 1;
++		for (int i = 0; i < 2; i++) {
++			while (*p == ' ') {
++				p++;
++			}
++			if (*p < '0' || *p > '9') {
++				break;
++			}
++			f[i] = 0;
++			while (*p >= '0' && *p <= '9') {
++				f[i] = f[i] * 10 + (uint32_t)(*p++ - '0');
++			}
++		}
++		flash_diag_ma = f[0];
++		flash_diag_ms = f[1] > 1280 ? 1280 : f[1];
++		if (kernel_thread_start(flash_diag_thread, NULL, &thread) == KERN_SUCCESS) {
++			thread_set_thread_name(thread, "lv_flash");
++			thread_deallocate(thread);
++		}
++		return;
++	}
+ 	if (n[0] == 0) {
+ 		torch_stop = 1;
+ 		printf("LV TORCH: off asked\n");
+diff --git a/iokit/Kernel/arm/LavenderIsp.cpp b/iokit/Kernel/arm/LavenderIsp.cpp
+--- a/iokit/Kernel/arm/LavenderIsp.cpp
++++ b/iokit/Kernel/arm/LavenderIsp.cpp
+@@ -141,6 +141,16 @@
+ /* lavender (mk_ispflashlook.py): a still with the display flash waits this long (ms) after the capture command */
+ static uint32_t s_isp_flash_wait = 150;
+ static uint64_t s_isp_flash_t0;
++/*
++ * tulip (2022): the rear LED flash. Op 0x629 with 1 comes before a still with the flash (the auto flash in the dark);
++ * the capture command then lights the LEDs in flash mode, the still waits s_isp_flash_wait ms and says the flash
++ * fired. lv_isp_led_flash=0: never; lv_isp_led_flash_ma: the current a LED (tulip's DT allows 1500 mA).
++ */
++static volatile uint32_t s_isp_led_flash_arm, s_isp_led_flash_on;
++static uint32_t s_isp_led_flash = 1;
++static uint32_t s_isp_led_flash_ma = 500;
++extern "C" int lv_flash_fire(uint32_t ma, uint32_t ms);
++extern "C" void lv_flash_off(void);
+ static uint32_t s_isp_still_wait = 1000;
+ static uint64_t s_isp_still_since;
+ 
+@@ -2502,9 +2512,13 @@
+ 	OSSafeReleaseNULL(si);
+ 	OSSafeReleaseNULL(sm);
+ 	if (s_isp_flash_still) {
+-		LOG("t=%u still %u: taken with the display flash", isp_ms(), fno);
++		LOG("t=%u still %u: taken with the %s flash", isp_ms(), fno, s_isp_led_flash_on ? "LED" : "display");
+ 		s_isp_flash_still = 0;
+ 	}
++	if (s_isp_led_flash_on) {
++		s_isp_led_flash_on = 0;
++		lv_flash_off();
++	}
+ 	OSAsyncReference64 ref;
+ 	bzero(ref, sizeof(ref));
+ 	memcpy(ref, bi->ref, sizeof(uint64_t) * (bi->nref < kOSAsyncRef64Count ? bi->nref : kOSAsyncRef64Count));
+@@ -2818,13 +2832,17 @@
+ }
+ 
+ extern "C" void lv_torch_cmd(const char *arg);   /* lavender (mk_isp6.py): bsd/dev/sweet_torch.c */
+-static uint32_t s_isp_torch_ma = 60;
++static uint32_t s_isp_torch_ma = 100;     /* tulip (2022): 60 on lavender; sdm636-xiaomi-tulip allows 100 */
+ 
+ static void
+ isp_torch(uint32_t level)
+ {
+ 	char t[24];
+ 	uint32_t ma = level * s_isp_torch_ma / 100;
++	if (s_isp_led_flash_on) {               /* tulip (2022): a flash whose still never went out */
++		s_isp_led_flash_on = 0;
++		lv_flash_off();
++	}
+ 	if (level == 0) {
+ 		lv_torch_cmd("0");
+ 		return;
+@@ -3129,8 +3147,28 @@
+ 			s_isp_flash_still = s_isp_flash;
+ 			s_isp_flash_t0 = mach_absolute_time();  /* (mk_ispflashlook.py) */
+ 			what = "still capture: one still, display flash";
++		} else if (s_isp_led_flash_arm) {
++			s_isp_led_flash_arm = 0;
++			if (s_isp_led_flash != 0 && lv_flash_fire(s_isp_led_flash_ma, 1000) == 0) {
++				s_isp_led_flash_on = 1;
++				s_isp_flash_still = 1;
++				s_isp_flash_t0 = mach_absolute_time();
++				what = "still capture: one still, LED flash";
++			}
+ 		}
+ 		break;
++	case 0x629:
++	case 0x62a:
++		/* tulip (2022): the flash for the next still (0x629, 1); the whole command for now */
++		if (op == 0x629) {
++			s_isp_led_flash_arm = a1 != 0;
++		}
++		LOG("flash op %#x: %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x", op,
++		    buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
++		    len > 19 ? buf[16] : 0, len > 19 ? buf[17] : 0, len > 19 ? buf[18] : 0, len > 19 ? buf[19] : 0,
++		    len > 23 ? buf[20] : 0, len > 23 ? buf[21] : 0, len > 23 ? buf[22] : 0, len > 23 ? buf[23] : 0);
++		what = op == 0x629 ? (a1 != 0 ? "flash: the next still with it" : "flash: none") : "flash (0x62a)";
++		break;
+ 	case 0x222: {
+ 		/* lavender (mk_isphdr.py): an exposure bracket */
+ 		static int hdr = -1;
+@@ -3554,6 +3592,8 @@
+ 		s_isp_flash_still = 0;
+ 		(void)PE_parse_boot_argn("lv_isp_flash", &s_isp_flash, sizeof(s_isp_flash));
+ 		(void)PE_parse_boot_argn("lv_isp_flash_wait", &s_isp_flash_wait, sizeof(s_isp_flash_wait));
++		(void)PE_parse_boot_argn("lv_isp_led_flash", &s_isp_led_flash, sizeof(s_isp_led_flash));
++		(void)PE_parse_boot_argn("lv_isp_led_flash_ma", &s_isp_led_flash_ma, sizeof(s_isp_led_flash_ma));
+ 		s_isp_still_since = 0;
+ 		s_isp_run = 1;
+ 		s_isp_sess_sends = 0;                   /* (mk_ispsesslog.py) */
