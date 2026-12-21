@@ -12,6 +12,7 @@
 #   SPV2IR3  spv2ir3 built against Mesa 25.0.7 (the Mesa of our libOSMesa), e.g. the metal-host-tools
 #            artifact of .github/workflows/metal-tools.yml
 #   METALCACHE  tools/metalcache.py of zaken9090/ios-lavender (format LVMC0003)
+#   llvm-dis, opt, llvm-as of the LLVM Iridium is built with (tools/metal/airinline.py)
 #
 # usage: ROOT=... INDIUM=... SPV2IR3=... METALCACHE=... mkmetalcache.sh OUT.cache
 set -euo pipefail
@@ -29,10 +30,17 @@ cp "$L/PrivateFrameworks/NanoUniverse.framework/default.metallib" "$WORK/NanoUni
 cp "$L/PrivateFrameworks/PridePoster.framework/default.metallib" "$WORK/PridePoster.metallib"
 cp "$L/Frameworks/VideoToolbox.framework/default.metallib" "$WORK/VideoToolbox.metallib"
 MPS=U8P3F3V,U8P3F3H,F11V,F11H,D8F18V,D8F18H,D2F10H,D2F10V,F9H,F9V,U16P3F3H,U16P3F3V
+# The camera's still noise reduction (NRF), which a flash photo goes through: without its draws the photo stays
+# zeros, an all-green HEIC. Its library is inside the dyld shared cache; the fragment functions pass their textures
+# to internal functions and fill local arrays in loops, which Iridium takes only once inlined and unrolled.
+# pyramid_downsample (imageblocks) is not translated yet: its dispatch is skipped, the photo is less denoised.
+NRF=RemixDenoise_vert,RemixLuma_frag,DenoiseChroma_frag,DenoiseLumaAlpha_frag,DenoiseRemixLumaChroma_frag,DenoiseLumaDenoiseRemixChroma_frag
+python3 -I "$(dirname "$0")/dscmetallib.py" "$ROOT/System/Library/Caches/com.apple.dyld" DenoiseChroma_frag "$WORK/NRF-dsc.metallib"
+python3 -I "$(dirname "$0")/airinline.py" "$WORK/NRF-dsc.metallib" "$WORK/NRF.metallib" "${NRF#RemixDenoise_vert,}"
 
 # IRIDIUM_SKIP_FAILED (indium-tulip.patch): functions Iridium cannot translate yet are left out
 # (SiriBlur, compositeSphere, VideoToolbox's functions with a branchy static initializer) instead of the
 # whole library
 IRIDIUM_SKIP_FAILED=1 python3 -I "$METALCACHE" "$OUT" --mtl2spv "$INDIUM/build/mtl2spv" --spv2ir3 "$SPV2IR3" \
 	"$WORK/SiriUICore.metallib" "$WORK/MPSImage.metallib:$MPS" "$WORK/NanoUniverse.metallib" \
-	"$WORK/PridePoster.metallib" "$WORK/VideoToolbox.metallib"
+	"$WORK/PridePoster.metallib" "$WORK/VideoToolbox.metallib" "$WORK/NRF.metallib:$NRF"
