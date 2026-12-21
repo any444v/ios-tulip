@@ -1,0 +1,26 @@
+tulip: develop photos on the CPU, not on VFE1
+
+The first photo after boot panicked the kernel: "Unhandled implementation
+specific error" (SError) in vq_on <- lv_cam_develop <- isp_still, taken
+while polling the VFE1 power domain right after clearing its collapse bit
+(MMCC 0x3674). Lavender (SDM660) develops photos on VFE1; on tulip (SDM636)
+powering that domain up is a bus error. Make lv_vfe_still default to 0 on
+tulip, so stills go through the CPU path again (as before 1544, through the
+CPP); lv_vfe_still=1 still turns VFE1 on for experiments.
+
+diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
+--- a/bsd/dev/sweet_cam.c
++++ b/bsd/dev/sweet_cam.c
+@@ -2582,7 +2582,11 @@
+ 	int32_t ccm[9];
+ 	uint64_t ns;
+ 	if (on < 0) {
+-		on = 1;
++		/*
++		 * tulip (2021): off unless lv_vfe_still=1. On SDM636 powering up the VFE1 domain (0x3674) raises an
++		 * SError and the kernel panics at the first photo; the CPU path develops it as before 1544.
++		 */
++		on = 0;
+ 		(void)PE_parse_boot_argn("lv_vfe_still", &on, sizeof(on));
+ 	}
+ 	if (!on || (w & 15) != 0 || (h & 3) != 0 || h < 256 || w > 4096 || (a[2] & 7) != 0 || a[2] < w * 10 / 8 || (ostride & 15) != 0 || ostride < w ||
