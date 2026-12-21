@@ -1,0 +1,63 @@
+tulip: the 12 MP still from the S5K2L7's own 4032x3024 frame
+
+On the wide-RAM layout (iOS's RAM starts below the GPU pool) sh_pa() found no
+room and the 12 MP shot was never taken: every still was the 2016x1512 preview
+raw upscaled. The GPU pool is now 224 MB at most (0xA1000000..0xAF000000, also
+with lv_gpu_pool_mb) and the raw frame lives at 0xB0000000, the last 16 MB of
+the 0x85600000-0xB1000000 hole. The shot takes tulip's mode 0 (4032x3024, not
+lavender's 4000x3000) from the preview mode 3. After EminT01/ios-tulip 2012.
+
+diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
+index 8648ea8..00f92aa 100644
+--- a/bsd/dev/sweet_cam.c
++++ b/bsd/dev/sweet_cam.c
+@@ -2744,7 +2744,10 @@ sh_pa(void)
+ {
+ 	extern unsigned long gPhysBase;         /* iOS's RAM starts here; the GPU pool below it has whole 32 MB chunks */
+ 	const uint64_t pool = 0xA1000000ull, base = (uint64_t)gPhysBase;
+-	if (base < pool || base > 0xC0000000ull || ((base - pool) & ((32u << 20) - 1)) < SH_BUF) {
++	if (base < pool) {
++		return 0xB0000000ull;           /* tulip (2024) wide RAM: the top of the 0x85600000-0xB1000000 hole, past the GPU pool */
++	}
++	if ( base > 0xC0000000ull || ((base - pool) & ((32u << 20) - 1)) < SH_BUF) {
+ 		return 0;
+ 	}
+ 	return base - SH_BUF;
+@@ -2852,7 +2855,7 @@ cam_shot(uint32_t lres, uint32_t exp, uint32_t gain, uint64_t back)
+ 	sh_w = le16(o);
+ 	sh_h = le16(o + 2);
+ 	sh_stride = sh_w * 10 / 8;
+-	const bool known = sh_w == 4000 && sh_h == 3000 && cam_mode_load(0);
++	const bool known = sh_w == 4032 && sh_h == 3024 && cam_mode_load(0);         /* tulip (2024): S5K2L7's mode 0 */
+ 	t1 = mach_absolute_time();
+ 	if (known) {
+ 		bad += cam_write_table(&cam_mode_tab, "mode");
+@@ -2978,7 +2981,7 @@ lv_cam_shot(uint32_t n, const int32_t *ev, uint64_t *pa, uint32_t *w, uint32_t *
+ 		(void)PE_parse_boot_argn("lv_shot", &on, sizeof(on));
+ 		(void)PE_parse_boot_argn("lv_shot_gain", &most, sizeof(most));
+ 	}
+-	if (!on || !cam_live_up || cam_front || cam_res != 2 || cam_live_want_gain > most || sh_pa() == 0 || cam_data == NULL ||
++	if (!on || !cam_live_up || cam_front || cam_res != 3 || cam_live_want_gain > most || sh_pa() == 0 || cam_data == NULL ||
+ 	    n == 0 || n > SH_MAX || sh_state != 0) {
+ 		return false;
+ 	}
+diff --git a/iokit/Kernel/arm/TopazAdreno.cpp b/iokit/Kernel/arm/TopazAdreno.cpp
+index 5b93897..e4edee6 100644
+--- a/iokit/Kernel/arm/TopazAdreno.cpp
++++ b/iokit/Kernel/arm/TopazAdreno.cpp
+@@ -196,9 +196,12 @@ gpu_pool_size(void)
+ 		uint64_t s;
+ 		uint32_t mb = 0;
+ 		if (gPhysBase < GPU_POOL_BASE) {
+-			/* tulip wide-RAM: pool lives inside the reserved hole starting at GPU_POOL_BASE */
+-			s = 0x10000000ull;              /* 256 MB default: 0xA1000000..0xB1000000 */
+-			if (PE_parse_boot_argn("lv_gpu_pool_mb", &mb, sizeof(mb)) && mb != 0) {
++			/*
++			 * tulip wide-RAM: pool lives inside the reserved hole starting at GPU_POOL_BASE. tulip (2024): 224 MB,
++			 * 0xA1000000..0xAF000000 at most; the hole's last 16 MB (0xB0000000) hold the camera's 12 MP raw frame
++			 */
++			s = 0x0E000000ull;
++			if (PE_parse_boot_argn("lv_gpu_pool_mb", &mb, sizeof(mb)) && mb != 0 && ((uint64_t)mb << 20) < s) {
+ 				s = (uint64_t)mb << 20;
+ 			}
+ 		} else {
