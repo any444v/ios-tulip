@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Convert tulip.adt into a TOPAZ_MIXED / SWEET-compatible ADT for lavender-16k-mixed.
 
-Usage: python3 tools/mkadt_tulip_mixed.py [--ram4g] [--ramtop HEX] IN.adt OUT.adt
+Usage: python3 tools/mkadt_tulip_mixed.py [--ram4g] [--ramtop HEX] [--bt] IN.adt OUT.adt
 
 --ram4g: the 4 GB tulip has DRAM at 0x80000000-0xffffffff and 0x100000000+, nothing at 0x40000000.
 The wide span then starts at 0x80000000; the carve-outs, splash framebuffer, ramoops and GPU pool sit at the
@@ -10,6 +10,8 @@ same addresses, so the hole is the same.
 System RAM up to 0x17e4bffff (/proc/iomem: a0400000-17e4bffff), so --ramtop 0x17e4c0000 gives iOS the RAM
 above 4 GB too. The drivers' DMA buffers that need 32-bit addresses ask for them (physical mask 0xfffff000);
 the GPU, eMMC and USB take 36/64-bit addresses.
+--bt: arm-io/uart1/bluetooth as on the iPhone X (tools/d22ap.adt) for bluetoothd, in place of the arm-io/bluetooth stub;
+the kernel (bt=1, LavenderBT.cpp) puts the phone's address there.
 """
 import struct
 import sys
@@ -52,8 +54,11 @@ def main():
         i = sys.argv.index("--ramtop")
         ram_top = int(sys.argv[i + 1], 0)
         del sys.argv[i:i + 2]
+    bt = "--bt" in sys.argv[1:]
+    if bt:
+        sys.argv.remove("--bt")
     if len(sys.argv) != 3:
-        print(f"Usage: {sys.argv[0]} [--ram4g] [--ramtop HEX] IN.adt OUT.adt", file=sys.stderr)
+        print(f"Usage: {sys.argv[0]} [--ram4g] [--ramtop HEX] [--bt] IN.adt OUT.adt", file=sys.stderr)
         sys.exit(1)
 
     root, _ = adt.parse(open(sys.argv[1], "rb").read())
@@ -124,6 +129,20 @@ def main():
         disp0 = child(arm_io, "disp0")
         if disp0 is not None:
             put(disp0, "compatible", cstr("sweet,display"))
+        if bt:
+            # as ios-lavender's mkadt.py --bt. Not copied: the iPhone's address, GPIO/PMU functions, phandle, syscfg data
+            d22, _ = adt.parse(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "d22ap.adt"), "rb").read())
+            src = child(child(child(d22, "arm-io"), "uart1"), "bluetooth")
+            props = [("name", 0, cstr("bluetooth"))]
+            props += [(k, 0, v) for k, flag, v in src.props if not flag and not k.startswith("function-") and
+                      k not in ("name", "AAPL,phandle", "local-mac-address")]
+            props.append(("local-mac-address", 0, bytes(6)))
+            uart1 = [("name", 0, cstr("uart1")), ("compatible", 0, cstr("uart-1,lavender")), ("device_type", 0, cstr("uart"))]
+            arm_io.children = [c for c in arm_io.children if c.name != "bluetooth"]
+            nodes = [adt.Node(), adt.Node()]
+            nodes[0].props, nodes[0].children = uart1, [nodes[1]]
+            nodes[1].props, nodes[1].children = props, []
+            arm_io.children.append(nodes[0])
 
     # 5. /vince-fbcon -> /sweet-fbcon
     fbcon = child(root, "vince-fbcon")

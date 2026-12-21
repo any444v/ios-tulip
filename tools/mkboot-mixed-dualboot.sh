@@ -16,6 +16,8 @@
 # RAMTOP  end of iOS's RAM (default 0x17e4c0000: all 4 GB; 0xfeac0000: the old layout below 4 GB)
 # CAMERA  1: leave the camera (ISP) and the HEVC encoder (AVE) on; it reads the sensor tables from the
 #         vendor partition. Without AVE, HEIC photos (the default format) are never written.
+# BT      1: Bluetooth (bt=1 and the iPhone X's uart1/bluetooth node); bluetoothd needs the launchd.plist change of
+#         tools/jb/addjob.py
 # KA, RA  bootloader load addresses of the shim and the payload (default: the stock header values;
 #         0xb8000000 did not boot)
 set -euo pipefail
@@ -36,12 +38,14 @@ sweetfb_hz=60 cpus=8 lv_silver_lmax=96 lv_silver_dvfs=1 lv_mix_e=1 lv_mix_auto=1
 sweetkeys=1 sweetbl=1 modem=1 wifi=1 adsp=1 audio=1 audio_ios=1 lv_stall=8 gpu=1 lv_gpu_dvfs=1 lv_gpu_hi=430 \
 lv_gpu_dvfs_up=35 gltc=0 lv_push_ms=2000 lv_usb_mux=1${EXTRA:+ $EXTRA}"
 [ "${CAMERA:-0}" = 1 ] || CMDLINE="$CMDLINE lv_isp=0 lv_ave=0"
+BTADT=
+if [ "${BT:-0}" = 1 ]; then CMDLINE="$CMDLINE bt=1"; BTADT=--bt; fi
 for a in ${TRIM:-}; do CMDLINE=$(printf %s " $CMDLINE " | sed "s| $a | |; s|^ ||; s| \$||"); done
 n=$(printf %s "$CMDLINE" | wc -c)
 [ "$n" -le 484 ] || { echo "cmdline is $n bytes, the limit is 484" >&2; exit 1; }
 
 python3 -I "$HERE/tools/mkadt_tulip.py" --wide --xr "$W/tulip.adt" >/dev/null
-python3 -I "$HERE/tools/mkadt_tulip_mixed.py" --ram4g --ramtop "${RAMTOP:-0x17e4c0000}" "$W/tulip.adt" "$W/tulip-mixed-ram4g.adt"
+python3 -I "$HERE/tools/mkadt_tulip_mixed.py" --ram4g --ramtop "${RAMTOP:-0x17e4c0000}" $BTADT "$W/tulip.adt" "$W/tulip-mixed-ram4g.adt"
 python3 -I "$HERE/tools/mkpayload_tulip.py" "$KERNEL" "$W/tulip-mixed-ram4g.adt" "$W/payload.bin" \
 	--fw "$FWDIR" --userland "$UDIR" --cmdline "$CMDLINE"
 # The bootloader puts the payload at about 0x83400000 whatever the header says; past 0x85600000 (the
