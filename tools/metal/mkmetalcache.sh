@@ -35,7 +35,10 @@ MPS=U8P3F3V,U8P3F3H,F11V,F11H,D8F18V,D8F18H,D2F10H,D2F10V,F9H,F9V,U16P3F3H,U16P3
 # to internal functions and fill local arrays in loops, which Iridium takes only once inlined and unrolled;
 # pyramid_downsample, the kernel that makes the levels, gathers with pixel coordinates (made normalized there too)
 # from ushort textures (indium-tulip.patch).
+# The same library fuses a low-light series (no flash, high gain: iOS takes four frames and merges them in bands):
+# without these draws that photo is all green too.
 NRF=RemixDenoise_vert,RemixLuma_frag,DenoiseChroma_frag,DenoiseLumaAlpha_frag,DenoiseRemixLumaChroma_frag,DenoiseLumaDenoiseRemixChroma_frag,pyramid_downsample
+NRF=$NRF,FusionVert,FuseLumaBand_Frag,FuseLumaTopBand_Frag,FuseChromaBand_Frag,FuseChromaTopBand_Frag
 python3 -I "$(dirname "$0")/dscmetallib.py" "$ROOT/System/Library/Caches/com.apple.dyld" DenoiseChroma_frag "$WORK/NRF-dsc.metallib"
 python3 -I "$(dirname "$0")/airinline.py" "$WORK/NRF-dsc.metallib" "$WORK/NRF.metallib" "${NRF#RemixDenoise_vert,}"
 
