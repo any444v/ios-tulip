@@ -2,7 +2,9 @@ tulip: the LED flash still's own exposure and white balance
 
 The 2022 flash took the still at the preview's exposure. In the dark the preview's AE is at its top (3149-line
 frame, exposure 2832 lines, 16x analog, 8x digital): a frame lit by the flash clipped white, and one taken before
-the light reached the sensor was the dark room, so flash stills were either blown out or unlit.
+the light reached the sensor was the dark room, so flash stills were either blown out or unlit. Most were unlit:
+the capture command counted the still request before it lit the LEDs (a few PMIC writes), and the frame tick took
+the still at once, without the flash's wait. The request now comes after the flash is lit and marked.
 
 Now isp_still measures the lit preview frames first (isp_flash_ae): the raw green's mean above black and the share
 of clipped cells over 96 x 72 cells; exposure x analog gain x digital gain is scaled to lv_isp_flash_target (900,
@@ -41,7 +43,7 @@ index b9b9697..6b67492 100644
   * the AE section of the frame metadata */
  void lv_cam_live_exp(uint32_t *lines, uint32_t *gain, uint32_t *vts);
 diff --git a/iokit/Kernel/arm/LavenderIsp.cpp b/iokit/Kernel/arm/LavenderIsp.cpp
-index 77d5ab6..bb0faeb 100644
+index 77d5ab6..b8cc2e2 100644
 --- a/iokit/Kernel/arm/LavenderIsp.cpp
 +++ b/iokit/Kernel/arm/LavenderIsp.cpp
 @@ -151,6 +151,14 @@ static uint32_t s_isp_led_flash = 1;
@@ -208,7 +210,19 @@ index 77d5ab6..bb0faeb 100644
  	OSAsyncReference64 ref;
  	bzero(ref, sizeof(ref));
  	memcpy(ref, bi->ref, sizeof(uint64_t) * (bi->nref < kOSAsyncRef64Count ? bi->nref : kOSAsyncRef64Count));
-@@ -3149,7 +3276,7 @@ isp_command(const char *who, uint64_t uaddr, uint64_t ulen)
+@@ -3138,8 +3265,9 @@ isp_command(const char *who, uint64_t uaddr, uint64_t ulen)
+ 		what = "return all unused buffers";
+ 		break;
+ 	case 0x21c:
+-		/* lavender (mk_ispstillreq.py): StillImageCaptureNow's capture command: one still may go out */
+-		s_isp_still_req++;
++		/* lavender (mk_ispstillreq.py): StillImageCaptureNow's capture command: one still may go out. tulip (2023):
++		 * after the flash is lit and marked: the frame tick takes the still as soon as it sees the request, and
++		 * lighting the LEDs takes some PMIC writes (it used to take the still unlit, or without the flash's wait) */
+ 		what = "still capture: one still";
+ 		/* lavender (mk_ispflash.py): after the display flash's prepare command */
+ 		if (s_isp_flash_prep) {
+@@ -3149,13 +3277,15 @@ isp_command(const char *who, uint64_t uaddr, uint64_t ulen)
  			what = "still capture: one still, display flash";
  		} else if (s_isp_led_flash_arm) {
  			s_isp_led_flash_arm = 0;
@@ -217,7 +231,15 @@ index 77d5ab6..bb0faeb 100644
  				s_isp_led_flash_on = 1;
  				s_isp_flash_still = 1;
  				s_isp_flash_t0 = mach_absolute_time();
-@@ -3594,6 +3721,8 @@ AppleH10CamInUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 				what = "still capture: one still, LED flash";
+ 			}
+ 		}
++		OSMemoryBarrier();
++		s_isp_still_req++;
+ 		break;
+ 	case 0x629:
+ 	case 0x62a:
+@@ -3594,6 +3724,8 @@ AppleH10CamInUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
  		(void)PE_parse_boot_argn("lv_isp_flash_wait", &s_isp_flash_wait, sizeof(s_isp_flash_wait));
  		(void)PE_parse_boot_argn("lv_isp_led_flash", &s_isp_led_flash, sizeof(s_isp_led_flash));
  		(void)PE_parse_boot_argn("lv_isp_led_flash_ma", &s_isp_led_flash_ma, sizeof(s_isp_led_flash_ma));
