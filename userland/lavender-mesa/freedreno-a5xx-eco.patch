@@ -8,7 +8,7 @@
 + * lavender: the two whole-register writes below (values from a530 traces) cleared what the kernel sets up for the
 + * A512 as Linux's a5xx_hw_init does, at the start of every batch: RB_DBG_ECO_CNTL bit 9 (506/508/509/512: the RB
 + * sampler datapath's DP2 clock gating optimisation off) and VPC_DBG_ECO_CNTL bit 23 (509/512/540: LMLOADKILL_DISABLE,
-+ * with HLSQ_DBG_ECO_CNTL bit 18 clear). FD_A5XX_ECO=0: as upstream.
++ * with HLSQ_DBG_ECO_CNTL bit 18 clear); tulip: the A509 (gpu_id 509) gets both too. FD_A5XX_ECO=0: as upstream.
 + */
 +#include <stdlib.h>
 +static bool
@@ -19,7 +19,7 @@
 +      const char *e = getenv("FD_A5XX_ECO");
 +      on = !(e && e[0] == '0');
 +   }
-+   return on && ctx->screen->gpu_id == 512;
++   return on && (ctx->screen->gpu_id == 512 || ctx->screen->gpu_id == 509);
 +}
 +
  void
