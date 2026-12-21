@@ -18,6 +18,11 @@ the flash. lv_isp_flash_ae=0: the 2022 behaviour.
 Op 0x629 arms the LED only for channel 0 (the rear camera): the front one sends it too (channel 2) before its
 display flash, which left the LED armed for the next rear still; the display flash also disarms it.
 
+The display flash's colour: the AWB metadata's light estimate (+0xac) was the inverse of the white balance gains,
+the light as the sensor sees it: (123, 255, 169) on tulip, so the front flash lit faces green. It is now the colour
+of a black body at the colour temperature lv_cam_ccm finds for the gains (sRGB, the strongest channel 0xffff), and
+that temperature replaces the fixed 5000 K; white without a calibration.
+
 diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
 index b9b9697..6b67492 100644
 --- a/bsd/dev/sweet_cam.c
@@ -47,7 +52,7 @@ index b9b9697..6b67492 100644
   * the AE section of the frame metadata */
  void lv_cam_live_exp(uint32_t *lines, uint32_t *gain, uint32_t *vts);
 diff --git a/iokit/Kernel/arm/LavenderIsp.cpp b/iokit/Kernel/arm/LavenderIsp.cpp
-index 77d5ab6..ea0f44d 100644
+index 77d5ab6..d849e89 100644
 --- a/iokit/Kernel/arm/LavenderIsp.cpp
 +++ b/iokit/Kernel/arm/LavenderIsp.cpp
 @@ -151,6 +151,14 @@ static uint32_t s_isp_led_flash = 1;
@@ -222,7 +227,66 @@ index 77d5ab6..ea0f44d 100644
  	OSAsyncReference64 ref;
  	bzero(ref, sizeof(ref));
  	memcpy(ref, bi->ref, sizeof(uint64_t) * (bi->nref < kOSAsyncRef64Count ? bi->nref : kOSAsyncRef64Count));
-@@ -3138,30 +3273,34 @@ isp_command(const char *who, uint64_t uaddr, uint64_t ulen)
+@@ -2887,6 +3022,28 @@ isp_rect16(uint8_t *b, uint32_t len, uint32_t off, uint32_t w, uint32_t h)
+ 	isp_put16(b, len, off + 6, (uint16_t)h);
+ }
+ 
++/*
++ * tulip (2023): the light's colour on the display (sRGB, the strongest channel 0xffff) for a colour temperature: a black
++ * body every 500 K from 2000 K, 7000 K on every 1000 K up to 10000 K
++ */
++static void
++isp_light_rgb(uint32_t kelvin, uint16_t rgb[3])
++{
++	static const uint8_t bb[16][3] = {
++		{ 255, 137, 18 }, { 255, 161, 72 }, { 255, 180, 107 }, { 255, 196, 137 }, { 255, 209, 163 }, { 255, 219, 186 },
++		{ 255, 228, 206 }, { 255, 236, 224 }, { 255, 243, 239 }, { 255, 249, 253 }, { 245, 243, 255 }, { 227, 233, 255 },
++		{ 214, 225, 255 }, { 204, 219, 255 }, { 204, 219, 255 }, { 204, 219, 255 }
++	};
++	kelvin = kelvin < 2000 ? 2000 : kelvin > 10000 ? 10000 : kelvin;
++	/* the table's place, 1/256 of a step */
++	const uint32_t pos = kelvin <= 7000 ? (kelvin - 2000) * 256 / 500 : 10 * 256 + (kelvin - 7000) * 256 / 1000;
++	const uint32_t i = pos / 256, f = pos % 256;
++	for (unsigned c = 0; c < 3; c++) {
++		const uint32_t v = (bb[i][c] * (256 - f) + bb[i + 1][c] * f) / 256;
++		rgb[c] = (uint16_t)(v * 65535 / 255);
++	}
++}
++
+ static uint32_t
+ isp_meta_fill(uint8_t *m, uint32_t size, uint32_t at, uint32_t wout, uint32_t hout, uint32_t *offs)
+ {
+@@ -3029,16 +3186,23 @@ isp_meta_fill(uint8_t *m, uint32_t size, uint32_t at, uint32_t wout, uint32_t ho
+ 		case 4: {       /* AWB: stable, colour temperature, the computed / grey world gains, the light's estimate */
+ 			isp_put16(b, len, 0x004, 1);
+ 			isp_put32(b, len, 0x008, 5000);
+-			/* lavender (mk_ispflashlook.py): +0xac the light's RGB estimate (the inverse of the gains, the strongest
+-			 * channel 0xffff; the display flash takes its colour from it) */
+-			uint32_t gmin = wb[0];
+-			for (uint32_t i = 1; i < 3; i++) {
+-				gmin = wb[i] < gmin ? wb[i] : gmin;
++			/* lavender (mk_ispflashlook.py): +0xac the light's RGB estimate (the strongest channel 0xffff; the display
++			 * flash takes its colour from it). tulip (2023): from the colour temperature the gains mean, on the
++			 * display: the inverse of the gains is the light as the sensor sees it, green on tulip's S5K3T1 and
++			 * S5K2L7 (the front display flash lit the face green). No calibration: white. */
++			uint16_t est[3] = { 0xffff, 0xffff, 0xffff };
++			int32_t ccm[9];
++			uint32_t kelvin = 0;
++			if (lv_cam_ccm(s_af_front != 0, s_cam_wb_r, s_cam_wb_b, ccm, &kelvin) && kelvin != 0) {
++				isp_light_rgb(kelvin, est);
+ 			}
+ 			for (uint32_t i = 0; i < 3; i++) {
+ 				isp_put16(b, len, 0x00c + 2 * i, wb[i]);
+ 				isp_put16(b, len, 0x08c + 2 * i, wb[i]);
+-				isp_put16(b, len, 0x0ac + 2 * i, (uint16_t)(wb[i] ? 65535u * gmin / wb[i] : 0xffff));
++				isp_put16(b, len, 0x0ac + 2 * i, est[i]);
++			}
++			if (kelvin != 0) {
++				isp_put32(b, len, 0x008, kelvin);
+ 			}
+ 			break;
+ 		}
+@@ -3138,30 +3302,34 @@ isp_command(const char *who, uint64_t uaddr, uint64_t ulen)
  		what = "return all unused buffers";
  		break;
  	case 0x21c:
@@ -261,7 +325,7 @@ index 77d5ab6..ea0f44d 100644
  		}
  		LOG("flash op %#x: %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x", op,
  		    buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
-@@ -3594,6 +3733,8 @@ AppleH10CamInUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+@@ -3594,6 +3762,8 @@ AppleH10CamInUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
  		(void)PE_parse_boot_argn("lv_isp_flash_wait", &s_isp_flash_wait, sizeof(s_isp_flash_wait));
  		(void)PE_parse_boot_argn("lv_isp_led_flash", &s_isp_led_flash, sizeof(s_isp_led_flash));
  		(void)PE_parse_boot_argn("lv_isp_led_flash_ma", &s_isp_led_flash_ma, sizeof(s_isp_led_flash_ma));
