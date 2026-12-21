@@ -2,6 +2,7 @@ tulip changes to darlinghq/indium debec446 (apply with: git apply or patch -p1):
 - function filter (IRIDIUM_ONLY), skip failed functions (IRIDIUM_SKIP_FAILED), ushort instance_id,
   half function constants, llvm.fmuladd/fma
 - short and ushort textures: 32-bit integer images, texels converted to 16 bits (NRF pyramid_downsample)
+- a switch lowered to compares before structurizecfg (Iridium has no switch: it was a branch on undef)
 
 diff --git a/include/iridium/iridium.hpp b/include/iridium/iridium.hpp
 index bf8bf76..6b22718 100644
@@ -44,10 +45,22 @@ index 8e9b487..502a457 100644
  			const Function* getFunction(const std::string& name) const;
  
 diff --git a/src/iridium/air.cpp b/src/iridium/air.cpp
-index 6d42e28..4de12db 100644
+index 6d42e28..ef2792e 100644
 --- a/src/iridium/air.cpp
 +++ b/src/iridium/air.cpp
-@@ -2917,7 +2917,18 @@ static Iridium::SPIRV::ResultID convertTexel(Iridium::SPIRV::Builder& builder, I
+@@ -164,7 +164,10 @@ Iridium::AIR::Function::Function(Type type, const std::string& name, const void*
+ 	std::string triple = DynamicLLVM::LLVMGetTarget(moduleRef);
+ 	DynamicLLVM::LLVMSetTarget(moduleRef, "spirv64-unknown-unknown");
+ 	auto passOptions = DynamicLLVM::LLVMCreatePassBuilderOptions();
+-	auto passError = DynamicLLVM::LLVMRunPasses(moduleRef, "always-inline,function(sroa,mem2reg,loop-unroll,sroa,mem2reg,simplifycfg,structurizecfg)", nullptr, passOptions);
++	// tulip: a switch (which the translation has no case for, and structurizecfg does not take: it left the branch on an
++	// undefined condition, and pyramid_downsample's kernel size switch always took its default) becomes compares and
++	// branches first. simplifycfg may make a switch of a chain of compares, so lower-switch comes after it.
++	auto passError = DynamicLLVM::LLVMRunPasses(moduleRef, "always-inline,function(sroa,mem2reg,loop-unroll,sroa,mem2reg,simplifycfg,lower-switch,structurizecfg)", nullptr, passOptions);
+ 	DynamicLLVM::LLVMDisposePassBuilderOptions(passOptions);
+ 	DynamicLLVM::LLVMSetTarget(moduleRef, triple.c_str());
+ 
+@@ -2917,7 +2920,18 @@ static Iridium::SPIRV::ResultID convertTexel(Iridium::SPIRV::Builder& builder, I
  	}
  	auto target = *builder.reverseLookupType(toType);
  	auto component = *builder.reverseLookupType(target.backingType == Type::BackingType::Vector ? target.targetType : toType);
@@ -67,7 +80,7 @@ index 6d42e28..4de12db 100644
  }
  
  // llvm.fshl(a, b, n) and llvm.fshr(a, b, n): concatenate a and b (a holding the upper bits), shift left or right by
-@@ -4095,6 +4106,11 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
+@@ -4095,6 +4109,11 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
  			} else if (typeName == "float") {
  				info.type = FunctionConstantInfo::Type::Float;
  				value = builder.declareConstantScalar<float>(0, info.specializationID);
@@ -79,7 +92,7 @@ index 6d42e28..4de12db 100644
  			} else {
  				throw ImpossibleResultID("unsupported function constant type " + std::string(typeName));
  			}
-@@ -4263,9 +4279,19 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
+@@ -4263,9 +4282,19 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
  			builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Builtin, { static_cast<uint32_t>(SPIRV::BuiltinID::InstanceIndex) } });
  			builder.referenceGlobalVariable(var);
  			auto load = builder.encodeLoad(intType, var);
@@ -102,7 +115,7 @@ index 6d42e28..4de12db 100644
  		} else if (kind == "air.front_facing") {
  			auto boolType = builder.declareType(SPIRV::Type(SPIRV::Type::BooleanTag {}));
  			auto boolPtrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Input, boolType, 8));
-@@ -4568,6 +4594,11 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
+@@ -4568,6 +4597,11 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
  			} else if (sampleTypeName == "int" || sampleTypeName == "uint") {
  				fakeSampleType = builder.declareType(SPIRV::Type(SPIRV::Type::IntegerTag {}, 32, sampleTypeName == "int"));
  				realSampleType = fakeSampleType;
@@ -114,7 +127,7 @@ index 6d42e28..4de12db 100644
  			} else {
  				throw ImpossibleResultID("unsupported texture sample type " + std::string(sampleTypeName));
  			}
-@@ -5638,6 +5669,12 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
+@@ -5638,6 +5672,12 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
  						auto operand2 = DynamicLLVM::LLVMGetOperand(inst, 1);
  
  						resID = builder.encodeFMax(type, llvmValueToResultID(builder, operand1), llvmValueToResultID(builder, operand2));
@@ -127,7 +140,7 @@ index 6d42e28..4de12db 100644
  					} else if (translateAirIntrinsic(builder, inst, name, type, resID)) {
  						// handled
  					} else if (translateOverflowIntrinsic(builder, inst, name, type, resID)) {
-@@ -6143,7 +6180,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
+@@ -6143,7 +6183,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
  	builder.endFunction();
  };
  
@@ -136,7 +149,7 @@ index 6d42e28..4de12db 100644
  	ByteReader reader(data, size);
  
  	// the header has a minimum length of 88 bytes
-@@ -6229,10 +6266,28 @@ Iridium::AIR::Library::Library(const void* data, size_t size) {
+@@ -6229,10 +6269,28 @@ Iridium::AIR::Library::Library(const void* data, size_t size) {
  			}
  		}
  
@@ -166,7 +179,7 @@ index 6d42e28..4de12db 100644
  const Iridium::AIR::Function* Iridium::AIR::Library::getFunction(const std::string& name) const {
  	auto it = _functions.find(name);
  	if (it == _functions.end()) {
-@@ -6249,6 +6304,9 @@ void Iridium::AIR::Library::buildModule(SPIRV::Builder& builder, OutputInfo& out
+@@ -6249,6 +6307,9 @@ void Iridium::AIR::Library::buildModule(SPIRV::Builder& builder, OutputInfo& out
  	builder.setVersion(1, 5);
  
  	for (auto& [name, func]: _functions) {
