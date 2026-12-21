@@ -1,12 +1,14 @@
 tulip 2027: power - frames scaled by the MDP, CX down on a still screen, the panel asleep with the display off
 
-- the iPhone XR canvas (828x1792) goes to VIG0 and its QSEED3 scales it up to the panel (1080x2280); before, a size
-  check meant for a canvas larger than the panel sent every frame to the CPU's copy (8.6 ms of a core each).
+- the iPhone XR canvas (828x1792) goes to VIG0 and its QSEED3 scales it up to the panel (1080x2280); before, size
+  checks meant for a canvas larger than the panel kept its frames out of the GPU pool and sent every one to the CPU's
+  copy (6-9 ms of a core each). With the camera preview or a video VIG1 has the 4:2:0 layer.
   lv_fb_upscale=0: the copy as before. What looks at the shown frame (boot logo, lock screen, diagnostics) uses its size
+- applications' screen-sized surfaces take the contiguous buffers set aside for them (same size check)
 - CX: 0x100 (784 mV) while the GPU is at 300 MHz for a second and the camera is off, 0x180 (880 mV) before its clock
-  goes up. lv_cx_idle=0: always 0x180 with the display on
+  goes up: 1967 -> 1858 mW on the home screen. lv_cx_idle=0: always 0x180 with the display on
 - on by default: lv_panel_sleep=3 (DCS sleep and INTF_1 off), lv_ddr_khz=1804800 (200 MHz with the display off):
-  1013 -> 673 mW from the battery with the display off
+  1013 -> 662 mW from the battery with the display off
 
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
 index edcc6da..5dcdf86 100644
@@ -155,6 +157,38 @@ index edcc6da..5dcdf86 100644
  	if (fFlip[0] != NULL) {
  		flipBack();
  	} else if (fVig0 != NULL && fScanPhys != fBootSrc) {
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index bf21d99..39d167d 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -846,6 +846,9 @@ static IOReturn sweet_surface_use_task_memory(SweetSurface *s, task_t task, uint
+  * write-combined. The GPU draws into them in place (no frame copied out by the CPU) and the
+  * MDP scans them directly.
+  */
++#define SWEET_SCREEN_W  800     /* tulip: a screen-sized surface: the iPhone XR canvas is 828x1792 (was 1000x2000, as eagl's */
++#define SWEET_SCREEN_H  1700    /* patch_xr.py): its frames were not in the pool, the CPU copied each one to the panel */
++
+ static bool
+ sweet_gpu_pool_eligible(const SweetSurface *s)
+ {
+@@ -899,7 +902,7 @@ sweet_gpu_pool_eligible(const SweetSurface *s)
+ 		}
+ 	}
+ 	if (!(gpu && s->bytesPerElement == 4 && s->planeCount <= 1 && s->elementWidth == 1 && s->elementHeight == 1 &&
+-	    s->width >= 1000 && s->height >= 2000 && s->allocSize <= (48u << 20))) {
++	    s->width >= SWEET_SCREEN_W && s->height >= SWEET_SCREEN_H && s->allocSize <= (48u << 20))) {
+ 		return false;
+ 	}
+ 	/* only the window server's own (the display's frames); applications' screen-sized surfaces came out black */
+@@ -1529,7 +1532,7 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 			}
+ 			if (gpu_low && amem == NULL) {
+ 				sweet_res_fill();
+-				if (s->width >= 1000 && s->height >= 2000 && s->bytesPerElement == 4) {
++				if (s->width >= SWEET_SCREEN_W && s->height >= SWEET_SCREEN_H && s->bytesPerElement == 4) {
+ 					mem = sweet_res_take(take);
+ 				}
+ 			}
 diff --git a/iokit/Kernel/arm/TopazRpm.cpp b/iokit/Kernel/arm/TopazRpm.cpp
 index 3e7f54a..989ed6a 100644
 --- a/iokit/Kernel/arm/TopazRpm.cpp
