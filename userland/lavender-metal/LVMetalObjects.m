@@ -753,11 +753,24 @@ static NSMutableArray *lv_written_seen;      /* (lv_mst: imported IOSurface targ
  */
 static char lv_diag_key;
 
+/* lv_fusdiag: the low-light fusion's textures (R8 / R16Float / RG16Float levels), their range per channel */
+static unsigned
+lv_diag_bpp(MTLPixelFormat f)
+{
+	switch (f) {
+	case MTLPixelFormatR8Unorm: return 1;
+	case MTLPixelFormatR16Float: return 2;
+	case MTLPixelFormatRG16Float: return 4;
+	default: return 0;
+	}
+}
+
 static void
 lv_diag_note(id enc, id<MTLTexture> t, NSString *label)
 {
-	if (t == nil || (t.pixelFormat != MTLPixelFormatRG8Unorm && t.pixelFormat != MTLPixelFormatR16Uint) ||
-	    lv_bootarg("lv_mst", 0) <= 0) {
+	BOOL fus = t != nil && lv_diag_bpp(t.pixelFormat) != 0 && lv_bootarg("lv_fusdiag", 0) > 0;
+	if (!fus && (t == nil || (t.pixelFormat != MTLPixelFormatRG8Unorm && t.pixelFormat != MTLPixelFormatR16Uint) ||
+	    lv_bootarg("lv_mst", 0) <= 0)) {
 		return;
 	}
 	NSMutableArray *a = objc_getAssociatedObject(enc, &lv_diag_key);
@@ -775,7 +788,10 @@ lv_diag_check(id enc, const struct lvmtl_api *g)
 	if (a.count == 0 || g->texture_download == NULL) {
 		return;
 	}
-	static int left = 120;
+	static int left = -1;
+	if (left < 0) {
+		left = lv_bootarg("lv_fusdiag", 0) > 0 ? 800 : 120;
+	}
 	g->flush(1);
 	for (NSArray *e in a) {
 		id<MTLTexture> t = e[0];
@@ -787,6 +803,33 @@ lv_diag_check(id enc, const struct lvmtl_api *g)
 			continue;
 		}
 		left--;
+		const unsigned bpp = lv_diag_bpp(t.pixelFormat);
+		if (bpp != 0) {
+			uint8_t *fp = realloc(px, w * h * bpp);
+			if (fp == NULL) {
+				free(px);
+				continue;
+			}
+			px = fp;
+			g->texture_download(r, 0, 0, 0, 0, (unsigned)w, (unsigned)h, px, w * bpp);
+			const unsigned nc = bpp == 1 ? 1 : bpp / 2;
+			double sum[2] = { 0, 0 }, lo[2] = { 1e9, 1e9 }, hi[2] = { -1e9, -1e9 };
+			for (size_t i = 0; i < w * h; i++) {
+				for (unsigned c = 0; c < nc; c++) {
+					double v = bpp == 1 ? px[i] / 255.0 : (double)((const __fp16 *)px)[i * nc + c];
+					sum[c] += v;
+					lo[c] = v < lo[c] ? v : lo[c];
+					hi[c] = v > hi[c] ? v : hi[c];
+				}
+			}
+			fprintf(stderr, "LVMetal: fusdiag %s %zux%zu fmt %lu: mean %.3f (%.3f..%.3f)%s", [e[1] UTF8String], w, h,
+			    (unsigned long)t.pixelFormat, sum[0] / (w * h), lo[0], hi[0], nc > 1 ? "," : "\n");
+			if (nc > 1) {
+				fprintf(stderr, " %.3f (%.3f..%.3f)\n", sum[1] / (w * h), lo[1], hi[1]);
+			}
+			free(px);
+			continue;
+		}
 		g->texture_download(r, 0, 0, 0, 0, (unsigned)w, (unsigned)h, px, w * 2);
 		unsigned grn = 0, mag = 0, fx = 0, fy = 0;
 		unsigned long sb = 0, sr = 0;
@@ -1558,6 +1601,34 @@ lv_default_depth(void)
 	static int mst = -1;
 	if (mst < 0) {
 		mst = lv_bootarg("lv_mst", 0);
+	}
+	static int fusdiag = -1;
+	if (fusdiag < 0) {
+		fusdiag = lv_bootarg("lv_fusdiag", 0);
+	}
+	if (fusdiag > 0 && [_pipe->_names containsString:@"Fuse"]) {
+		lv_diag_note(self, self.pass.colorAttachments[0].texture, [NSString stringWithFormat:@"%@ RT0", _pipe->_names]);
+		for (unsigned k = 0; k < 31; k++) {
+			if (_tex[1][k] != nil) {
+				lv_diag_note(self, _tex[1][k], [NSString stringWithFormat:@"%@ tex %u", _pipe->_names, k]);
+			}
+		}
+		/* the fragment uniforms (FusionRemixStageUniformsSBP and the internal ones), their first floats */
+		for (unsigned b = 0; b < 2; b++) {
+			id ub = _buf[1][b];
+			if (![ub respondsToSelector:@selector(contents)]) {
+				continue;
+			}
+			const uint32_t *u = (const uint32_t *)((const uint8_t *)[ub contents] + _off[1][b]);
+			char line[900];
+			int len = snprintf(line, sizeof(line), "LVMetal: fusdiag %s fs buf %u:", _pipe->_names.UTF8String, b);
+			for (unsigned k = 0; k < 96 && len < (int)sizeof(line) - 24; k++) {
+				float f;
+				memcpy(&f, &u[k], 4);
+				len += snprintf(line + len, sizeof(line) - (size_t)len, " %x=%g", u[k], f);
+			}
+			fprintf(stderr, "%s\n", line);
+		}
 	}
 	if (mst > 0 && ([_pipe->_names containsString:@"Denoise"] || [_pipe->_names containsString:@"Remix"])) {
 		for (NSUInteger i = 0; i < LVMTL_MAX_COLOR; i++) {
