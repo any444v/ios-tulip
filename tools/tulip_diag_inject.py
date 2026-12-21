@@ -125,4 +125,6 @@ assert "uint64_t tulip_ram_holes[2 * TULIP_MAX_RAM_HOLES];" in Path("osfmk/arm/p
 assert "tulip wide-RAM: pool lives inside" in Path("iokit/Kernel/arm/TopazAdreno.cpp").read_text(), "2003 GPU pool missing!"
 assert "lv_gpu_memacc" in Path("iokit/Kernel/arm/TopazRpm.cpp").read_text(), "2006 GPU mem_acc missing!"
 assert "ce_lp_probe();" in cam, "2019 camera LP vendor missing!"
-print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019 (dual boot)")
+assert "sweet_halt_restart" in Path("iokit/Kernel/arm/SweetPlatformExpert.cpp").read_text(), "2025 halt/restart missing!"
+assert "ISPIF_CMD(8, 1);" in cam and "tk_sum += " in isp, "2026 camera smoothness missing!"
+print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2026 (dual boot)")

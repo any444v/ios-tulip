@@ -1,0 +1,328 @@
+tulip 2026: the camera fixes of ios-lavender 1564-1571 that fit this phone
+
+1564 the ISPIF's interface commands keep each other; 1565 widths not of 16s through the hardware ISP;
+1566 black instead of the test pattern before a mode's first frame; 1567 a camera start's steps timed;
+1568 + 1569 the tick follows the sensor's frames (lv_isp_lock=0: the timer alone) and counts frames taken
+twice and skipped, an untaken frame hurries the tick once only; 1571 the raw buffer's check reads one byte in 64. Left out: the second (telephoto)
+camera's parts and 1570, which times them.
+
+diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
+index 00f92aa..95a2f16 100644
+--- a/bsd/dev/sweet_cam.c
++++ b/bsd/dev/sweet_cam.c
+@@ -892,6 +892,13 @@ cam_write_table(const struct cam_table *t, const char *what)
+ #define RDI_BUF         (7u << 20)      /* tulip: fits front 2592x1940 RAW10 (6.0 MB) */
+ 
+ static vm_offset_t cr_phy, cr_csid, cr_ispif, cr_mux, cr_vfe, cr_vbif, cr_smmu, cr_buf;
++/* lavender (mk_ispifcmd.py): the ISPIF's interface commands since its reset; a command keeps the ones still waiting */
++static uint32_t cr_ispif_cmd = 0xffffffffu;
++static uint64_t cam_tm[6];             /* lavender (mk_camtime.py) a camera start's steps */
++#define ISPIF_CMD(shift, v) do { \
++	cr_ispif_cmd = (cr_ispif_cmd & ~(3u << (shift))) | ((uint32_t)(v) << (shift)); \
++	wr(cr_ispif, 0x248, cr_ispif_cmd); \
++} while (0)
+ static uint64_t cr_buf_pa;
+ 
+ /*
+@@ -1172,6 +1179,7 @@ cam_rdi_on(void)
+ 	bool cr = cam_irq_wait(cr_csid, 0x400 + 0x06c, 1u << 11, 50);
+ 	wr(cr_ispif, 0x208, rd(cr_ispif, 0x208) | (1u << 27));
+ 	wr(cr_ispif, 0x008, 0x000f1fff);
++	cr_ispif_cmd = 0xffffffffu;             /* (mk_ispifcmd.py) */
+ 	bool ir = cam_irq_wait(cr_ispif, 0x21c, 1u << 27, 50);
+ 	wr(cr_phy, 0x800, 1);
+ 	IOSleep(6);
+@@ -1227,7 +1235,7 @@ cam_rdi_on(void)
+ 	wr(cr_ispif, 0x208, (rd(cr_ispif, 0x208) & ~0x03ffe000u) | 0x02492000u);
+ 	wr(cr_ispif, 0x230, 0x02492000u);
+ 	wr(cr_ispif, 0x01c, 1);
+-	wr(cr_ispif, 0x248, 0xfffffdffu);
++	ISPIF_CMD(8, 1);
+ 	/* CSID1: 4 lanes from PHY 1, RAW10 on VC 0 */
+ 	wr(cr_csid, 0x400 + 0x004, 0x00032103);
+ 	wr(cr_csid, 0x400 + 0x008, ((cam_front ? 2u : 0u) << 17) | 9);       /* tulip: rear PHY0, front PHY2 */
+@@ -1323,7 +1331,7 @@ cam_rdi_off(void)
+ 	cr_path_up = 0;                         /* (mk_camwarm.py) */
+ 	wr(cr_phy, 0x814, 0);
+ 	wr(cr_phy, 0x818, 0);
+-	wr(cr_ispif, 0x248, 0xfffffcffu);
++	ISPIF_CMD(8, 0);
+ 	for (int i = 0; i < 100 && (rd(cr_ispif, 0x2d0) & 0xf) != 0xf; i++) {
+ 		IOSleep(1);
+ 	}
+@@ -1345,17 +1353,17 @@ cam_rdi_off(void)
+ 	const uint8_t *b = (const uint8_t *)cr_buf;
+ 	uint32_t changed = 0, first = ~0u, last = 0;
+ 	uint64_t sum = 0;
+-	for (uint32_t i = 0; i < RDI_STRIDE * RDI_H; i++) {
++	for (uint32_t i = 0; i < RDI_STRIDE * RDI_H; i += 64) {      /* lavender (mk_rdiscan.py) one in 64: not cached */
+ 		if (b[i] != 0xa5) {
+-			changed++;
++			changed += 64;
+ 			first = first == ~0u ? i : first;
+ 			last = i;
+ 		}
+-		sum += b[i];
++		sum += 64u * b[i];
+ 	}
+ 	uint32_t beyond = 0;
+-	for (uint32_t i = RDI_STRIDE * RDI_H; i < RDI_BUF; i++) {
+-		beyond += b[i] != 0xa5;
++	for (uint32_t i = RDI_STRIDE * RDI_H; i < RDI_BUF; i += 64) {
++		beyond += b[i] != 0xa5 ? 64 : 0;
+ 	}
+ 	printf("LV CAM: rdi: bus %s; buffer: %u of %u bytes written (first %u, last %u), %u beyond the frame, mean %llu\n",
+ 	    halted ? "halted" : "NOT halted", changed, RDI_STRIDE * RDI_H, first, last, beyond, sum / (RDI_STRIDE * RDI_H));
+@@ -1699,6 +1707,7 @@ static vm_offset_t vf_va[VF_NB];
+ static uint32_t vf_on, vf_w, vf_h, vf_gen, vf_prog, vf_cur, vf_first, vf_col_done, vf_ydone;
+ static uint32_t vf_frames, vf_starts;
+ static volatile uint32_t vf_latest = ~0u, vf_hold = ~0u, vf_seq;
++static volatile uint64_t vf_when;      /* lavender (mk_isplock.py) when the latest frame was complete */
+ static volatile uint32_t vf_want_w, vf_want_h, vf_want_x, vf_want_y, vf_want_cw, vf_want_ch, vf_want_full, vf_want_gen;
+ static volatile int32_t vf_ccm[9] = { 128, 0, 0, 0, 128, 0, 0, 0, 128 };   /* Q7, G B R order */
+ static volatile uint32_t vf_gain_g = 128, vf_gain_b = 128, vf_gain_r = 128, vf_col_gen;
+@@ -1955,7 +1964,7 @@ vf_stop(void)
+ 	if (!vf_on) {
+ 		return;
+ 	}
+-	wr(cr_ispif, 0x248, 0xfffffffcu);               /* PIX0 off at the frame boundary */
++	ISPIF_CMD(0, 0);                /* PIX0 off at the frame boundary */
+ 	wr(cr_vfe, 0x478, 0);                           /* CAMIF off at the frame boundary */
+ 	delay(vf_empty ? 2000 : 70000);                 /* (mk_shotfast.py) the sensor is off already */
+ 	wr(cr_vfe, 0x478, 6);
+@@ -2308,7 +2317,7 @@ vf_start(void)
+ 	wr(cr_ispif, 0x244, (rd(cr_ispif, 0x244) & ~0x3u) | 1);
+ 	wr(cr_ispif, 0x254, 1);
+ 	wr(cr_ispif, 0x01c, 1);
+-	wr(cr_ispif, 0x248, 0xfffffffdu);
++	ISPIF_CMD(0, 1);
+ 	wr(cr_vfe, 0x47c, 0x40);
+ 	wr(cr_vfe, 0x478, 4);
+ 	wr(cr_vfe, 0x478, 1);
+@@ -2350,6 +2359,7 @@ vf_irq(uint32_t s0)
+ 	if ((s0 & (1u << 11)) && vf_ydone && vf_cur < VF_NB) {  /* Y and CbCr of the frame are in its buffer */
+ 		vf_ydone = 0;
+ 		vf_latest = vf_cur;
++		vf_when = mach_absolute_time();         /* (mk_isplock.py) */
+ 		OSMemoryBarrier();
+ 		vf_seq++;
+ 		vf_frames++;
+@@ -2473,6 +2483,16 @@ lv_cam_vfe_colour(const int32_t m[9], uint32_t wr_, uint32_t wb_, uint32_t dg)
+ 
+ /* the newest whole NV12 frame (held until the next call): its physical address, size and number */
+ int lv_cam_vfe_frame(uint64_t *pa, uint32_t *w, uint32_t *h, uint32_t *seq);
++uint64_t
++lv_cam_vfe_when(uint32_t *seq)              /* lavender (mk_isplock.py) */
++{
++	if (!vf_on || vf_gen != vf_want_gen) {
++		return 0;
++	}
++	*seq = vf_seq;
++	return vf_when;
++}
++
+ int
+ lv_cam_vfe_frame(uint64_t *pa, uint32_t *w, uint32_t *h, uint32_t *seq)
+ {
+@@ -3056,8 +3076,10 @@ cam_live_run(void)
+ 		return;
+ 	}
+ 	int bad = cam_write_table(&cam_init, "init") + cam_write_table(&cam_mode_tab, "mode");
++	cam_tm[3] = mach_absolute_time();      /* (mk_camtime.py) */
+ 	cam_maker();                            /* (mk_cammod.py) */
+ 	cam_lsc_load();                         /* (mk_lsc.py) */
++	cam_tm[4] = mach_absolute_time();
+ 	uint32_t exp = cam_live_want_exp, gain = cam_live_want_gain, ae = 1, e0 = 0, g0 = 0, e1 = 0, g1 = 0;
+ 	(void)PE_parse_boot_argn("lv_cam_ae", &ae, sizeof(ae));
+ 	(void)cam_reg(1, cam_addr, 0x0202, 2, 2, &e0);
+@@ -3094,6 +3116,17 @@ cam_live_run(void)
+ 	cam_buf_mark(0);
+ 	bad += cam_write_table(&cam_start, "start");
+ 	printf("LV CAM: live: %s camera streaming %ux%u (%d table errors)\n", cam_front ? "front" : "main", RDI_W, RDI_H, bad);
++	if (cam_tm[4] != 0) {                   /* (mk_camtime.py) the first session only, not a resume */
++		uint64_t ms[5];
++		cam_tm[5] = mach_absolute_time();
++		for (int i = 0; i < 5; i++) {
++			absolutetime_to_nanoseconds(cam_tm[i + 1] - cam_tm[i], &ms[i]);
++			ms[i] /= 1000000;
++		}
++		printf("LV CAM: start: lib %llu, power %llu, sensor tables %llu, module data %llu, path %llu ms\n", ms[0], ms[1], ms[2],
++		    ms[3], ms[4]);
++		cam_tm[4] = 0;
++	}
+ 	uint64_t t0 = mach_absolute_time();
+ 	uint32_t sof = 0, done = 0, ovf = 0, said = 0, nset = 0, vfrom = 2;
+ 	int werr = 0;
+@@ -3262,6 +3295,7 @@ cam_pll_back(void)
+ static void
+ cam_thread(void *arg __unused, wait_result_t w __unused)
+ {
++	cam_tm[0] = mach_absolute_time();      /* lavender (mk_camtime.py) */
+ 	static const uint32_t mclk_rcg[3] = { 0x3360, 0x3390, 0x33f0 }, mclk_br[3] = { 0x3384, 0x33b4, 0x3414 };
+ 	static const unsigned pm_gpio[2] = { 0x2c200, 0x2c300 };        /* PM660L GPIO 3, 4: DVDD */
+ 	uint8_t pm_old[2][3], sub[2] = { 0, 0 };
+@@ -3273,6 +3307,7 @@ cam_thread(void *arg __unused, wait_result_t w __unused)
+ 		cam_busy = 0;
+ 		return;
+ 	}
++	cam_tm[1] = mach_absolute_time();      /* (mk_camtime.py) */
+ 	if (cam_mmcc == 0) {
+ 		cam_gcc_cfg = ml_io_map(GCC_PA + 0x9000, 0x1000);
+ 		cam_gcc_vote = ml_io_map(GCC_PA + 0x52000, 0x1000);
+@@ -3358,6 +3393,7 @@ cam_thread(void *arg __unused, wait_result_t w __unused)
+ 		}
+ 		IOSleep(20);
+ 	}
++	cam_tm[2] = mach_absolute_time();      /* (mk_camtime.py) */
+ 	if (ok && cci_reset()) {
+ 		if (cam_mode == 2) {
+ 			cam_live_run();
+diff --git a/iokit/Kernel/arm/LavenderIsp.cpp b/iokit/Kernel/arm/LavenderIsp.cpp
+index eb47438..0cc33a6 100644
+--- a/iokit/Kernel/arm/LavenderIsp.cpp
++++ b/iokit/Kernel/arm/LavenderIsp.cpp
+@@ -131,6 +131,8 @@ static uint32_t s_isp_stamp = 0;        /* lavender (mk_ispfast.py, mk_ispstamp.
+ static uint32_t s_isp_back;             /* buffers mediaserverd gave back */
+ static uint32_t s_isp_fno;
+ static uint32_t s_isp_sent;
++extern "C" uint64_t lv_cam_vfe_when(uint32_t *seq);    /* lavender (mk_isplock.py) */
++static uint32_t s_vfe_lastseq, s_vfe_dup, s_vfe_skip;
+ static uint32_t s_isp_sess_sends, s_isp_nopair;    /* lavender (mk_ispsesslog.py): per session */
+ /* lavender (mk_ispstillreq.py): stills asked for by the capture command (op 0x21c); how long (ms) a still's buffers
+  * wait for one (lv_isp_still_wait, 0: no wait); since when a still's buffers wait */
+@@ -698,13 +700,40 @@ isp_arm(void)
+ 	if (next <= now) {
+ 		next = now + 1;
+ 	}
++	/* lavender (mk_isplock.py): after the sensor's next frame rather than on the timer */
++	static uint32_t lock = 1, lock_us = 2000, parsed;
++	if (!parsed) {
++		parsed = 1;
++		(void)PE_parse_boot_argn("lv_isp_lock", &lock, sizeof(lock));
++		(void)PE_parse_boot_argn("lv_isp_lock_us", &lock_us, sizeof(lock_us));
++	}
++	uint32_t sq = 0;
++	const uint64_t w = lock ? lv_cam_vfe_when(&sq) : 0;
++	if (w != 0 && w <= now && now - w < 3 * period) {
++		uint64_t m = 0, t;
++		nanoseconds_to_absolutetime((uint64_t)lock_us * 1000, &m);
++		/* a frame waiting: at once; tulip: once a frame, it may stay untaken (no buffer of iOS's, the CPU path) */
++		static uint32_t hurried;
++		const bool waits = sq != s_vfe_lastseq && sq != hurried;
++		hurried = waits ? sq : hurried;
++		t = waits ? now + 1 : w + period + m;
++		if (t > now) {
++			next = t;
++		}
++	}
+ 	thread_call_enter_delayed(s_isp_tc, next);
+ }
+ 
+-/* a moving pattern: luma bands that move every frame, chroma bands (one memset per row: cheap at 4032x3024) */
++/* a moving pattern: luma bands that move every frame, chroma bands (one memset per row: cheap at 4032x3024);
++ * lavender (mk_ispblack.py): black unless lv_isp_pattern=1 */
+ static void
+ isp_fill_pattern(SweetSurface *s, uint32_t fno)
+ {
++	static int pat = -1;
++	if (pat < 0) {
++		pat = 0;
++		PE_parse_boot_argn("lv_isp_pattern", &pat, sizeof(pat));
++	}
+ 	uint8_t *va = (uint8_t *)s->kernelAddress();
+ 	if (va == NULL || s->planeCount < 2) {
+ 		return;
+@@ -713,11 +742,11 @@ isp_fill_pattern(SweetSurface *s, uint32_t fno)
+ 	uint32_t yb = y->width * (y->bytesPerElement ? y->bytesPerElement : 1);
+ 	uint32_t cbw = c->width * (c->bytesPerElement ? c->bytesPerElement : 2);
+ 	for (uint32_t r = 0; r < y->height; r++) {
+-		memset(va + y->offset + (uint64_t)r * y->bytesPerRow, (int)(16 + ((r + fno * 16) % 256) * 219 / 255),
+-		    yb < y->bytesPerRow ? yb : y->bytesPerRow);
++		memset(va + y->offset + (uint64_t)r * y->bytesPerRow, pat ? (int)(16 + ((r + fno * 16) % 256) * 219 / 255) :
++		    s->pixelFormat == 0x34323066u ? 0 : 16, yb < y->bytesPerRow ? yb : y->bytesPerRow);       /* ('420f': full range) */
+ 	}
+ 	for (uint32_t r = 0; r < c->height; r++) {
+-		memset(va + c->offset + (uint64_t)r * c->bytesPerRow, (int)(64 + (r * 128) / (c->height ? c->height : 1)),
++		memset(va + c->offset + (uint64_t)r * c->bytesPerRow, pat ? (int)(64 + (r * 128) / (c->height ? c->height : 1)) : 128,
+ 		    cbw < c->bytesPerRow ? cbw : c->bytesPerRow);
+ 	}
+ 	sweet_dcache_flush((vm_offset_t)(va + y->offset), (unsigned)(c->offset + (uint64_t)c->bytesPerRow * c->height - y->offset));
+@@ -1287,6 +1316,8 @@ isp_darkfade(const uint8_t *y, uint8_t *c, uint32_t w, uint32_t h, bool full)
+ 	}
+ }
+ 
++static uint32_t s_vfe_w16 = 1;  /* lavender (mk_vfe16.py) lv_vfe_w16=0: such widths by the CPU */
++
+ static bool
+ isp_vfe_fill(const uint8_t *raw, uint32_t rw, uint32_t rh, uint32_t rs, uint32_t W, uint32_t H, uint32_t rx0, uint32_t ry0,
+     uint32_t rwu, uint32_t rhu, bool front, bool full, uint8_t *va, const struct sweet_surface_plane *yp,
+@@ -1296,6 +1327,24 @@ isp_vfe_fill(const uint8_t *raw, uint32_t rw, uint32_t rh, uint32_t rs, uint32_t
+ 	if (!parsed) {
+ 		parsed = true;
+ 		(void)PE_parse_boot_argn("lv_vfe_video", &s_vfe_video, sizeof(s_vfe_video));
++		(void)PE_parse_boot_argn("lv_vfe_w16", &s_vfe_w16, sizeof(s_vfe_w16));
++	}
++	/* lavender (mk_vfe16.py): a width not of 16s (1656 with the telephoto on): the next one, into the rows' padding */
++	if ((W & 15) != 0 && s_vfe_w16 != 0 && !front && W < 2560) {
++		const uint32_t Wp = (W + 15) & ~15u;
++		if (yp->bytesPerRow < Wp || cp->bytesPerRow < Wp ||
++		    (s_job.va2 != NULL && (s_job.yp2->bytesPerRow < Wp || s_job.cp2->bytesPerRow < Wp))) {
++			return false;
++		}
++		const uint32_t cw = (uint32_t)((uint64_t)rwu * Wp / W) & ~1u;
++		if (rx0 + cw <= rw) {
++			rwu = cw;
++		} else {
++			const uint32_t ch = (uint32_t)((uint64_t)rhu * W / Wp) & ~1u;
++			ry0 += ((rhu - ch) / 2) & ~1u;
++			rhu = ch;
++		}
++		W = Wp;
+ 	}
+ 	if (!lv_cam_vfe_enabled() || (W & 15) != 0 || W > 2560 || (!full && !s_vfe_video)) {
+ 		return false;
+@@ -1327,6 +1376,12 @@ isp_vfe_fill(const uint8_t *raw, uint32_t rw, uint32_t rh, uint32_t rs, uint32_t
+ 		s_vfe_neon++;
+ 		return false;
+ 	}
++	if (seq == s_vfe_lastseq) {                     /* lavender (mk_isplock.py) */
++		s_vfe_dup++;
++	} else if (seq - s_vfe_lastseq < 16) {
++		s_vfe_skip += seq - s_vfe_lastseq - 1;
++	}
++	s_vfe_lastseq = seq;
+ 	static struct {
+ 		uint64_t pa;
+ 		const uint8_t *va;
+@@ -2772,6 +2827,9 @@ isp_frame_tick(thread_call_param_t, thread_call_param_t)
+ 	if (go) {
+ 		uint32_t fno = ++s_isp_fno;
+ 		uint64_t now = mach_absolute_time();
++		static uint64_t tk_sum, tk_t0;          /* lavender (mk_isptick.py) */
++		static uint32_t tk_n;
++		const uint64_t tk_now = now;
+ 		SweetSurface *si = sweet_surface_copy(bi.sid), *sm = sweet_surface_copy(bm.sid);
+ 		if (si != NULL) {
+ 			/* lavender (mk_ispdual.py): the video image, filled by the same conversion when it can be */
+@@ -2835,6 +2893,21 @@ isp_frame_tick(thread_call_param_t, thread_call_param_t)
+ 		ref[kIOAsyncCalloutFuncIndex] = (io_user_reference_t)bi.cb;
+ 		ref[kIOAsyncCalloutRefconIndex] = (io_user_reference_t)bi.refcon;
+ 		io_user_reference_t a[5] = { fno, 0, bm.sid, bi.sid, two ? b2.sid : 0 };
++		tk_sum += mach_absolute_time() - tk_now;        /* (mk_isptick.py, mk_isplock.py) */
++		if (tk_n++ == 0) {
++			tk_t0 = tk_now;
++		} else if (tk_n == 301) {
++			uint64_t us = 0, all = 0;
++			absolutetime_to_nanoseconds(tk_sum, &us);
++			absolutetime_to_nanoseconds(tk_now - tk_t0, &all);
++			us /= 301000;
++			all = all / 1000 + 1;
++			LOG("t=%u tick (300 frames): %llu us a frame, %llu.%llu frames a second; sensor frames taken twice %u, skipped %u",
++			    isp_ms(), us, 300000000ull / all, 3000000000ull / all % 10, s_vfe_dup, s_vfe_skip);
++			s_vfe_dup = s_vfe_skip = 0;
++			tk_sum = 0;
++			tk_n = 0;
++		}
+ 		IOReturn r = isp_send_async(ref, a, two ? 5 : 4);         /* (mk_ispvideo.py) */
+ 		if (++s_isp_sent <= 5 || s_isp_sent % 300 == 0) {
+ 			LOG("t=%u frame %u: image %u (pool %u) metadata %u -> %#x; buffers given back %u, waiting %u", isp_ms(), fno, bi.sid,
