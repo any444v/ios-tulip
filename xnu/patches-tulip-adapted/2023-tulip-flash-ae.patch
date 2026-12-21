@@ -7,11 +7,12 @@ the capture command counted the still request before it lit the LEDs (a few PMIC
 the still at once, without the flash's wait. The request now comes after the flash is lit and marked.
 
 Now isp_still measures the lit preview frames first (isp_flash_ae): the raw green's mean above black and the share
-of clipped cells over 96 x 72 cells; exposure x analog gain x digital gain is scaled to lv_isp_flash_target (900,
-8-bit x16): /64 when more than 80% clips, /16 above 50%, /4 above 10%, else linear, at most four steps of four
-frames (lv_cam_live_set in sweet_cam.c sets the sensor outright and waits). Exposure first, then analog gain, then
-digital. The white balance comes from the lit frame's grey world. The preview's exposure, gains and white balance
-come back after the still. The flash's safety timer is 1280 ms (the most the hardware has). No 12 MP shot with
+of clipped cells over 96 x 72 cells. Exposure x analog gain (the raw level) is scaled towards lv_isp_flash_target
+(900, 8-bit x16): /64 when more than 80% clips, /16 above 50%, /4 above 25%, else linear, at most x0.8 while more
+than 6% clips; the digital gain only makes up what the sensor cannot reach. At most four steps of four frames
+(lv_cam_live_set in sweet_cam.c sets the sensor outright and waits); done when the picture's level is within
+75..133% of the target with at most 6% clipped. Exposure first, then analog gain. The white balance comes from the lit frame's
+grey world. The preview's exposure, gains and white balance come back after the still. The flash's safety timer is 1280 ms (the most the hardware has). No 12 MP shot with
 the flash. lv_isp_flash_ae=0: the 2022 behaviour.
 
 diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
@@ -43,7 +44,7 @@ index b9b9697..6b67492 100644
   * the AE section of the frame metadata */
  void lv_cam_live_exp(uint32_t *lines, uint32_t *gain, uint32_t *vts);
 diff --git a/iokit/Kernel/arm/LavenderIsp.cpp b/iokit/Kernel/arm/LavenderIsp.cpp
-index 77d5ab6..b8cc2e2 100644
+index 77d5ab6..45921ac 100644
 --- a/iokit/Kernel/arm/LavenderIsp.cpp
 +++ b/iokit/Kernel/arm/LavenderIsp.cpp
 @@ -151,6 +151,14 @@ static uint32_t s_isp_led_flash = 1;
@@ -61,7 +62,7 @@ index 77d5ab6..b8cc2e2 100644
  static uint32_t s_isp_still_wait = 1000;
  static uint64_t s_isp_still_since;
  
-@@ -2427,6 +2435,119 @@ isp_take_img(uint32_t pi, struct isp_buf *bi)
+@@ -2427,6 +2435,127 @@ isp_take_img(uint32_t pi, struct isp_buf *bi)
  	return go;
  }
  
@@ -118,8 +119,9 @@ index 77d5ab6..b8cc2e2 100644
 +	sv->wb = s_cam_wb_b;
 +	sv->on = true;
 +	const uint32_t emax = MAX(e0, MIN(vts > 32 ? vts - 16 : 4, 3000u));
-+	uint64_t total = (uint64_t)e0 * g0 * s_cam_dg / 256;     /* lines x gain (0x20 = 1x) */
-+	const uint64_t lo = 4ull * 0x20, hi = (uint64_t)emax * 0x200 * 8;
++	/* the raw level goes with exposure x analog gain; the digital gain comes after it, on the picture */
++	uint64_t eg = (uint64_t)e0 * g0;
++	const uint64_t lo = 4ull * 0x20, hi = (uint64_t)emax * 0x200;
 +	uint64_t rgb[3];
 +	for (uint32_t step = 0;; step++) {
 +		const uint8_t *raw;
@@ -131,31 +133,38 @@ index 77d5ab6..b8cc2e2 100644
 +		uint32_t le, lg, lv;
 +		lv_cam_live_exp(&le, &lg, &lv);
 +		LOG("flash AE %u: exposure %u gain %#x digital %u/256: level %u/16, %u/1000 clipped", step, le, lg, s_cam_dg, m, clip);
-+		uint64_t want = clip > 800 ? total / 64 : clip > 500 ? total / 16 : clip > 100 ? total / 4 : m >= 8 ? total * s_isp_flash_target / m : total * 4;
-+		if (clip <= 30 && want * 100 > total * 75 && want * 100 < total * 133) {
++		/* k: the change wanted, 1/256; a few clipped cells (a lamp) are let be, more pull the exposure down */
++		uint64_t k = clip > 800 ? 4 : clip > 500 ? 16 : clip > 250 ? 64 : m >= 8 ? (uint64_t)s_isp_flash_target * 256 / m : 1024;
++		if (clip > 60 && k > 205) {
++			k = 205;
++		}
++		const uint64_t out = (uint64_t)m * s_cam_dg / 256;      /* the picture's level now */
++		if (clip <= 60 && out * 100 >= (uint64_t)s_isp_flash_target * 75 && out * 100 <= (uint64_t)s_isp_flash_target * 133) {
 +			break;                          /* near enough */
 +		}
 +		if (step == 4) {
 +			break;
 +		}
-+		want = want < lo ? lo : want > hi ? hi : want;
-+		uint32_t e, g, dg = 256;
++		uint64_t want = eg * k / 256;           /* exposure x gain for the target with no digital gain */
++		uint32_t dg = 256;
++		if (want > hi) {
++			dg = (uint32_t)MIN(want * 256 / hi, 2048ull);
++			want = hi;
++		}
++		want = want < lo ? lo : want;
++		uint32_t e, g;
 +		if (want <= (uint64_t)emax * 0x20) {
 +			e = (uint32_t)(want / 0x20);
 +			g = 0x20;
-+		} else if (want <= (uint64_t)emax * 0x200) {
-+			e = emax;
-+			g = (uint32_t)(want / emax);
 +		} else {
 +			e = emax;
-+			g = 0x200;
-+			dg = (uint32_t)(want * 256 / ((uint64_t)emax * 0x200));
++			g = (uint32_t)(want / emax);
 +		}
 +		e = e < 4 ? 4 : e;
 +		g = g < 0x20 ? 0x20 : g > 0x200 ? 0x200 : g;
 +		s_cam_dg = dg;
 +		lv_cam_live_set(e, g, 4);
-+		total = (uint64_t)e * g * dg / 256;
++		eg = (uint64_t)e * g;
 +	}
 +	if (rgb[0] != 0 && rgb[1] != 0 && rgb[2] != 0 && rgb[1] >= 64 * 96) {
 +		uint64_t tr = rgb[1] * 256 / rgb[0], tb = rgb[1] * 256 / rgb[2];
@@ -181,7 +190,7 @@ index 77d5ab6..b8cc2e2 100644
  /* (mk_ispstill.py) a still: the camera frame scaled into the still surface, metadata marking a one-frame bracket */
  static void
  isp_still(const struct isp_buf *bi, const struct isp_buf *bm)
-@@ -2435,6 +2556,11 @@ isp_still(const struct isp_buf *bi, const struct isp_buf *bm)
+@@ -2435,6 +2564,11 @@ isp_still(const struct isp_buf *bi, const struct isp_buf *bm)
  	uint64_t t0 = mach_absolute_time();
  	SweetSurface *si = sweet_surface_copy(bi->sid), *sm = sweet_surface_copy(bm->sid);
  	uint32_t w = 0, h = 0;
@@ -193,7 +202,7 @@ index 77d5ab6..b8cc2e2 100644
  	if (si != NULL) {
  		w = si->width;
  		h = si->height;
-@@ -2447,7 +2573,7 @@ isp_still(const struct isp_buf *bi, const struct isp_buf *bm)
+@@ -2447,7 +2581,7 @@ isp_still(const struct isp_buf *bi, const struct isp_buf *bm)
  			if (!s_series.full) {
  				lv_cam_live_bias(s_series.ev[s_series.i]);
  			}
@@ -202,7 +211,7 @@ index 77d5ab6..b8cc2e2 100644
  			static const int32_t even = 0;
  			isp_shot_take(w, h, 1, &even);  /* (mk_shot12.py) */
  		}
-@@ -2519,6 +2645,7 @@ isp_still(const struct isp_buf *bi, const struct isp_buf *bm)
+@@ -2519,6 +2653,7 @@ isp_still(const struct isp_buf *bi, const struct isp_buf *bm)
  		s_isp_led_flash_on = 0;
  		lv_flash_off();
  	}
@@ -210,7 +219,7 @@ index 77d5ab6..b8cc2e2 100644
  	OSAsyncReference64 ref;
  	bzero(ref, sizeof(ref));
  	memcpy(ref, bi->ref, sizeof(uint64_t) * (bi->nref < kOSAsyncRef64Count ? bi->nref : kOSAsyncRef64Count));
-@@ -3138,8 +3265,9 @@ isp_command(const char *who, uint64_t uaddr, uint64_t ulen)
+@@ -3138,8 +3273,9 @@ isp_command(const char *who, uint64_t uaddr, uint64_t ulen)
  		what = "return all unused buffers";
  		break;
  	case 0x21c:
@@ -222,7 +231,7 @@ index 77d5ab6..b8cc2e2 100644
  		what = "still capture: one still";
  		/* lavender (mk_ispflash.py): after the display flash's prepare command */
  		if (s_isp_flash_prep) {
-@@ -3149,13 +3277,15 @@ isp_command(const char *who, uint64_t uaddr, uint64_t ulen)
+@@ -3149,13 +3285,15 @@ isp_command(const char *who, uint64_t uaddr, uint64_t ulen)
  			what = "still capture: one still, display flash";
  		} else if (s_isp_led_flash_arm) {
  			s_isp_led_flash_arm = 0;
@@ -239,7 +248,7 @@ index 77d5ab6..b8cc2e2 100644
  		break;
  	case 0x629:
  	case 0x62a:
-@@ -3594,6 +3724,8 @@ AppleH10CamInUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+@@ -3594,6 +3732,8 @@ AppleH10CamInUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
  		(void)PE_parse_boot_argn("lv_isp_flash_wait", &s_isp_flash_wait, sizeof(s_isp_flash_wait));
  		(void)PE_parse_boot_argn("lv_isp_led_flash", &s_isp_led_flash, sizeof(s_isp_led_flash));
  		(void)PE_parse_boot_argn("lv_isp_led_flash_ma", &s_isp_led_flash_ma, sizeof(s_isp_led_flash_ma));
