@@ -15,6 +15,9 @@ than 6% clips; the digital gain only makes up what the sensor cannot reach. At m
 grey world. The preview's exposure, gains and white balance come back after the still. The flash's safety timer is 1280 ms (the most the hardware has). No 12 MP shot with
 the flash. lv_isp_flash_ae=0: the 2022 behaviour.
 
+Op 0x629 arms the LED only for channel 0 (the rear camera): the front one sends it too (channel 2) before its
+display flash, which left the LED armed for the next rear still; the display flash also disarms it.
+
 diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
 index b9b9697..6b67492 100644
 --- a/bsd/dev/sweet_cam.c
@@ -44,7 +47,7 @@ index b9b9697..6b67492 100644
   * the AE section of the frame metadata */
  void lv_cam_live_exp(uint32_t *lines, uint32_t *gain, uint32_t *vts);
 diff --git a/iokit/Kernel/arm/LavenderIsp.cpp b/iokit/Kernel/arm/LavenderIsp.cpp
-index 77d5ab6..45921ac 100644
+index 77d5ab6..ea0f44d 100644
 --- a/iokit/Kernel/arm/LavenderIsp.cpp
 +++ b/iokit/Kernel/arm/LavenderIsp.cpp
 @@ -151,6 +151,14 @@ static uint32_t s_isp_led_flash = 1;
@@ -219,7 +222,7 @@ index 77d5ab6..45921ac 100644
  	OSAsyncReference64 ref;
  	bzero(ref, sizeof(ref));
  	memcpy(ref, bi->ref, sizeof(uint64_t) * (bi->nref < kOSAsyncRef64Count ? bi->nref : kOSAsyncRef64Count));
-@@ -3138,8 +3273,9 @@ isp_command(const char *who, uint64_t uaddr, uint64_t ulen)
+@@ -3138,30 +3273,34 @@ isp_command(const char *who, uint64_t uaddr, uint64_t ulen)
  		what = "return all unused buffers";
  		break;
  	case 0x21c:
@@ -231,7 +234,10 @@ index 77d5ab6..45921ac 100644
  		what = "still capture: one still";
  		/* lavender (mk_ispflash.py): after the display flash's prepare command */
  		if (s_isp_flash_prep) {
-@@ -3149,13 +3285,15 @@ isp_command(const char *who, uint64_t uaddr, uint64_t ulen)
+ 			s_isp_flash_prep = 0;
++			s_isp_led_flash_arm = 0;        /* tulip (2023) */
+ 			s_isp_flash_still = s_isp_flash;
+ 			s_isp_flash_t0 = mach_absolute_time();  /* (mk_ispflashlook.py) */
  			what = "still capture: one still, display flash";
  		} else if (s_isp_led_flash_arm) {
  			s_isp_led_flash_arm = 0;
@@ -248,7 +254,14 @@ index 77d5ab6..45921ac 100644
  		break;
  	case 0x629:
  	case 0x62a:
-@@ -3594,6 +3732,8 @@ AppleH10CamInUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 		/* tulip (2022): the flash for the next still (0x629, 1); the whole command for now */
+ 		if (op == 0x629) {
+-			s_isp_led_flash_arm = a1 != 0;
++			s_isp_led_flash_arm = a1 != 0 && a0 == 0;      /* tulip (2023): channel 0 (the rear camera) only */
+ 		}
+ 		LOG("flash op %#x: %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x", op,
+ 		    buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+@@ -3594,6 +3733,8 @@ AppleH10CamInUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
  		(void)PE_parse_boot_argn("lv_isp_flash_wait", &s_isp_flash_wait, sizeof(s_isp_flash_wait));
  		(void)PE_parse_boot_argn("lv_isp_led_flash", &s_isp_led_flash, sizeof(s_isp_led_flash));
  		(void)PE_parse_boot_argn("lv_isp_led_flash_ma", &s_isp_led_flash_ma, sizeof(s_isp_led_flash_ma));
