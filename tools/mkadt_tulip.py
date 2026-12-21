@@ -290,6 +290,10 @@ def build_tulip_adt(seed=None):
 
     # Product identity: iPhone X (iPhone10,3 / D22AP)
     product_props = d22ap_product()
+    # TULIP: MobileGestalt's camera-flash is /product/camera's "flash"; without the node iOS says there is no
+    # flash and Control Center hides the flashlight. Only that property: the X's other camera properties
+    # (telephoto, aggregate camera, 4K, 240 fps slow motion) would promise what tulip does not have.
+    product_children = [node('camera', [ph(), ('flash', u32(1))])]
     if product_props:
         # TULIP: the d22ap template says artwork-scale-factor 3; with --scale 2 UIKit would load @3x artwork for an
         # @2x screen (the red rdar:45025538 status bar persisted with display-scale 2 alone).
@@ -325,7 +329,7 @@ def build_tulip_adt(seed=None):
             product_props = [(k,
                               subtype if k == 'artwork-device-subtype' else v)
                              for k, v in product_props if k not in drop]
-        product = [node('product', [ph()] + product_props)]
+        product = [node('product', [ph()] + product_props, product_children)]
     else:
         product = [node('product', [
             ph(),
@@ -333,7 +337,7 @@ def build_tulip_adt(seed=None):
             ('product-name', cstr('iPhone X')),
             ('model-number', cstr('D22AP')),
             ('device-class', cstr('iPhone')),
-        ])]
+        ], product_children)]
 
     # Panic log region: /pram reg = <panic_base, PANIC_LOG_SIZE>
     pram = node('pram', [ph(), ('reg', u64(panic_base, PANIC_LOG_SIZE))])
