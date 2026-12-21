@@ -131,4 +131,5 @@ fbsrc = Path("iokit/Kernel/arm/SweetFramebuffer.cpp").read_text()
 assert "lv_upscale_on()))) {" in fbsrc and "lv_last_w = scaled" in fbsrc, "2027 MDP upscaling missing!"
 assert "s->width >= SWEET_SCREEN_W && s->height >= SWEET_SCREEN_H && s->allocSize" in Path("iokit/Kernel/arm/SweetSurface.cpp").read_text(), "2027 canvas frames in the GPU pool missing!"
 assert "lv_cx_idle_set(true);" in Path("iokit/Kernel/arm/TopazRpm.cpp").read_text(), "2027 CX idle missing!"
+assert "lavender_ddr_load(!touch" in Path("iokit/Kernel/arm/LavenderMetrics.cpp").read_text(), "2027 DRAM idle clock missing!"
 print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2027 (dual boot)")

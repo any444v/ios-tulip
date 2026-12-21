@@ -1,15 +1,40 @@
-tulip 2027: power - frames scaled by the MDP, CX down on a still screen, the panel asleep with the display off
+tulip 2027: power - frames scaled by the MDP, DRAM and CX down on a still screen, the panel asleep with the display off
 
 - the iPhone XR canvas (828x1792) goes to VIG0 and its QSEED3 scales it up to the panel (1080x2280); before, size
   checks meant for a canvas larger than the panel kept its frames out of the GPU pool and sent every one to the CPU's
   copy (6-9 ms of a core each). With the camera preview or a video VIG1 has the 4:2:0 layer.
   lv_fb_upscale=0: the copy as before. What looks at the shown frame (boot logo, lock screen, diagnostics) uses its size
 - applications' screen-sized surfaces take the contiguous buffers set aside for them (same size check)
+- the RPM's clock scaling is on (lv_rpm_scale=1 by default): without it every DRAM vote was acked and ignored. So
+  200 MHz with the display off works now, and with it on the DRAM goes to 547 MHz after half a second without a
+  touch, a busy core, GPU work or the camera (lv_ddr_idle_khz=0: off)
 - CX: 0x100 (784 mV) while the GPU is at 300 MHz for a second and the camera is off, 0x180 (880 mV) before its clock
-  goes up: 1967 -> 1858 mW on the home screen. lv_cx_idle=0: always 0x180 with the display on
-- on by default: lv_panel_sleep=3 (DCS sleep and INTF_1 off), lv_ddr_khz=1804800 (200 MHz with the display off):
-  1013 -> 662 mW from the battery with the display off
+  goes up. lv_cx_idle=0: always 0x180 with the display on
+- on by default: lv_panel_sleep=3 (DCS sleep and INTF_1 off), lv_ddr_khz=1804800
 
+diff --git a/iokit/Kernel/arm/LavenderMetrics.cpp b/iokit/Kernel/arm/LavenderMetrics.cpp
+index 6798e08..7b622d1 100644
+--- a/iokit/Kernel/arm/LavenderMetrics.cpp
++++ b/iokit/Kernel/arm/LavenderMetrics.cpp
+@@ -1005,6 +1005,8 @@ cd_pin(uint32_t l)
+ 	return true;
+ }
+ 
++extern "C" void lavender_ddr_load(bool calm);    /* TopazRpm.cpp (tulip 2027) */
++
+ static void
+ cpu_dvfs_thread(__unused void *arg, __unused wait_result_t w)
+ {
+@@ -1071,6 +1073,9 @@ cpu_dvfs_thread(__unused void *arg, __unused wait_result_t w)
+ 			limit = gold_cap_bat;                   /* (mk_vbatguard.py) */
+ 		}
+ 		bool touch = cd_touch_abs != 0 && now - cd_touch_abs < touch_abs;
++#if defined(TOPAZ_4K) || defined(TOPAZ_MIXED)
++		lavender_ddr_load(!touch && top < 40 && sv_top < 40);   /* tulip: the DRAM clock, before the cores' */
++#endif
+ 		if (touch) {
+ 			want = limit;
+ 			below = 0;
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
 index edcc6da..5dcdf86 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
@@ -190,19 +215,64 @@ index bf21d99..39d167d 100644
  				}
  			}
 diff --git a/iokit/Kernel/arm/TopazRpm.cpp b/iokit/Kernel/arm/TopazRpm.cpp
-index 3e7f54a..989ed6a 100644
+index 3e7f54a..53958fb 100644
 --- a/iokit/Kernel/arm/TopazRpm.cpp
 +++ b/iokit/Kernel/arm/TopazRpm.cpp
-@@ -1422,7 +1422,7 @@ static uint32_t lv_cx_mv(void);
+@@ -1340,16 +1340,21 @@ lavender_fw(const char *name, uint32_t *size)
+ 	return lv_fw_find(ar, name, size);
+ }
+ 
++static volatile bool lv_ddr_scales;     /* tulip: the RPM's clock scaling is on, DRAM votes count */
++
+ static void
+ lavender_perf_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+-	uint32_t khz = 0, bench = 0, scale = 0;
++	/* tulip: on by default - the RPM took no DRAM vote at all until its clock scaling was on (memcpy the same at any) */
++	uint32_t khz = 1804800, bench = 0, scale = 1;
+ 	PE_parse_boot_argn("lv_ddr_khz", &khz, sizeof(khz));
+ 	PE_parse_boot_argn("lv_ddr_bench", &bench, sizeof(bench));
+ 	PE_parse_boot_argn("lv_rpm_scale", &scale, sizeof(scale));
+ 	if (bench != 0 || khz != 0 || scale != 0) {
+ 		IOSleep(2000);
+-		lavender_memcpy_speed("before");
++		if (bench != 0) {
++			lavender_memcpy_speed("before");
++		}
+ 	}
+ 	if (scale != 0) {
+ 		/* mk_rpmscale.py: buses kept up in both sets, then clock scaling on (clk0 2 "Enab") */
+@@ -1371,6 +1376,7 @@ lavender_perf_thread(void *arg __unused, wait_result_t wr __unused)
+ 		bool sok = bok && topaz_rpm_write(1, 0x306b6c63u /* clk0 */, 2, 0x62616e45u /* Enab */, 1) &&
+ 		    topaz_rpm_write(0, 0x306b6c63u /* clk0 */, 2, 0x62616e45u /* Enab */, 1);
+ 		LOG("LVDDR bus votes %s, RPM clock scaling %s", bok ? "ok" : "FAILED", sok ? "ON" : "not on");
++		lv_ddr_scales = sok && khz != 0;
+ 		if (khz == 0) {
+ 			IOSleep(100);
+ 			lavender_memcpy_speed("after scaling on");
+@@ -1379,8 +1385,10 @@ lavender_perf_thread(void *arg __unused, wait_result_t wr __unused)
+ 	if (khz != 0) {
+ 		bool ok = topaz_rpm_write(0, RPM_MEM_CLK, 0, RPM_KEY_KHZ, khz);
+ 		LOG("LVDDR vote %u kHz -> %s", khz, ok ? "acked" : "FAILED");
+-		IOSleep(100);
+-		lavender_memcpy_speed("after");
++		if (bench != 0) {
++			IOSleep(100);
++			lavender_memcpy_speed("after");
++		}
+ 	}
+ 	uint32_t gpu = 0;
+ 	PE_parse_boot_argn("lv_gpu", &gpu, sizeof(gpu));
+@@ -1422,7 +1430,7 @@ static uint32_t lv_cx_mv(void);
  static void
  lv_ddr_vote(bool on)
  {
 -	uint32_t khz = 0, off_khz = 200000;
-+	uint32_t khz = 1804800, off_khz = 200000;       /* tulip: on by default (the bootloader's vote holds the top clock) */
++	uint32_t khz = 1804800, off_khz = 200000;       /* tulip: on by default */
  	PE_parse_boot_argn("lv_ddr_khz", &khz, sizeof(khz));
  	PE_parse_boot_argn("lv_ddr_off_khz", &off_khz, sizeof(off_khz));
  	if (khz == 0 || off_khz == 0) {
-@@ -1483,6 +1483,32 @@ lv_gpu_rail(bool up)
+@@ -1483,6 +1491,35 @@ lv_gpu_rail(bool up)
  	    before, lv_cx_mv());
  }
  
@@ -211,6 +281,9 @@ index 3e7f54a..989ed6a 100644
 + * 300 MHz for a second and the camera off, both votes go to lv_cx_idle_lvl (0x100 "nominal", 784 mV: what CX has before
 + * the kernel votes at all) and come back before the clock goes up. About 120 mW on a still screen. lv_cx_idle=0: off.
 + */
++static volatile uint32_t lv_gpu_share;  /* its busy share in the last round, per cent (lavender_ddr_load) */
++static volatile uint32_t lv_ddr_drops;
++static volatile bool lv_ddr_low;
 +static uint32_t lv_cx_idle = 1, lv_cx_idle_lvl = 0x100;
 +static bool lv_cx_low;
 +
@@ -235,7 +308,7 @@ index 3e7f54a..989ed6a 100644
  /* mk_gpupll.py: the top clock is GPU PLL0 / 2 (a second running source), 600 MHz without it; down is GPLL0 / 2 */
  static void
  lv_gpu_clock(bool high)
-@@ -1513,6 +1539,10 @@ lv_gpu_dvfs_loop(void)
+@@ -1513,6 +1550,10 @@ lv_gpu_dvfs_loop(void)
  	PE_parse_boot_argn("lv_gpu_off_lvl", &lv_gpu_off_lvl, sizeof(lv_gpu_off_lvl));
  	PE_parse_boot_argn("lv_gpu_cx_min", &lv_gpu_cx_min, sizeof(lv_gpu_cx_min));
  	uint32_t ups = 0, downs = 0;
@@ -246,7 +319,7 @@ index 3e7f54a..989ed6a 100644
  	LOG("LVDVFS on: %u ms, up above %u %% at 300, down below %u %% at %u MHz (%s)", period, up, down,
  	    lv_gpu_pll_ok ? lv_gpu_hi_mhz : 600, lv_gpu_pll_ok ? "GPU PLL0" : "GPLL0");
  	lv_ddr_loop = 1;                        /* (mk_camddr.py) */
-@@ -1529,6 +1559,9 @@ lv_gpu_dvfs_loop(void)
+@@ -1529,6 +1570,9 @@ lv_gpu_dvfs_loop(void)
  		/* mk_gpurail.py: one look at the display a round; the clock goes up only with the votes up */
  		const bool scr_off = lv_gpu_off != 0 && lv_gpu_boot_lvl >= 0x180 && lv_gpu_scr_off != 0 &&
  		    !lv_cam_powered();              /* (mk_camcx.py) its blocks are on this rail */
@@ -256,7 +329,15 @@ index 3e7f54a..989ed6a 100644
  		if (scr_off && !lv_gpu_rail_low) {
  			if (high) {
  				lv_gpu_clock(false);
-@@ -1592,6 +1625,14 @@ lv_gpu_dvfs_loop(void)
+@@ -1585,6 +1629,7 @@ lv_gpu_dvfs_loop(void)
+ 		if (t0 != 0 && busy >= was && ns != 0) {
+ 			uint64_t share = (busy - was) * 100000 / ((uint64_t)lv_gpu_now_mhz * ns);
+ 			bool want = high;
++			lv_gpu_share = share > 100 ? 100 : (uint32_t)share;
+ 			if (lv_gpu_hot || lv_gpu_ios_hot || lv_gpu_bat || scr_off) {
+ 				want = false;
+ 			} else if (!high && share > up) {
+@@ -1592,6 +1637,14 @@ lv_gpu_dvfs_loop(void)
  			} else if (high && share < down) {
  				want = false;
  			}
@@ -271,14 +352,79 @@ index 3e7f54a..989ed6a 100644
  			if (want != high) {
  				lv_gpu_clock(want);
  				high = want;
-@@ -1605,8 +1646,8 @@ lv_gpu_dvfs_loop(void)
+@@ -1605,8 +1658,9 @@ lv_gpu_dvfs_loop(void)
  		t0 = now;
  		if (now - said >= 1000000000ull) {
  			if (span != 0) {
 -				LOG("LVDVFS: %u ups, %u downs, %llu %% of the time at %u MHz%s", ups, downs, at_high * 100 / span,
 -				    lv_gpu_pll_ok ? lv_gpu_hi_mhz : 600, lv_gpu_hot ? " (hot: held at 300)" : "");
-+				LOG("LVDVFS: %u ups, %u downs, %llu %% of the time at %u MHz%s, CX %s (%u times)", ups, downs, at_high * 100 / span,
-+				    lv_gpu_pll_ok ? lv_gpu_hi_mhz : 600, lv_gpu_hot ? " (hot: held at 300)" : "", lv_cx_low ? "idle" : "up", cx_downs);
++				LOG("LVDVFS: %u ups, %u downs, %llu %% of the time at %u MHz%s, CX %s (%u times), DRAM %s (%u times)", ups, downs, at_high * 100 / span,
++				    lv_gpu_pll_ok ? lv_gpu_hi_mhz : 600, lv_gpu_hot ? " (hot: held at 300)" : "", lv_cx_low ? "idle" : "up", cx_downs,
++				    lv_ddr_low ? "idle" : "up", lv_ddr_drops);
  			}
  			said = now;
  			ups = downs = 0;
+@@ -1649,6 +1703,57 @@ lavender_ddr_screen(bool on)
+ 	lv_ddr_vote(on);
+ }
+ 
++/*
++ * tulip: the DRAM clock with the display on. LavenderMetrics' CPU governor calls this every round (100 ms, and at once
++ * for a touch): calm = no touch for 1.5 s and no core busy. Half a second of that with the GPU nearly idle and the
++ * camera off: lv_ddr_idle_khz (547200: about 100 mW less on a still screen), else lv_ddr_khz. lv_ddr_idle_khz=0: off.
++ */
++extern "C" void lavender_ddr_load(bool calm);
++void
++lavender_ddr_load(bool calm)
++{
++	static uint32_t idle_khz = 547200, on_khz = 1804800;
++	static uint64_t since, hold;
++
++	if (hold == 0) {
++		(void)PE_parse_boot_argn("lv_ddr_idle_khz", &idle_khz, sizeof(idle_khz));
++		(void)PE_parse_boot_argn("lv_ddr_khz", &on_khz, sizeof(on_khz));
++		nanoseconds_to_absolutetime(500000000ull, &hold);
++	}
++	if (idle_khz == 0 || on_khz == 0 || !lv_ddr_scales) {
++		return;
++	}
++	if (lv_gpu_scr_off != 0) {              /* lavender_ddr_screen() has the vote */
++		lv_ddr_low = false;
++		since = 0;
++		return;
++	}
++	const uint64_t now = mach_absolute_time();
++	const bool low = calm && lv_ddr_loop != 0 && lv_gpu_share < 15 && !lv_cam_powered();
++	if (!low) {
++		since = 0;
++		if (!lv_ddr_low) {
++			return;
++		}
++	} else {
++		since = since != 0 ? since : now;
++		if (lv_ddr_low || now - since < hold) {
++			return;
++		}
++		lv_ddr_drops++;
++	}
++	const bool ok = topaz_rpm_write(0, RPM_MEM_CLK, 0, RPM_KEY_KHZ, low ? idle_khz : on_khz);
++	lv_ddr_low = low;
++	static uint32_t told;
++	if (!ok || told < 4) {
++		told++;
++		LOG("LVDDR %s: %u kHz -> %s", low ? "idle" : "load", low ? idle_khz : on_khz, ok ? "acked" : "FAILED");
++	}
++	if (lv_gpu_scr_off != 0 && lv_ddr_waits == 0) {
++		lv_ddr_vote(false);             /* the display went off meanwhile: its vote is the last one */
++	}
++}
++
+ extern "C" void
+ lavender_perf_start(void)
+ {
+@@ -1662,4 +1767,5 @@ lavender_perf_start(void)
+ #else
+ extern "C" bool topaz_rpm_write(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) { return false; }
+ extern "C" void lavender_ddr_screen(bool) {}
++extern "C" void lavender_ddr_load(bool) {}
+ #endif
