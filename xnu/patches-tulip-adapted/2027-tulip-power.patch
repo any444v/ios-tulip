@@ -1,0 +1,250 @@
+tulip 2027: power - frames scaled by the MDP, CX down on a still screen, the panel asleep with the display off
+
+- the iPhone XR canvas (828x1792) goes to VIG0 and its QSEED3 scales it up to the panel (1080x2280); before, a size
+  check meant for a canvas larger than the panel sent every frame to the CPU's copy (8.6 ms of a core each).
+  lv_fb_upscale=0: the copy as before. What looks at the shown frame (boot logo, lock screen, diagnostics) uses its size
+- CX: 0x100 (784 mV) while the GPU is at 300 MHz for a second and the camera is off, 0x180 (880 mV) before its clock
+  goes up. lv_cx_idle=0: always 0x180 with the display on
+- on by default: lv_panel_sleep=3 (DCS sleep and INTF_1 off), lv_ddr_khz=1804800 (200 MHz with the display off):
+  1013 -> 673 mW from the battery with the display off
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index edcc6da..5dcdf86 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -656,7 +656,7 @@ AppleCLCD::start(IOService *provider)
+ 	setProperty("RedwoodWaitsForGPU", true);         /* present() waits for the GPU (eagl.c reads it) */
+ 	fDsi = NULL;    /* lavender: no SM6225 DSI controller */
+ 	/* lavender (mk_panelsleep.py): lv_panel_sleep bit 0 - the SDM660 DSI0 controller for the panel's DCS sleep */
+-	fPanelSleep = 0;
++	fPanelSleep = 3;        /* tulip: on by default (DCS sleep in + INTF_1 off with the display: 1013 -> 673 mW with the DRAM vote) */
+ 	(void)PE_parse_boot_argn("lv_panel_sleep", &fPanelSleep, sizeof(fPanelSleep));
+ 	if ((fPanelSleep & 1) != 0) {
+ 		fDsi = (volatile uint8_t *)ml_io_map(0x0c994000, 0x1000);
+@@ -932,6 +932,8 @@ static uint32_t lv_bl_floor;            /* the backlight stays at or above it du
+ extern "C" uint64_t sweet_hid_last_input(void);        /* SweetHID.cpp */
+ static const uint8_t *lv_shown_va;      /* the frame present() just showed */
+ static uint32_t lv_shown_stride;
++static uint32_t lv_shown_w, lv_shown_h; /* tulip: its size (the canvas can be smaller than the panel) */
++static uint32_t lv_last_w, lv_last_h;   /* ... and that of fLastVA */
+ 
+ static void
+ lv_logo_args(void)
+@@ -1089,7 +1091,7 @@ lv_logo_capture(AppleCLCD *fb)
+ 	if (front) {
+ 		bcopy(fb->fFlip[fb->fFlipIdx]->getBytesNoCopy(), dst, sz);
+ 	} else if (fb->fLastVA != NULL && fb->fScanPhys != fb->fBootSrc) {
+-		if (fb->fScaleOn) {
++		if (fb->fScaleOn || lv_last_w < fb->fWidth || lv_last_h < fb->fHeight) {
+ 			bzero(dst, sz);
+ 			sweet_fit_copy(dst, fb->fRowBytes, fb->fWidth, fb->fHeight, fb->fLogicalW, fb->fLogicalH,
+ 			    fb->fLastVA, fb->fLastStride, (uint64_t)fb->fLastStride * fb->fLogicalH, fb->fLogicalW, fb->fLogicalH,
+@@ -1192,7 +1194,7 @@ lv_lock_frame(AppleCLCD *fb)
+ 	if (lv_lock_watch != 1 || lv_shown_va == NULL) {
+ 		return;
+ 	}
+-	uint32_t l = lv_lum(lv_shown_va, lv_shown_stride, fb->fWidth, fb->fHeight);
++	uint32_t l = lv_lum(lv_shown_va, lv_shown_stride, lv_shown_w, lv_shown_h);
+ 	uint32_t d = l > lv_lock_said ? l - lv_lock_said : lv_lock_said - l;
+ 	lv_lock_last = l;
+ 	if (l > lv_lock_best) {
+@@ -1637,7 +1639,9 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		 * GPU pool the last frame is a surface that may already be reused
+ 		 * (garbage, then a hang).
+ 		 */
+-		if (fb->fDsi != NULL && fb->fFlip[0] != NULL && fb->fFlip[1] != NULL) {
++		/* (tulip: nor from a canvas smaller than the panel, fadeStep() reads panel-sized frames) */
++		if ((fb->fDsi != NULL || fb->fLogicalW < fb->fWidth || fb->fLogicalH < fb->fHeight) && fb->fFlip[0] != NULL &&
++		    fb->fFlip[1] != NULL) {
+ 			bool first = fb->fFadeStep == 0;
+ 			fb->fFadeStep = 1;
+ 			IOLockUnlock(fb->fLock);
+@@ -3119,6 +3123,20 @@ AppleCLCD::flipFrom(const uint8_t *src, uint32_t srcStride)
+ 	flipBack();
+ }
+ 
++/* tulip: lv_fb_upscale=0 - a canvas smaller than the panel is composed by the CPU as before (also with sweetfb_qseed=0) */
++static bool
++lv_upscale_on(void)
++{
++	static int on = -1;
++	if (on < 0) {
++		int up = 1, qseed = 1;
++		(void)PE_parse_boot_argn("lv_fb_upscale", &up, sizeof(up));
++		(void)PE_parse_boot_argn("sweetfb_qseed", &qseed, sizeof(qseed));
++		on = up != 0 && qseed != 0;
++	}
++	return on != 0;
++}
++
+ /*
+  * topaz: a swap that shows one full-screen surface from the scanout pool is
+  * presented by pointing the MDP at it (no 10 MB CPU copy). Returns false to
+@@ -3205,10 +3223,15 @@ AppleCLCD::directPresent(const uint8_t *rec)
+ 	uint64_t lv_t0 = mach_absolute_time();
+ 	(void)topaz_surface_drawn(s, 100);
+ 	lv_fps_gpu_abs += mach_absolute_time() - lv_t0;
++	/*
++	 * tulip: the iPhone XR canvas (828x1792) is smaller than the panel (1080x2280). VIG0's QSEED3 scales up as well as
++	 * down, but the size check sent every frame of the UI to the copy path: 8.6 ms of a core each.
++	 */
++	const bool canvas = s->gpuPool && s->width == fLogicalW && s->height == fLogicalH && sweet_fb_fit_on();
+ 	if (s->scanoutPhys != 0 && s->bytesPerElement == 4 && s->planeCount <= 1 &&     /* (mk_vidsolo.py: no 4:2:0 as BGRA) */
+-	    s->width >= fWidth && s->height >= fHeight) {
++	    ((s->width >= fWidth && s->height >= fHeight) || (canvas && lv_upscale_on()))) {
+ 		/* full-screen surface: panel window at the logical offset */
+-		uint32_t ox = (s->width - fWidth) / 2, oy = (s->height - fHeight) / 2;
++		uint32_t ox = s->width > fWidth ? (s->width - fWidth) / 2 : 0, oy = s->height > fHeight ? (s->height - fHeight) / 2 : 0;
+ 		if (s->width == fLogicalW && s->height == fLogicalH) {
+ 			ox = (uint32_t)fOffX;
+ 			oy = (uint32_t)fOffY;
+@@ -3282,6 +3305,8 @@ AppleCLCD::directPresent(const uint8_t *rec)
+ 				}
+ 				fLastVA = (const uint8_t *)(va + s->offset + (uint64_t)oy * s->bytesPerRow + (uint64_t)ox * 4);
+ 				fLastStride = s->bytesPerRow;
++				lv_last_w = scaled ? fLogicalW : fWidth;
++				lv_last_h = scaled ? fLogicalH : fHeight;
+ 				IOLockUnlock(fLock);
+ 			}
+ 		}
+@@ -3361,9 +3386,9 @@ lv_band_frame(AppleCLCD *fb)
+ 	absolutetime_to_nanoseconds(mach_absolute_time() - lv_band_t0, &ns);
+ 	r->ms = (uint32_t)(ns / 1000000);
+ 	for (uint32_t b = 0; b < 5; b++) {
+-		uint32_t y = fb->fHeight * at[b] / 100, sum = 0;
++		uint32_t y = lv_shown_h * at[b] / 100, sum = 0;
+ 		for (uint32_t i = 0; i < 48; i++) {
+-			uint32_t x = (2 * i + 1) * fb->fWidth / 96;
++			uint32_t x = (2 * i + 1) * lv_shown_w / 96;
+ 			const volatile uint8_t *px = (const volatile uint8_t *)(lv_shown_va + (uint64_t)y * lv_shown_stride + (uint64_t)x * 4);
+ 			sum += (uint32_t)px[0] + px[1] + px[2];
+ 		}
+@@ -3386,7 +3411,7 @@ lv_logo_after(AppleCLCD *fb)
+ 	}
+ 	char g[160];
+ 	bool logo = false;
+-	int lit = lv_grid(lv_shown_va, lv_shown_stride, fb->fWidth, fb->fHeight, g, sizeof(g), &logo);
++	int lit = lv_grid(lv_shown_va, lv_shown_stride, lv_shown_w, lv_shown_h, g, sizeof(g), &logo);
+ 	if (lv_wakegrid && lv_wake_say()) {
+ 		IOLog("LV WAKE +%u ms: grid%s\n", lv_wake_ms(), g);
+ 	}
+@@ -3408,7 +3433,7 @@ lv_logo_after(AppleCLCD *fb)
+ 		lv_lock_frame(fb);              /* lavender: mk_logolock.py */
+ 		return;
+ 	}
+-	if (lit >= 6 && !lv_rewake_hold() && lv_logo_settled(fb->fWidth, fb->fHeight)) {    /* lavender: mk_logowake.py, mk_logosettle.py */
++	if (lit >= 6 && !lv_rewake_hold() && lv_logo_settled(lv_shown_w, lv_shown_h)) {    /* lavender: mk_logowake.py, mk_logosettle.py */
+ 		lv_logo_over = false;           /* this frame is on the panel now */
+ 		IOLog("LV LOGO +%u ms: the wallpaper is there (%d of 9 lit), the lock screen shown\n", lv_logo_since(), lit);
+ 		lv_logo_end(fb);
+@@ -3506,6 +3531,8 @@ AppleCLCD::present(const uint8_t *rec)
+ 		IOLockLock(fLock);
+ 		lv_shown_va = fLastVA;
+ 		lv_shown_stride = fLastStride;
++		lv_shown_w = lv_last_w;
++		lv_shown_h = lv_last_h;
+ 		IOLockUnlock(fLock);
+ 		lv_logo_after(this);
+ 		lv_flush_release(this);         /* (mk_blankswap.py) */
+@@ -3835,6 +3862,8 @@ AppleCLCD::present(const uint8_t *rec)
+ 	}
+ 	lv_shown_va = dst;                      /* lavender: mk_bootlogo.py */
+ 	lv_shown_stride = fRowBytes;
++	lv_shown_w = fWidth;
++	lv_shown_h = fHeight;
+ 	if (fFlip[0] != NULL) {
+ 		flipBack();
+ 	} else if (fVig0 != NULL && fScanPhys != fBootSrc) {
+diff --git a/iokit/Kernel/arm/TopazRpm.cpp b/iokit/Kernel/arm/TopazRpm.cpp
+index 3e7f54a..989ed6a 100644
+--- a/iokit/Kernel/arm/TopazRpm.cpp
++++ b/iokit/Kernel/arm/TopazRpm.cpp
+@@ -1422,7 +1422,7 @@ static uint32_t lv_cx_mv(void);
+ static void
+ lv_ddr_vote(bool on)
+ {
+-	uint32_t khz = 0, off_khz = 200000;
++	uint32_t khz = 1804800, off_khz = 200000;       /* tulip: on by default (the bootloader's vote holds the top clock) */
+ 	PE_parse_boot_argn("lv_ddr_khz", &khz, sizeof(khz));
+ 	PE_parse_boot_argn("lv_ddr_off_khz", &off_khz, sizeof(off_khz));
+ 	if (khz == 0 || off_khz == 0) {
+@@ -1483,6 +1483,32 @@ lv_gpu_rail(bool up)
+ 	    before, lv_cx_mv());
+ }
+ 
++/*
++ * tulip: with the display on CX stood at the vote for the GPU's top clock (0x180, 880 mV) all the time. With the GPU at
++ * 300 MHz for a second and the camera off, both votes go to lv_cx_idle_lvl (0x100 "nominal", 784 mV: what CX has before
++ * the kernel votes at all) and come back before the clock goes up. About 120 mW on a still screen. lv_cx_idle=0: off.
++ */
++static uint32_t lv_cx_idle = 1, lv_cx_idle_lvl = 0x100;
++static bool lv_cx_low;
++
++static void
++lv_cx_idle_set(bool low)
++{
++	const uint32_t lvl = low ? lv_cx_idle_lvl : lv_gpu_boot_lvl, before = lv_cx_mv();
++	bool ok = topaz_rpm_write(0, 0x62706d73u /* smpb */, 3, 0x6c766c76u /* vlvl */, lvl);
++	ok &= topaz_rpm_write(1, 0x78637772u /* rwcx */, 0, 0x6c766c76u, lvl);
++	ok &= topaz_rpm_write(0, 0x78637772u, 0, 0x6c766c76u, lvl);
++	if (!low) {
++		IOSleep(3);                             /* the rail settles before the clock may go up */
++	}
++	lv_cx_low = low;
++	static uint32_t told;
++	if (told < 12 || !ok) {
++		told++;
++		LOG("LVCX idle %s: votes %#x %s, CX %u -> %u mV", low ? "down" : "up", lvl, ok ? "acked" : "FAILED", before, lv_cx_mv());
++	}
++}
++
+ /* mk_gpupll.py: the top clock is GPU PLL0 / 2 (a second running source), 600 MHz without it; down is GPLL0 / 2 */
+ static void
+ lv_gpu_clock(bool high)
+@@ -1513,6 +1539,10 @@ lv_gpu_dvfs_loop(void)
+ 	PE_parse_boot_argn("lv_gpu_off_lvl", &lv_gpu_off_lvl, sizeof(lv_gpu_off_lvl));
+ 	PE_parse_boot_argn("lv_gpu_cx_min", &lv_gpu_cx_min, sizeof(lv_gpu_cx_min));
+ 	uint32_t ups = 0, downs = 0;
++	uint32_t calm = 0, cx_downs = 0;        /* tulip: lv_cx_idle */
++	PE_parse_boot_argn("lv_cx_idle", &lv_cx_idle, sizeof(lv_cx_idle));
++	PE_parse_boot_argn("lv_cx_idle_lvl", &lv_cx_idle_lvl, sizeof(lv_cx_idle_lvl));
++	LOG("LVCX idle %u level %#x", lv_cx_idle, lv_cx_idle_lvl);
+ 	LOG("LVDVFS on: %u ms, up above %u %% at 300, down below %u %% at %u MHz (%s)", period, up, down,
+ 	    lv_gpu_pll_ok ? lv_gpu_hi_mhz : 600, lv_gpu_pll_ok ? "GPU PLL0" : "GPLL0");
+ 	lv_ddr_loop = 1;                        /* (mk_camddr.py) */
+@@ -1529,6 +1559,9 @@ lv_gpu_dvfs_loop(void)
+ 		/* mk_gpurail.py: one look at the display a round; the clock goes up only with the votes up */
+ 		const bool scr_off = lv_gpu_off != 0 && lv_gpu_boot_lvl >= 0x180 && lv_gpu_scr_off != 0 &&
+ 		    !lv_cam_powered();              /* (mk_camcx.py) its blocks are on this rail */
++		if (lv_cx_low && (scr_off || lv_cam_powered())) {       /* tulip: lv_gpu_rail() does the display-off votes */
++			lv_cx_idle_set(false);
++		}
+ 		if (scr_off && !lv_gpu_rail_low) {
+ 			if (high) {
+ 				lv_gpu_clock(false);
+@@ -1592,6 +1625,14 @@ lv_gpu_dvfs_loop(void)
+ 			} else if (high && share < down) {
+ 				want = false;
+ 			}
++			/* tulip: lv_cx_idle */
++			calm = high || want || scr_off || lv_gpu_rail_low || lv_cam_powered() ? 0 : calm + 1;
++			if (want && !high && lv_cx_low) {
++				lv_cx_idle_set(false);
++			} else if (lv_cx_idle && !lv_cx_low && calm >= 1000 / period && lv_gpu_boot_lvl > lv_cx_idle_lvl) {
++				lv_cx_idle_set(true);
++				cx_downs++;
++			}
+ 			if (want != high) {
+ 				lv_gpu_clock(want);
+ 				high = want;
+@@ -1605,8 +1646,8 @@ lv_gpu_dvfs_loop(void)
+ 		t0 = now;
+ 		if (now - said >= 1000000000ull) {
+ 			if (span != 0) {
+-				LOG("LVDVFS: %u ups, %u downs, %llu %% of the time at %u MHz%s", ups, downs, at_high * 100 / span,
+-				    lv_gpu_pll_ok ? lv_gpu_hi_mhz : 600, lv_gpu_hot ? " (hot: held at 300)" : "");
++				LOG("LVDVFS: %u ups, %u downs, %llu %% of the time at %u MHz%s, CX %s (%u times)", ups, downs, at_high * 100 / span,
++				    lv_gpu_pll_ok ? lv_gpu_hi_mhz : 600, lv_gpu_hot ? " (hot: held at 300)" : "", lv_cx_low ? "idle" : "up", cx_downs);
+ 			}
+ 			said = now;
+ 			ups = downs = 0;

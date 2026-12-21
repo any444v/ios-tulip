@@ -127,4 +127,7 @@ assert "lv_gpu_memacc" in Path("iokit/Kernel/arm/TopazRpm.cpp").read_text(), "20
 assert "ce_lp_probe();" in cam, "2019 camera LP vendor missing!"
 assert "sweet_halt_restart" in Path("iokit/Kernel/arm/SweetPlatformExpert.cpp").read_text(), "2025 halt/restart missing!"
 assert "ISPIF_CMD(8, 1);" in cam and "tk_sum += " in isp, "2026 camera smoothness missing!"
-print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2026 (dual boot)")
+fbsrc = Path("iokit/Kernel/arm/SweetFramebuffer.cpp").read_text()
+assert "lv_upscale_on()))) {" in fbsrc and "lv_last_w = scaled" in fbsrc, "2027 MDP upscaling missing!"
+assert "lv_cx_idle_set(true);" in Path("iokit/Kernel/arm/TopazRpm.cpp").read_text(), "2027 CX idle missing!"
+print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2027 (dual boot)")
