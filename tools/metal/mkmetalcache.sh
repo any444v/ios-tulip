@@ -32,9 +32,10 @@ cp "$L/Frameworks/VideoToolbox.framework/default.metallib" "$WORK/VideoToolbox.m
 MPS=U8P3F3V,U8P3F3H,F11V,F11H,D8F18V,D8F18H,D2F10H,D2F10V,F9H,F9V,U16P3F3H,U16P3F3V
 # The camera's still noise reduction (NRF), which a flash photo goes through: without its draws the photo stays
 # zeros, an all-green HEIC. Its library is inside the dyld shared cache; the fragment functions pass their textures
-# to internal functions and fill local arrays in loops, which Iridium takes only once inlined and unrolled.
-# pyramid_downsample (imageblocks) is not translated yet: its dispatch is skipped, the photo is less denoised.
-NRF=RemixDenoise_vert,RemixLuma_frag,DenoiseChroma_frag,DenoiseLumaAlpha_frag,DenoiseRemixLumaChroma_frag,DenoiseLumaDenoiseRemixChroma_frag
+# to internal functions and fill local arrays in loops, which Iridium takes only once inlined and unrolled;
+# pyramid_downsample, the kernel that makes the levels, gathers with pixel coordinates (made normalized there too)
+# from ushort textures (indium-tulip.patch).
+NRF=RemixDenoise_vert,RemixLuma_frag,DenoiseChroma_frag,DenoiseLumaAlpha_frag,DenoiseRemixLumaChroma_frag,DenoiseLumaDenoiseRemixChroma_frag,pyramid_downsample
 python3 -I "$(dirname "$0")/dscmetallib.py" "$ROOT/System/Library/Caches/com.apple.dyld" DenoiseChroma_frag "$WORK/NRF-dsc.metallib"
 python3 -I "$(dirname "$0")/airinline.py" "$WORK/NRF-dsc.metallib" "$WORK/NRF.metallib" "${NRF#RemixDenoise_vert,}"
 

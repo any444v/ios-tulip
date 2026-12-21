@@ -8,6 +8,11 @@ place, after which the struct values and the local copies go away (sroa, early-c
 array (NRF's 5x5 neighbourhoods, half[25]) are unrolled whole, so that the array becomes plain values: Iridium
 cannot index a local array ("getelementptr steps past a local or constant object").
 
+Embedded samplers with pixel coordinates (coord::pixel; pyramid_downsample gathers through one) become normalized
+ones: each sample or gather through them divides its coordinates by the texture's level-0 size first. Vulkan has no
+gather or ConstOffset on unnormalized coordinates, and lvlower.c's tg4_nudge moves a gather by 1/64 of a texel in
+normalized coordinates.
+
 usage: airinline.py IN.metallib OUT.metallib fn1,fn2,...   (needs llvm-dis, opt, llvm-as of Iridium's LLVM)
 """
 import os
@@ -18,8 +23,49 @@ import subprocess
 import sys
 import tempfile
 
+SAMPLER = re.compile(r"(?m)^(@[\w.$]+) = internal addrspace\(2\) constant i64 (-?\d+)")
+TEXCALL = re.compile(r"(@air\.(?:gather|sample)_texture_2d[\w.]*\(ptr addrspace\(1\) [^%,]*(%[\w.]+), "
+                     r"ptr addrspace\(2\) [^@,]*(@[\w.$]+), <2 x float> )(%[\w.]+)")
+
 PASSES = ("always-inline,function(sroa<preserve-cfg>,early-cse,simplifycfg,loop-mssa(licm),loop(loop-rotate),"
           "loop-unroll<O3;full-unroll-max=128>,sroa<preserve-cfg>,early-cse,loop(loop-rotate),loop-unroll<O3;full-unroll-max=128>,sroa<preserve-cfg>,early-cse,simplifycfg,dce),globaldce")
+
+
+def pixel_samplers(ir):
+    """coord::pixel embedded samplers -> normalized ones, coordinates divided by the level-0 size"""
+    pixel = set()
+    def flip(m):
+        v = int(m.group(2)) & (2 ** 64 - 1)
+        if not v >> 15 & 1:
+            return m.group(0)
+        pixel.add(m.group(1))
+        v &= ~(1 << 15)
+        return "%s = internal addrspace(2) constant i64 %d" % (m.group(1), v - (1 << 64) if v >> 63 else v)
+    ir = SAMPLER.sub(flip, ir)
+    if not pixel:
+        return ir, 0
+    out, n = [], 0
+    for line in ir.split("\n"):
+        m = TEXCALL.search(line)
+        if m and m.group(3) in pixel:
+            k, tex, coord = "%%lvpx%d" % n, m.group(2), m.group(4)
+            out += ["  %s.w = call i32 @air.get_width_texture_2d(ptr addrspace(1) %s, i32 0)" % (k, tex),
+                    "  %s.h = call i32 @air.get_height_texture_2d(ptr addrspace(1) %s, i32 0)" % (k, tex),
+                    "  %s.wf = uitofp i32 %s.w to float" % (k, k),
+                    "  %s.hf = uitofp i32 %s.h to float" % (k, k),
+                    "  %s.s0 = insertelement <2 x float> poison, float %s.wf, i32 0" % (k, k),
+                    "  %s.s = insertelement <2 x float> %s.s0, float %s.hf, i32 1" % (k, k, k),
+                    "  %s.c = fdiv <2 x float> %s, %s.s" % (k, coord, k)]
+            line = line[:m.start(4)] + k + ".c" + line[m.end(4):]
+            n += 1
+        elif m is None and "_texture_2d" in line and any(s in line for s in pixel):
+            raise SystemExit("a texture call through a pixel sampler that airinline.py cannot take: " + line.strip())
+        out.append(line)
+    ir = "\n".join(out)
+    for q in ("width", "height"):
+        if "declare i32 @air.get_%s_texture_2d(" % q not in ir:
+            ir += "\ndeclare i32 @air.get_%s_texture_2d(ptr addrspace(1), i32) nounwind memory(none)\n" % q
+    return ir, n
 
 
 def rewrite(bc):
@@ -44,6 +90,9 @@ def rewrite(bc):
             ir = re.sub(r"(?m)^(attributes #%s = \{)([^}]*)\}" % a,
                         lambda m: m.group(1) + " alwaysinline" + m.group(2).replace("noinline", "").replace("optnone", "") + "}",
                         ir)
+        ir, npx = pixel_samplers(ir)
+        if npx:
+            print(f"  {npx} texture calls through pixel samplers normalized")
         open(p("mid.ll"), "w").write(ir)
         subprocess.run(["opt", "-unroll-threshold=200000", "-unroll-full-max-count=64", "-passes=" + PASSES, p("mid.ll"), "-S", "-o", p("out.ll")], check=True)
         ir = open(p("out.ll")).read()

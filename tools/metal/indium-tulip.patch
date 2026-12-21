@@ -1,15 +1,7 @@
-From 6caf488d048a602b30ccb1f4419e6d8a5506bf7d Mon Sep 17 00:00:00 2001
-From: local <local@localhost>
-Date: Sat, 19 Dec 2026 12:09:39 +0500
-Subject: [PATCH] tulip: function filter, skip failed functions, ushort
- instance_id, half function constants, llvm.fmuladd/fma
-
----
- include/iridium/iridium.hpp     |  2 +-
- private-include/iridium/air.hpp |  9 +++++-
- src/iridium/air.cpp             | 52 +++++++++++++++++++++++++++++----
- src/iridium/iridium.cpp         | 46 ++++++++++++++++++++++++++++-
- 4 files changed, 101 insertions(+), 8 deletions(-)
+tulip changes to darlinghq/indium debec446 (apply with: git apply or patch -p1):
+- function filter (IRIDIUM_ONLY), skip failed functions (IRIDIUM_SKIP_FAILED), ushort instance_id,
+  half function constants, llvm.fmuladd/fma
+- short and ushort textures: 32-bit integer images, texels converted to 16 bits (NRF pyramid_downsample)
 
 diff --git a/include/iridium/iridium.hpp b/include/iridium/iridium.hpp
 index bf8bf76..6b22718 100644
@@ -52,10 +44,30 @@ index 8e9b487..502a457 100644
  			const Function* getFunction(const std::string& name) const;
  
 diff --git a/src/iridium/air.cpp b/src/iridium/air.cpp
-index 6d42e28..60a62b1 100644
+index 6d42e28..4de12db 100644
 --- a/src/iridium/air.cpp
 +++ b/src/iridium/air.cpp
-@@ -4095,6 +4095,11 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
+@@ -2917,7 +2917,18 @@ static Iridium::SPIRV::ResultID convertTexel(Iridium::SPIRV::Builder& builder, I
+ 	}
+ 	auto target = *builder.reverseLookupType(toType);
+ 	auto component = *builder.reverseLookupType(target.backingType == Type::BackingType::Vector ? target.targetType : toType);
+-	return component.backingType == Type::BackingType::FloatingPoint ? builder.encodeFConvert(toType, value) : builder.encodeBitcast(toType, value);
++	if (component.backingType == Type::BackingType::FloatingPoint) {
++		return builder.encodeFConvert(toType, value);
++	}
++	// tulip: 16-bit integer texels are accessed as 32-bit ones: a width change is a conversion (truncation when
++	// read, an extension by the shader's own signedness when written), a sign change alone a bitcast
++	auto source = *builder.reverseLookupType(fromType);
++	auto sourceComponent = *builder.reverseLookupType(source.backingType == Type::BackingType::Vector ? source.targetType : fromType);
++	if (sourceComponent.scalarWidth != component.scalarWidth) {
++		bool sign = component.scalarWidth > sourceComponent.scalarWidth ? sourceComponent.integerIsSigned : component.integerIsSigned;
++		return builder.encodeArithUnop(sign ? Opcode::SConvert : Opcode::UConvert, toType, value);
++	}
++	return builder.encodeBitcast(toType, value);
+ }
+ 
+ // llvm.fshl(a, b, n) and llvm.fshr(a, b, n): concatenate a and b (a holding the upper bits), shift left or right by
+@@ -4095,6 +4106,11 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
  			} else if (typeName == "float") {
  				info.type = FunctionConstantInfo::Type::Float;
  				value = builder.declareConstantScalar<float>(0, info.specializationID);
@@ -67,7 +79,7 @@ index 6d42e28..60a62b1 100644
  			} else {
  				throw ImpossibleResultID("unsupported function constant type " + std::string(typeName));
  			}
-@@ -4263,9 +4268,19 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
+@@ -4263,9 +4279,19 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
  			builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Builtin, { static_cast<uint32_t>(SPIRV::BuiltinID::InstanceIndex) } });
  			builder.referenceGlobalVariable(var);
  			auto load = builder.encodeLoad(intType, var);
@@ -90,7 +102,19 @@ index 6d42e28..60a62b1 100644
  		} else if (kind == "air.front_facing") {
  			auto boolType = builder.declareType(SPIRV::Type(SPIRV::Type::BooleanTag {}));
  			auto boolPtrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Input, boolType, 8));
-@@ -5638,6 +5653,12 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
+@@ -4568,6 +4594,11 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
+ 			} else if (sampleTypeName == "int" || sampleTypeName == "uint") {
+ 				fakeSampleType = builder.declareType(SPIRV::Type(SPIRV::Type::IntegerTag {}, 32, sampleTypeName == "int"));
+ 				realSampleType = fakeSampleType;
++			} else if (sampleTypeName == "short" || sampleTypeName == "ushort") {
++				// tulip: as for half, Vulkan has no 16-bit sampled type: the image is a 32-bit integer one and its
++				// texels are converted to the 16 bits the shader uses (convertTexel), NRF's pyramid_downsample
++				fakeSampleType = builder.declareType(SPIRV::Type(SPIRV::Type::IntegerTag {}, 32, sampleTypeName == "short"));
++				realSampleType = builder.declareType(SPIRV::Type(SPIRV::Type::IntegerTag {}, 16, sampleTypeName == "short"));
+ 			} else {
+ 				throw ImpossibleResultID("unsupported texture sample type " + std::string(sampleTypeName));
+ 			}
+@@ -5638,6 +5669,12 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
  						auto operand2 = DynamicLLVM::LLVMGetOperand(inst, 1);
  
  						resID = builder.encodeFMax(type, llvmValueToResultID(builder, operand1), llvmValueToResultID(builder, operand2));
@@ -103,7 +127,7 @@ index 6d42e28..60a62b1 100644
  					} else if (translateAirIntrinsic(builder, inst, name, type, resID)) {
  						// handled
  					} else if (translateOverflowIntrinsic(builder, inst, name, type, resID)) {
-@@ -6143,7 +6164,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
+@@ -6143,7 +6180,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
  	builder.endFunction();
  };
  
@@ -112,7 +136,7 @@ index 6d42e28..60a62b1 100644
  	ByteReader reader(data, size);
  
  	// the header has a minimum length of 88 bytes
-@@ -6229,10 +6250,28 @@ Iridium::AIR::Library::Library(const void* data, size_t size) {
+@@ -6229,10 +6266,28 @@ Iridium::AIR::Library::Library(const void* data, size_t size) {
  			}
  		}
  
@@ -142,7 +166,7 @@ index 6d42e28..60a62b1 100644
  const Iridium::AIR::Function* Iridium::AIR::Library::getFunction(const std::string& name) const {
  	auto it = _functions.find(name);
  	if (it == _functions.end()) {
-@@ -6249,6 +6288,9 @@ void Iridium::AIR::Library::buildModule(SPIRV::Builder& builder, OutputInfo& out
+@@ -6249,6 +6304,9 @@ void Iridium::AIR::Library::buildModule(SPIRV::Builder& builder, OutputInfo& out
  	builder.setVersion(1, 5);
  
  	for (auto& [name, func]: _functions) {
@@ -216,6 +240,3 @@ index 1129028..87fe403 100644
  		SPIRV::Builder builder;
  
  		lib.buildModule(builder, outputInfo);
--- 
-2.56.1
-
