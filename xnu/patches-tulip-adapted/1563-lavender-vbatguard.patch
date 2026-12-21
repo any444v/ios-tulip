@@ -1,0 +1,163 @@
+From 4402f20e736480e74ebf9f451889099fd1a8cfd9 Mon Sep 17 00:00:00 2001
+From: lv <lv@localhost>
+Date: Mon, 21 Dec 2026 10:44:00 +0000
+Subject: [PATCH] lavender: the clocks step down while the battery sags
+
+---
+ iokit/Kernel/arm/LavenderMetrics.cpp | 73 +++++++++++++++++++++++++++-
+ iokit/Kernel/arm/TopazRpm.cpp        |  6 ++-
+ 2 files changed, 76 insertions(+), 3 deletions(-)
+
+diff --git a/iokit/Kernel/arm/LavenderMetrics.cpp b/iokit/Kernel/arm/LavenderMetrics.cpp
+index 4a56daf..90fe4a3 100644
+--- a/iokit/Kernel/arm/LavenderMetrics.cpp
++++ b/iokit/Kernel/arm/LavenderMetrics.cpp
+@@ -451,6 +451,7 @@ static volatile uint64_t cd_touch_abs;          /* mach time of the last touch r
+ static volatile uint32_t cd_cur;                /* the L now */
+ static volatile uint32_t gold_cap = GOLD_L_MAX; /* the thermal guard's limit */
+ static volatile uint32_t gold_cap_ios = GOLD_L_MAX;     /* thermalmonitord's limit (mk_thermalact.py) */
++static volatile uint32_t gold_cap_bat = GOLD_L_MAX;     /* the battery guard's limit (mk_vbatguard.py) */
+ static volatile bool cd_running;
+ static uint32_t cd_cam = 91;                    /* lavender (mk_cpucam.py): lv_cpu_cam_l, the L while the camera streams */
+ extern "C" uint32_t lv_cam_streaming(void);     /* bsd/dev/sweet_cam.c */
+@@ -919,7 +920,7 @@ extern "C" void
+ lv_cpu_touch(void)
+ {
+ 	cd_touch_abs = mach_absolute_time();
+-	if (cd_running && cd_cur < cd_max && cd_cur < gold_cap && cd_cur < gold_cap_ios) {
++	if (cd_running && cd_cur < cd_max && cd_cur < gold_cap && cd_cur < gold_cap_ios && cd_cur < gold_cap_bat) {
+ 		IOLockWakeup(cd_lock, &cd_event, true);
+ 	}
+ }
+@@ -1005,6 +1006,9 @@ cpu_dvfs_thread(__unused void *arg, __unused wait_result_t w)
+ 		if (gold_cap_ios < limit) {
+ 			limit = gold_cap_ios;                   /* (mk_thermalact.py) */
+ 		}
++		if (gold_cap_bat < limit) {
++			limit = gold_cap_bat;                   /* (mk_vbatguard.py) */
++		}
+ 		bool touch = cd_touch_abs != 0 && now - cd_touch_abs < touch_abs;
+ 		if (touch) {
+ 			want = limit;
+@@ -1302,6 +1306,70 @@ tsens(unsigned i, bool *valid)
+ 	return ((t & 0x800) ? t - 0x1000 : t) / 10;     /* signed 12 bit, tenths of a degree */
+ }
+ 
++/* ---- the clocks step down while the battery sags (xnu/src/mk_vbatguard.py) ---- */
++
++static uint32_t vbat_lo = 2900, vbat_hi = 3300;
++extern "C" volatile uint32_t lv_gpu_bat;        /* TopazRpm.cpp: 1 = hold 300 MHz */
++
++static void
++vbat_guard(void)
++{
++	static const uint8_t step[] = { 58, 73, 91, 102, 112, 115 };
++	static uint32_t ok_s;
++	uint8_t b[4] = { 0, 0, 0, 0 };
++	int bad = 0;
++
++	if (vbat_lo == 0) {
++		return;
++	}
++	for (unsigned i = 0; i < 4; i++) {
++		bad |= lv_pmic_byte(0, FG_VBATT + i, &b[i]);
++	}
++	if (bad != 0) {
++		return;
++	}
++	int mv = (int)((uint32_t)(uint16_t)(b[0] | (b[1] << 8)) * 12207 / 100000);   /* 122.07 uV a step */
++	int ma = (int)((int64_t)(int16_t)(b[2] | (b[3] << 8)) * 488281 / 1000000);    /* + = out of the battery */
++	uint32_t cap = gold_cap_bat;
++
++	if (mv > 1000 && mv < (int)vbat_lo && ma > 0) {
++		ok_s = 0;
++		if (!lv_gpu_bat) {
++			lv_gpu_bat = 1;
++			IOLog("LV BATTERY: %d mV at %d mA, under %u: GPU held at 300 MHz\n", mv, ma, vbat_lo);
++			return;
++		}
++		for (int i = (int)sizeof(step) - 1; i >= 0; i--) {
++			if (step[i] < cap) {
++				IOLog("LV BATTERY: %d mV at %d mA, under %u: Gold cap L %u -> %u (%u MHz)\n", mv, ma, vbat_lo, cap,
++				    step[i], step[i] * 192 / 10);
++				gold_cap_bat = step[i];
++				break;
++			}
++		}
++	} else if (mv >= (int)vbat_hi && (lv_gpu_bat || cap < GOLD_L_MAX)) {
++		if (++ok_s < 10) {
++			return;
++		}
++		ok_s = 0;
++		if (cap >= GOLD_L_MAX) {
++			lv_gpu_bat = 0;
++			IOLog("LV BATTERY: %d mV, over %u for 10 s: GPU free again\n", mv, vbat_hi);
++			return;
++		}
++		for (unsigned i = 0; i < sizeof(step); i++) {
++			if (step[i] > cap) {
++				IOLog("LV BATTERY: %d mV, over %u for 10 s: Gold cap L %u -> %u (%u MHz)\n", mv, vbat_hi, cap, step[i],
++				    step[i] * 192 / 10);
++				gold_cap_bat = step[i];
++				break;
++			}
++		}
++	} else {
++		ok_s = 0;
++	}
++}
++
+ static void
+ metrics_thread(__unused void *arg, __unused wait_result_t w)
+ {
+@@ -1381,6 +1449,7 @@ metrics_thread(__unused void *arg, __unused wait_result_t w)
+ 		n += snprintf(line + n, sizeof(line) - n, " %d %d %d %d gpu %d max %d", tsens(3, &ok), tsens(4, &ok), tsens(5, &ok),
+ 		    tsens(6, &ok), tsens(8, &ok), max);
+ 		thermal_guard(max);
++		vbat_guard();                           /* (mk_vbatguard.py) */
+ 
+ 		redwood_gpu_watchdog();                 /* lavender: mk_gpuwatchdog.py */
+ 		uint64_t busy = 0;
+@@ -1549,6 +1618,8 @@ lv_metrics_start(void)
+ 	(void)PE_parse_boot_argn("lv_vbif", &vbif_sel, sizeof(vbif_sel));
+ 	(void)PE_parse_boot_argn("lv_vbif_sweep", &vbif_sweep, sizeof(vbif_sweep));
+ 	(void)PE_parse_boot_argn("lv_therm_hi", &therm_hi, sizeof(therm_hi));
++	(void)PE_parse_boot_argn("lv_vbat_lo", &vbat_lo, sizeof(vbat_lo));     /* (mk_vbatguard.py) */
++	(void)PE_parse_boot_argn("lv_vbat_hi", &vbat_hi, sizeof(vbat_hi));
+ 	therm_lo = therm_hi > 10 ? therm_hi - 10 : 0;
+ 	(void)PE_parse_boot_argn("lv_therm_lo", &therm_lo, sizeof(therm_lo));
+ 	if (period_ms == 0) {
+diff --git a/iokit/Kernel/arm/TopazRpm.cpp b/iokit/Kernel/arm/TopazRpm.cpp
+index 2b4916e..f118f49 100644
+--- a/iokit/Kernel/arm/TopazRpm.cpp
++++ b/iokit/Kernel/arm/TopazRpm.cpp
+@@ -1398,6 +1398,8 @@ extern "C" volatile uint32_t lv_gpu_hot;        /* LavenderMetrics thermal guard
+ volatile uint32_t lv_gpu_hot;
+ extern "C" volatile uint32_t lv_gpu_ios_hot;    /* LavenderMetrics (mk_thermalact.py): thermalmonitord's GPU limit */
+ volatile uint32_t lv_gpu_ios_hot;
++extern "C" volatile uint32_t lv_gpu_bat;        /* LavenderMetrics (mk_vbatguard.py): the battery sags, hold 300 */
++volatile uint32_t lv_gpu_bat;
+ 
+ /* ---- lavender (mk_gpurail.py) ---- */
+ extern "C" int lv_pmic_byte(int write, unsigned addr, uint8_t *val);    /* bsd/dev/sweet_usb.c */
+@@ -1536,7 +1538,7 @@ lv_gpu_dvfs_loop(void)
+ 					wake_hi = 1;
+ 					(void)PE_parse_boot_argn("lv_gpu_wake_hi", &wake_hi, sizeof(wake_hi));
+ 				}
+-				if (wake_hi && !high && !lv_gpu_hot && !lv_gpu_ios_hot) {
++				if (wake_hi && !high && !lv_gpu_hot && !lv_gpu_ios_hot && !lv_gpu_bat) {
+ 					/* lavender (mk_blankswap.py): the wake's first frames at the high clock; the governor goes on from there */
+ 					lv_gpu_clock(true);
+ 					high = true;
+@@ -1574,7 +1576,7 @@ lv_gpu_dvfs_loop(void)
+ 		if (t0 != 0 && busy >= was && ns != 0) {
+ 			uint64_t share = (busy - was) * 100000 / ((uint64_t)lv_gpu_now_mhz * ns);
+ 			bool want = high;
+-			if (lv_gpu_hot || lv_gpu_ios_hot || scr_off) {
++			if (lv_gpu_hot || lv_gpu_ios_hot || lv_gpu_bat || scr_off) {
+ 				want = false;
+ 			} else if (!high && share > up) {
+ 				want = true;
+-- 
+2.53.0
+
