@@ -766,6 +766,7 @@ lv_diag_bpp(MTLPixelFormat f)
 {
 	switch (f) {
 	case MTLPixelFormatR8Unorm: return 1;
+	case MTLPixelFormatRG8Unorm: return 2 | 0x100;      /* (0x100: two channels of 8 bits) */
 	case MTLPixelFormatR16Float: return 2;
 	case MTLPixelFormatRG16Float: return 4;
 	default: return 0;
@@ -810,7 +811,10 @@ lv_diag_check(id enc, const struct lvmtl_api *g)
 			continue;
 		}
 		left--;
-		const unsigned bpp = lv_diag_bpp(t.pixelFormat);
+		const unsigned bppk = (lv_bootarg("lv_fusdiag", 0) > 0 || t.pixelFormat != MTLPixelFormatRG8Unorm) ?
+		    lv_diag_bpp(t.pixelFormat) : 0;
+		const unsigned bpp = bppk & 0xff;
+		const bool u8 = bpp == 1 || (bppk & 0x100);
 		if (bpp != 0) {
 			uint8_t *fp = realloc(px, w * h * bpp);
 			if (fp == NULL) {
@@ -819,11 +823,11 @@ lv_diag_check(id enc, const struct lvmtl_api *g)
 			}
 			px = fp;
 			g->texture_download(r, 0, 0, 0, 0, (unsigned)w, (unsigned)h, px, w * bpp);
-			const unsigned nc = bpp == 1 ? 1 : bpp / 2;
+			const unsigned nc = u8 ? bpp : bpp / 2;
 			double sum[2] = { 0, 0 }, lo[2] = { 1e9, 1e9 }, hi[2] = { -1e9, -1e9 };
 			for (size_t i = 0; i < w * h; i++) {
 				for (unsigned c = 0; c < nc; c++) {
-					double v = bpp == 1 ? px[i] / 255.0 : (double)((const __fp16 *)px)[i * nc + c];
+					double v = u8 ? px[i * nc + c] / 255.0 : (double)((const __fp16 *)px)[i * nc + c];
 					sum[c] += v;
 					lo[c] = v < lo[c] ? v : lo[c];
 					hi[c] = v > hi[c] ? v : hi[c];
@@ -2143,6 +2147,10 @@ lv_tt_texture(LVComputePipeline *p, id<MTLTexture> t, NSUInteger i)
 	}
 	if (_pipe != nil && [_pipe->_name hasPrefix:@"pyramid"]) {
 		lv_diag_note(self, _tex[4], @"pyramid_downsample tex 4");
+		if (lv_bootarg("lv_fusdiag", 0) > 0) {
+			lv_diag_note(self, _tex[0], @"pyramid_downsample tex 0");
+			lv_diag_note(self, _tex[3], @"pyramid_downsample tex 3");
+		}
 	}
 	[self lv_record:g block:t];
 }
