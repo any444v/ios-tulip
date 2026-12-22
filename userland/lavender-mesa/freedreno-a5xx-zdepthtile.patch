@@ -1,81 +1,140 @@
---- a/src/gallium/drivers/freedreno/a5xx/fd5_blitter.c
-+++ b/src/gallium/drivers/freedreno/a5xx/fd5_blitter.c
-@@ -412,12 +412,64 @@
-    }
+tulip: depth lies in tiles, and copies go through the 3D engine.
+
+1. The depth unit of the a5xx draws depth and stencil in tiles when it draws straight to memory; our textures of
+them were called linear, so whatever read or copied them got tiles for rows (Maps' depth, lvtex "depth ...").
+FD_A5XX_DEPTH_TILE=0: as before.
+
+2. The 2D engine of our Adreno 509 leaves the destination as it was: every copy that came to it was lost. Few did,
+as it takes no UBWC and the rest of our textures are linear and written by the processor while the GPU does not use
+them: the glyph atlas of Maps (RG8, no labels on the map), the text of the widgets, the uploads into a texture that
+has just gone from UBWC to linear. Copies of a texture's bits go through the 3D engine in an integer format instead.
+FD_A5XX_2D=1: the 2D engine all the same (the default on other chips).
+
+diff --color -ruN a/src/gallium/drivers/freedreno/a5xx/fd5_blitter.c b/src/gallium/drivers/freedreno/a5xx/fd5_blitter.c
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_blitter.c	2026-12-22 20:05:42.814064592 +0500
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_blitter.c	2026-12-22 20:05:54.079930214 +0500
+@@ -465,6 +465,95 @@
+    return true;
  }
  
-+/* tulip (freedreno-a5xx-zdepthtile.patch): depth and stencil, texel for texel, as the colours of their size. The 3D
-+ * engine cannot fill a linear staging copy of them (it always draws them in tiles).
++/* tulip (freedreno-a5xx-zdepthtile.patch): the integer format that carries a texel's bits: a copy through the 3D
++ * engine must not turn a NaN into another, flush a denormal or clamp a depth. (R8G8 keeps its two channels, its tiles
++ * are not those of R16.)
 + */
 +static enum pipe_format
-+zs_as_colour(enum pipe_format format)
++raw_format(enum pipe_format format)
 +{
-+   switch (format) {
-+   case PIPE_FORMAT_Z32_FLOAT:
-+   case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT:
-+      return PIPE_FORMAT_R32_FLOAT;
-+   case PIPE_FORMAT_Z16_UNORM:
-+      return PIPE_FORMAT_R16_UNORM;
-+   case PIPE_FORMAT_S8_UINT:
++   const struct util_format_description *d = util_format_description(format);
++
++   if (format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT)
++      return PIPE_FORMAT_R32_UINT;     /* (the stencil has a resource of its own) */
++   if (d->block.width != 1 || d->block.height != 1)
++      return PIPE_FORMAT_NONE;
++   switch (d->block.bits) {
++   case 8:
 +      return PIPE_FORMAT_R8_UINT;
-+   case PIPE_FORMAT_Z24X8_UNORM:
-+   case PIPE_FORMAT_Z24_UNORM_S8_UINT:
-+      return PIPE_FORMAT_R8G8B8A8_UINT;
++   case 16:
++      return d->nr_channels == 2 && d->channel[0].size == 8 ? PIPE_FORMAT_R8G8_UINT : PIPE_FORMAT_R16_UINT;
++   case 32:
++      return PIPE_FORMAT_R32_UINT;
++   case 64:
++      return PIPE_FORMAT_R32G32_UINT;
++   case 128:
++      return PIPE_FORMAT_R32G32B32A32_UINT;
 +   default:
 +      return PIPE_FORMAT_NONE;
 +   }
 +}
 +
++/* a copy texel for texel by the 3D engine, bit for bit; false: something else than that */
 +static bool
-+blit_zs(struct fd_context *ctx, const struct pipe_blit_info *info) assert_dt
++copy_raw(struct fd_context *ctx, const struct pipe_blit_info *info) assert_dt
 +{
-+   const enum pipe_format colour = zs_as_colour(info->src.format);
-+   if (colour == PIPE_FORMAT_NONE || info->src.format != info->dst.format ||
-+       info->src.resource->format != info->src.format || info->dst.resource->format != info->dst.format ||
-+       info->mask != util_format_get_mask(info->src.format))
++   struct pipe_resource *src = info->src.resource, *dst = info->dst.resource;
++   const enum pipe_format format = info->src.format, raw = raw_format(format);
++
++   if (raw == PIPE_FORMAT_NONE || format != info->dst.format || src->format != format || dst->format != format ||
++       info->mask != util_format_get_mask(format) || src->target == PIPE_BUFFER || dst->target == PIPE_BUFFER ||
++       src->nr_samples > 1 || dst->nr_samples > 1)
 +      return false;
++   if (info->src.box.width != info->dst.box.width || info->src.box.height != info->dst.box.height ||
++       info->src.box.depth != info->dst.box.depth || info->src.box.width <= 0 || info->src.box.height <= 0)
++      return false;
++   if (info->scissor_enable || info->swizzle_enable || info->window_rectangle_include || info->render_condition_enable ||
++       info->alpha_blend)
++      return false;
++   /* (compressed ones: as they are, their flags go by the format) */
++   if (fd_resource(src)->layout.ubwc || fd_resource(dst)->layout.ubwc)
++      return false;
++   /* in tiles the hardware knows no component order but one */
++   if (fd5_pipe2swap(format) != WZYX && !fd_resource_tile_mode(src, info->src.level) !=
++                                           !fd_resource_tile_mode(dst, info->dst.level))
++      return false;
++
 +   struct pipe_blit_info b = *info;
-+   b.src.format = b.dst.format = colour;
-+   b.mask = util_format_get_mask(colour);
-+   if (!can_do_blit(&b))
++   b.src.format = b.dst.format = raw;
++   b.mask = util_format_get_mask(raw);
++   b.filter = PIPE_TEX_FILTER_NEAREST;
++   if (!util_blitter_is_blit_supported(ctx->blitter, &b))
 +      return false;
-+   struct fd_resource *ss = fd_resource(info->src.resource)->stencil, *ds = fd_resource(info->dst.resource)->stencil;
-+   if (!fd5_blitter_blit(ctx, &b))
++
++   struct fd_resource *ss = fd_resource(src)->stencil, *ds = fd_resource(dst)->stencil;
++   if (!fd_blitter_blit(ctx, &b))
 +      return false;
-+   /* the stencil of its own of Z32_S8; a staging copy stands for one of the two only (u_transfer_helper maps them apart) */
-+   if (ss && ds && info->src.resource->usage != PIPE_USAGE_STAGING && info->dst.resource->usage != PIPE_USAGE_STAGING) {
++   /* a staging copy stands for one of the two only (u_transfer_helper maps depth and stencil apart) */
++   if (ss && ds && src->usage != PIPE_USAGE_STAGING && dst->usage != PIPE_USAGE_STAGING) {
 +      b.src.resource = &ss->b.b;
 +      b.dst.resource = &ds->b.b;
 +      b.src.format = b.dst.format = PIPE_FORMAT_R8_UINT;
-+      b.mask = util_format_get_mask(b.src.format);
-+      return fd5_blitter_blit(ctx, &b);
++      return fd_blitter_blit(ctx, &b);
 +   }
 +   return true;
 +}
 +
- bool
- fd5_blitter_blit(struct fd_context *ctx,
-                  const struct pipe_blit_info *info) assert_dt
- {
-    struct fd_batch *batch;
- 
-+   if (fd5_depth_tiled && util_format_is_depth_or_stencil(info->src.format))
-+      return blit_zs(ctx, info);
++/* The 2D engine of our Adreno 509 leaves the destination as it was (tools/metal/ab/lvtex, 2026-12-22: every copy lost;
++ * why is not known). Most copies never came to it, as it takes no UBWC. FD_A5XX_2D=1: used all the same.
++ */
++bool
++fd5_blit(struct fd_context *ctx, const struct pipe_blit_info *info) assert_dt
++{
++   static int use_2d = -1;
 +
-    if (!can_do_blit(info)) {
-       return false;
-    }
---- a/src/gallium/drivers/freedreno/a5xx/fd5_blitter.h
-+++ b/src/gallium/drivers/freedreno/a5xx/fd5_blitter.h
-@@ -16,5 +16,6 @@
++   if (use_2d < 0)
++      use_2d = debug_get_bool_option("FD_A5XX_2D", ctx->screen->gpu_id != 509);
++   if (use_2d && !util_format_is_depth_or_stencil(info->src.format) && fd5_blitter_blit(ctx, info))
++      return true;
++   return copy_raw(ctx, info);
++}
++
+ unsigned
+ fd5_tile_mode(const struct pipe_resource *tmpl)
+ {
+diff --color -ruN a/src/gallium/drivers/freedreno/a5xx/fd5_blitter.h b/src/gallium/drivers/freedreno/a5xx/fd5_blitter.h
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_blitter.h	2026-12-22 20:05:42.814755403 +0500
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_blitter.h	2026-12-22 20:05:42.824986364 +0500
+@@ -15,6 +15,7 @@
+ 
  bool fd5_blitter_blit(struct fd_context *ctx,
                        const struct pipe_blit_info *info);
++bool fd5_blit(struct fd_context *ctx, const struct pipe_blit_info *info);
  unsigned fd5_tile_mode(const struct pipe_resource *tmpl);
-+extern bool fd5_depth_tiled;
  
  #endif /* FD5_BLIT_H_ */
---- a/src/gallium/drivers/freedreno/a5xx/fd5_resource.c
-+++ b/src/gallium/drivers/freedreno/a5xx/fd5_resource.c
+diff --color -ruN a/src/gallium/drivers/freedreno/a5xx/fd5_context.c b/src/gallium/drivers/freedreno/a5xx/fd5_context.c
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_context.c	2026-12-22 20:05:42.816196003 +0500
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_context.c	2026-12-22 20:05:42.825017852 +0500
+@@ -101,7 +101,7 @@
+    fd5_emit_init(pctx);
+ 
+    if (!FD_DBG(NOBLIT))
+-      fd5_ctx->base.blit = fd5_blitter_blit;
++      fd5_ctx->base.blit = fd5_blit;      /* tulip (freedreno-a5xx-zdepthtile.patch) */
+ 
+    pctx = fd_context_init(&fd5_ctx->base, pscreen, priv, flags);
+    if (!pctx)
+diff --color -ruN a/src/gallium/drivers/freedreno/a5xx/fd5_resource.c b/src/gallium/drivers/freedreno/a5xx/fd5_resource.c
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_resource.c	2026-12-22 20:05:42.815483343 +0500
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_resource.c	2026-12-22 20:05:42.824716795 +0500
 @@ -44,6 +44,12 @@
   */
  static bool fd5_ubwc_swap; /* FD_A5XX_UBWC_SWAP (default 1): also BGRA8 & co. (see below) */
@@ -84,7 +143,7 @@
 + * register: drawing straight to memory (BYPASS) it lays depth and stencil out in tiles of 4096 bytes, whatever we
 + * call them. Called linear, whatever read them as a texture or copied them got tiles for rows.
 + */
-+bool fd5_depth_tiled;
++static bool fd5_depth_tiled;
 +
  /* the format class the captures show: RB5_R8G8B8A8_UNORM / TFMT5_8_8_8_8_UNORM
   * (UNORM and sRGB, any component order) - also what a view of a UBWC resource
@@ -111,3 +170,19 @@
     /* default on: runs ub3 (3 boots) home 24.4 -> 30.5 fps, fast home 35.3 -> 41.7,
      * Settings 55 -> 60, late frames 1.6-2.2 % -> 0.2-0.4 %; FD_A5XX_UBWC=0: off
      */
+diff --color -ruN a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
+--- a/src/gallium/drivers/freedreno/freedreno_resource.c	2026-12-22 20:05:42.813397791 +0500
++++ b/src/gallium/drivers/freedreno/freedreno_resource.c	2026-12-22 20:05:42.824933316 +0500
+@@ -1427,8 +1427,10 @@
+       return UBWC;
+ 
+    /* lavender: without FD_MESA_DEBUG=ttile, a5xx tiles only what it compresses */
+-   if (screen->a5xx_ubwc_ok && !FD_DBG(TTILE))
+-      return LINEAR;
++   if (screen->a5xx_ubwc_ok && !FD_DBG(TTILE)) {
++      /* tulip (freedreno-a5xx-zdepthtile.patch): and depth, which the hardware lays out in tiles anyway */
++      return util_format_is_depth_or_stencil(tmpl->format) ? TILED : LINEAR;
++   }
+ 
+    if (can_implicit ||
+        drm_find_modifier(DRM_FORMAT_MOD_QCOM_TILED3, modifiers, count))

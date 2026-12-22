@@ -17,6 +17,9 @@ on:
       mesa_lto:
         description: full = the build for the phone, thin = a quick test build of a Mesa change
         default: full
+      runner:
+        description: the machine (macos-15-intel, macos-15, macos-14)
+        default: macos-15-intel
   push:
     branches: [main]
     paths:
@@ -24,7 +27,7 @@ on:
       - ".github/workflows/userland-lavender.yml"
 
 concurrency:
-  group: userland-${{ github.ref }}-${{ inputs.mesa_lto || 'full' }}
+  group: userland-${{ github.ref }}-${{ inputs.mesa_lto || 'full' }}-${{ inputs.runner || 'macos-15-intel' }}
   cancel-in-progress: true
 
 env:
@@ -34,8 +37,8 @@ env:
 
 jobs:
   build:
-    # macos-15 (arm64) jobs were often not picked up; the Intel image works
-    runs-on: macos-15-intel
+    # macos-15 (arm64) jobs were often not picked up; the Intel image works (2026-12-22: neither was, for hours)
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4

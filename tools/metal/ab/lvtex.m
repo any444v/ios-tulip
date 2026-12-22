@@ -124,6 +124,61 @@ atlas(const char *name, MTLPixelFormat f, NSUInteger bpp, bool each)
 	result(name, wrong, (unsigned)cells, first);
 }
 
+/* the atlas' steps one by one. how: 0 cells from a buffer, 1 the same from a buffer for each, 2 the whole from a buffer, then a
+ * copy of the texture, 3 then cell by cell from texture to texture, 4 a copy into a higher texture */
+static void
+step(const char *name, int how, NSUInteger h, NSUInteger cell)
+{
+	if (!wanted(name)) {
+		return;
+	}
+	const NSUInteger w = 256, bpp = 4, per = w / cell, n = per * (h / cell);
+	id<MTLTexture> t = tex(MTLPixelFormatRGBA8Unorm, w, h, 1, MTLTextureType2D);
+	id<MTLBuffer> src = [dev newBufferWithLength:w * h * bpp options:MTLResourceStorageModeShared];
+	uint8_t *s = src.contents;
+	for (NSUInteger y = 0; y < h; y++) {
+		for (NSUInteger x = 0; x < w * bpp; x++) {
+			s[y * w * bpp + x] = (uint8_t)(1 + (y / cell * per + x / bpp / cell) % 251);
+		}
+	}
+	id<MTLCommandBuffer> cb = [q commandBuffer];
+	id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+	for (NSUInteger c = 0; c < (how < 2 ? n : 1); c++) {
+		const NSUInteger x = c % per * cell, y = c / per * cell, off = (y * w + x) * bpp;
+		id<MTLBuffer> from = how == 1 ? [dev newBufferWithBytes:s + off length:w * cell * bpp - x * bpp options:MTLResourceStorageModeShared] : src;
+		[e copyFromBuffer:from sourceOffset:how == 1 ? 0 : off sourceBytesPerRow:w * bpp sourceBytesPerImage:w * h * bpp
+		    sourceSize:how < 2 ? MTLSizeMake(cell, cell, 1) : MTLSizeMake(w, h, 1) toTexture:t destinationSlice:0 destinationLevel:0
+		    destinationOrigin:MTLOriginMake(x, y, 0)];
+	}
+	if (how >= 2) {
+		id<MTLTexture> to = tex(MTLPixelFormatRGBA8Unorm, w, how == 4 ? h * 2 : h, 1, MTLTextureType2D);
+		for (NSUInteger c = 0; c < (how == 3 ? n : 1); c++) {
+			const MTLOrigin o = MTLOriginMake(c % per * cell, c / per * cell, 0);
+			[e copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:o sourceSize:how == 3 ? MTLSizeMake(cell, cell, 1) :
+			    MTLSizeMake(w, h, 1) toTexture:to destinationSlice:0 destinationLevel:0 destinationOrigin:o];
+		}
+		t = to;
+	}
+	[e endEncoding];
+	[cb commit];
+	NSData *got = bytes(t, 0, bpp);
+	const uint8_t *g = got.bytes;
+	unsigned wrong = 0;
+	NSString *first = nil;
+	for (NSUInteger c = 0; c < n; c++) {
+		bool same = true;
+		for (NSUInteger y = 0; y < cell; y++) {
+			const NSUInteger at = ((c / per * cell + y) * w + c % per * cell) * bpp;
+			same &= memcmp(g + at, s + at, cell * bpp) == 0;
+		}
+		if (!same && wrong++ == 0) {
+			first = [NSString stringWithFormat:@"cell %lu (%lu across) has %u, not %u", (unsigned long)c, (unsigned long)per,
+			    g[(c / per * cell * w + c % per * cell) * bpp], (unsigned)(1 + c % 251)];
+		}
+	}
+	result(name, wrong, (unsigned)n, first);
+}
+
 static void
 mips(const char *name, MTLPixelFormat f, NSUInteger bpp)
 {
@@ -328,7 +383,7 @@ sides(void)
 
 /* a slope of depth over the whole picture on a cleared one, then read back both ways: by a shader and by a copy */
 static void
-depth(const char *name, MTLPixelFormat f, NSUInteger w, NSUInteger h, bool clear)
+depth(const char *name, MTLPixelFormat f, NSUInteger w, NSUInteger h, int how)    /* 0 cleared, 1 by x, 2 by y */
 {
 	id<MTLRenderPipelineState> p, r;
 	if (!wanted(name) || (p = pipeline(@"side_v", @"none_f", MTLPixelFormatInvalid, f)) == nil ||
@@ -339,13 +394,13 @@ depth(const char *name, MTLPixelFormat f, NSUInteger w, NSUInteger h, bool clear
 	MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
 	dd.depthCompareFunction = MTLCompareFunctionAlways;
 	dd.depthWriteEnabled = YES;
-	const float slope[12] = { -1, -1, 0, 1, 3, -1, 1, 1, -1, 3, 0, 1 }, flat[12] = { -1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1 };
+	const float byx[12] = { -1, -1, 0, 1, 3, -1, 1, 1, -1, 3, 0, 1 }, byy[12] = { -1, -1, 0.5, 1, 3, -1, 0.5, 1, -1, 3, -0.5, 1 }, flat[12] = { -1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1 };
 	id<MTLCommandBuffer> cb = [q commandBuffer];
 	id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(nil, z, 0.25)];
-	if (!clear) {
+	if (how != 0) {
 		[e setRenderPipelineState:p];
 		[e setDepthStencilState:[dev newDepthStencilStateWithDescriptor:dd]];
-		[e setVertexBytes:slope length:sizeof(slope) atIndex:0];
+		[e setVertexBytes:how == 1 ? byx : byy length:sizeof(byx) atIndex:0];
 		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 	}
 	[e endEncoding];
@@ -357,9 +412,9 @@ depth(const char *name, MTLPixelFormat f, NSUInteger w, NSUInteger h, bool clear
 	[e endEncoding];
 	[cb commit];
 	NSData *got = bytes(t, 0, 16);
-	const float wf = (float)w;
+	const float wf = (float)w, hf = (float)h;
 	void (^want)(NSUInteger, float *) = ^(NSUInteger i, float *v) {
-		v[0] = clear ? 0.25f : ((float)(i % w) + 0.5f) / wf / 2;
+		v[0] = how == 0 ? 0.25f : how == 1 ? ((float)(i % w) + 0.5f) / wf / 2 : ((float)(i / w) + 0.5f) / hf / 2;
 		v[1] = v[2] = 0;
 		v[3] = 1;
 	};
@@ -405,6 +460,12 @@ main(int argc, char **argv)
 		many();
 		cube();
 		sides();
+		step("copies: 16x16 from one buffer", 0, 208, 16);
+		step("copies: 64x64 from one buffer", 0, 256, 64);
+		step("copies: 16x16, a buffer for each", 1, 208, 16);
+		step("copies: a texture whole", 2, 208, 16);
+		step("copies: a texture in 16x16 pieces", 3, 208, 16);
+		step("copies: a texture into a higher one", 4, 208, 16);
 		atlas("atlas RG8, a command buffer a round", MTLPixelFormatRG8Unorm, 2, false);
 		atlas("atlas RG8, many command buffers", MTLPixelFormatRG8Unorm, 2, true);
 		atlas("atlas R8, a command buffer a round", MTLPixelFormatR8Unorm, 1, false);
@@ -413,11 +474,13 @@ main(int argc, char **argv)
 		mips("mip levels R8", MTLPixelFormatR8Unorm, 1);
 		mips("mip levels RG8", MTLPixelFormatRG8Unorm, 2);
 		mips("mip levels RGBA8", MTLPixelFormatRGBA8Unorm, 4);
-		depth("depth 32F 828x200 cleared", MTLPixelFormatDepth32Float, 828, 200, true);
-		depth("depth 32F 828x200 slope", MTLPixelFormatDepth32Float, 828, 200, false);
-		depth("depth 32F 1024x1024 slope", MTLPixelFormatDepth32Float, 1024, 1024, false);
-		depth("depth 32F_S8 828x200 slope", MTLPixelFormatDepth32Float_Stencil8, 828, 200, false);
-		depth("depth 16 512x300 slope", MTLPixelFormatDepth16Unorm, 512, 300, false);
+		depth("depth 32F 828x200 cleared", MTLPixelFormatDepth32Float, 828, 200, 0);
+		depth("depth 32F 828x200 slope", MTLPixelFormatDepth32Float, 828, 200, 1);
+		depth("depth 32F 828x200 slope down", MTLPixelFormatDepth32Float, 828, 200, 2);
+		depth("depth 32F 1024x1024 slope", MTLPixelFormatDepth32Float, 1024, 1024, 1);
+		depth("depth 32F_S8 828x200 slope", MTLPixelFormatDepth32Float_Stencil8, 828, 200, 1);
+		depth("depth 16 512x300 slope", MTLPixelFormatDepth16Unorm, 512, 300, 1);
+		depth("depth 16 512x300 slope down", MTLPixelFormatDepth16Unorm, 512, 300, 2);
 		printf("%d bad\n", bad);
 	}
 	return bad != 0;
