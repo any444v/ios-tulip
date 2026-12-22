@@ -54,4 +54,9 @@ old = 'make installhdrs SDKROOT=macosx ARCH_CONFIGS="X86_64 ARM64"'
 assert text.count(old) == 1, "build.sh: installhdrs has changed"
 text = text.replace(old, 'make installhdrs SDKROOT=macosx ARCH_CONFIGS="ARM64"')
 
+# the tag's commit alone: 18 MB instead of 189 MB (the version banner only needs the tag and its date)
+old = 'git clone --branch "${XNU_VERSION}"'
+assert text.count(old) == 1, "build.sh: get_xnu has changed"
+text = text.replace(old, 'git clone --depth 1 --branch "${XNU_VERSION}"')
+
 open(path, "w").write(text)
