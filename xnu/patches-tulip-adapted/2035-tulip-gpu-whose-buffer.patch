@@ -1,0 +1,97 @@
+tulip 2035: tell whose buffer a wild GPU access hits
+
+A shader's access to a wrong address hangs nothing since 2034, but its line told no more than the address. The last 1024
+GPU addresses given and taken back are kept with their sizes and programs, and the line is followed by the buffer the
+address is or was in: "past its end" is a shader that writes too far, "let it go 3 ms ago" memory given back too early.
+
+diff --color '--color=never' -ruN a/iokit/Kernel/arm/TopazAdreno.cpp b/iokit/Kernel/arm/TopazAdreno.cpp
+--- a/iokit/Kernel/arm/TopazAdreno.cpp	2026-12-22 16:18:13.399478590 +0500
++++ b/iokit/Kernel/arm/TopazAdreno.cpp	2026-12-22 16:18:24.134121246 +0500
+@@ -895,6 +895,8 @@
+ 	return true;
+ }
+ 
++static void va_whose(uint64_t address);
++
+ static void
+ smmu_fault(const char *tag)
+ {
+@@ -902,6 +904,9 @@
+ 	IOLog("TopazGPU: [%s] SMMU gfsr %08x CB0 FSR %08x FAR %08x%08x FSYNR0 %08x\n", tag, lavender_smmu_gr_read(0x48),
+ 	    fsr, lavender_smmu_gr_read(SMMU_CB0 + 0x64), lavender_smmu_gr_read(SMMU_CB0 + 0x60),
+ 	    lavender_smmu_gr_read(SMMU_CB0 + 0x68));
++	if (fsr & 0x1fe) {
++		va_whose((uint64_t)lavender_smmu_gr_read(SMMU_CB0 + 0x64) << 32 | lavender_smmu_gr_read(SMMU_CB0 + 0x60));
++	}
+ 	if (fsr != 0) {
+ 		lavender_smmu_write(SMMU_CB0 + 0x58, fsr);  /* (write back to clear: the next fault is reported again) */
+ 	}
+@@ -1024,9 +1029,52 @@
+ 	return gpu_identity != 0;
+ }
+ 
++/*
++ * tulip (2035): what the last GPU addresses were given for and when they came back, to tell whose memory a wild access
++ * was after: past the end of a buffer, or in one that was let go too early. Under RedwoodGPU's lock, as the addresses.
++ */
++extern "C" void proc_selfname(char *buf, int size);
++#define VA_NOTES 1024
++static struct { uint64_t address, size, at; char who[17]; bool back; } va_note[VA_NOTES];
++static uint32_t va_notes;
++
++static void
++va_noted(uint64_t address, uint64_t size, bool back)
++{
++	auto *n = &va_note[va_notes++ % VA_NOTES];
++	n->address = address;
++	n->size = size;
++	n->at = mach_absolute_time();
++	n->back = back;
++	proc_selfname(n->who, sizeof(n->who));
++}
++
++static void
++va_whose(uint64_t address)
++{
++	const uint64_t now = mach_absolute_time();
++	uint32_t told = 0;
++	for (uint32_t k = 0; k < VA_NOTES && k < va_notes && told < 4; k++) {
++		const auto *n = &va_note[(va_notes - 1 - k) % VA_NOTES];
++		if (address < n->address || address >= n->address + ((n->size + 0xffff) & ~0xffffull)) {
++			continue;
++		}
++		uint64_t ns = 0;
++		absolutetime_to_nanoseconds(now - n->at, &ns);
++		IOLog("TopazGPU: %#llx: %s %s %llu ms ago: %#llx + %#llx, the access at +%#llx%s\n", address, n->who,
++		    n->back ? "let it go" : "got it", ns / 1000000, n->address, n->size, address - n->address,
++		    address >= n->address + n->size ? ", past its end" : "");
++		told++;
++	}
++	if (told == 0) {
++		IOLog("TopazGPU: %#llx: in none of the last %u buffers\n", address, va_notes < VA_NOTES ? va_notes : VA_NOTES);
++	}
++}
++
+ uint64_t
+ redwood_gpu_address(uint64_t size)
+ {
++	const uint64_t bytes = size;
+ 	size = (size + 0xffff) & ~0xffffull;
+ 	for (unsigned i = 0; i < va_free_count; i++) {
+ 		if (va_free[i].size >= size) {
+@@ -1036,6 +1084,7 @@
+ 			if (va_free[i].size == 0) {
+ 				memmove(&va_free[i], &va_free[i + 1], (--va_free_count - i) * sizeof(va_free[0]));
+ 			}
++			va_noted(address, bytes, false);
+ 			return address;
+ 		}
+ 	}
+@@ -1051,6 +1100,7 @@
+ 		pool_give_back(address, size);  /* GPU address = physical: the buffer's pool memory */
+ 		return;
+ 	}
++	va_noted(address, size, true);
+ 	size = (size + 0xffff) & ~0xffffull;
+ 	for (at = 0; at < va_free_count && va_free[at].start < address; at++) {
+ 	}
