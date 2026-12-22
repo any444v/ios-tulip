@@ -24,7 +24,7 @@ on:
       - ".github/workflows/userland-lavender.yml"
 
 concurrency:
-  group: userland-${{ github.ref }}
+  group: userland-${{ github.ref }}-${{ inputs.mesa_lto || 'full' }}
   cancel-in-progress: true
 
 env:
