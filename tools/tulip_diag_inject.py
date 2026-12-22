@@ -145,4 +145,5 @@ assert "IPA_SID_UC" in Path("iokit/Kernel/arm/TopazIpa.h").read_text() and "lv_a
 assert "if (!ipa_modem_ready) {" in Path("iokit/Kernel/arm/TopazIpa.h").read_text(), "2033 IPA ready word missing!"
 adreno = Path("iokit/Kernel/arm/TopazAdreno.cpp").read_text()
 assert "lavender_gpu_power_cycle()" in adreno and "va_whose(uint64_t address)" in adreno, "2034-2035 GPU faults missing!"
-print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2035 (dual boot)")
+assert "topaz_surface_drawn(s.s, 100)" in Path("iokit/Kernel/arm/LavenderM2Scaler.cpp").read_text(), "2037 scaler wait missing!"
+print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2037 (dual boot)")

@@ -1,0 +1,29 @@
+tulip 2037: the scaler waits for the GPU to finish the picture it reads
+
+SpringBoard has the render server draw the wallpaper into an IOSurface, has the scaler (AppleM2ScalerCSCDriver) make a small
+copy of it and takes the dock's colour from its average. A program's lock of a surface waits for the GPU (1209), the scaler
+read it at once: the copy was black, or a part of the wallpaper, depending on how far the GPU was. The dock got another colour
+at each start, with OpenGL too, and grey with Metal, where the submission is later. Surfaces the GPU never drew (the camera's
+frames, video) wait for nothing.
+
+diff --git a/iokit/Kernel/arm/LavenderM2Scaler.cpp b/iokit/Kernel/arm/LavenderM2Scaler.cpp
+--- a/iokit/Kernel/arm/LavenderM2Scaler.cpp
++++ b/iokit/Kernel/arm/LavenderM2Scaler.cpp
+@@ -21,6 +21,7 @@
+ extern "C" void iokit_release_port_send(mach_port_t port);
+ extern "C" void *topaz_gpu_pool_cached(uint64_t pa);      /* TopazAdreno.cpp (mk_fbyuv.py) */
+ extern "C" int lv_fb_holds(SweetSurface *s);    /* SweetFramebuffer.cpp (mk_m2sshown.py) */
++bool topaz_surface_drawn(SweetSurface *surface, uint64_t milliseconds);   /* RedwoodGPU.cpp (tulip 2037) */
+ static uint32_t s_m2s_shown = 1, s_m2s_shown_n;
+ 
+ #define LOG(fmt, ...)       IOLog("LV M2S: " fmt "\n", ##__VA_ARGS__)
+@@ -811,6 +812,9 @@
+ 		}
+ 		uint32_t uw = (rot & 1) ? dh : dw, uh = (rot & 1) ? dw : dh;      /* the picture before the rotation */
+ 		uint32_t stepx = (uint32_t)(w16 / uw), stepy = (uint32_t)(h16 / uh);
++		if (s.s->gpuWriter != 0) {              /* tulip (2037): not before the GPU has drawn it */
++			(void)topaz_surface_drawn(s.s, 100);
++		}
+ 		/* both surfaces through cached copies: pool surfaces are write-combined, a byte read there costs ~90 ns */
+ 		static int fast = -1;                   /* (mk_m2sfast.py) */
+ 		if (fast < 0) {
