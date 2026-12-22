@@ -207,6 +207,7 @@ Toplam **469 yama** tarandı, **`445` benzersiz boot-arg** (`PE_parse_boot_argn`
 | `lv_gpu_off_lvl` | `1347-lavender-gpu-rail` | `PE_parse_boot_argn("lv_gpu_off", &lv_gpu_off, sizeof(lv_gpu_off)); PE_parse_boot_argn("lv_gpu_off_lvl", &lv_gpu_off_lvl, sizeof(lv_gpu_off_lvl)); PE_parse_boot_` |
 | `lv_gpu_pool_mb` | `1189-lavender-gpu-pool-size → 2003-tulip-wide-ram-gpu-pool` | `s = top > GPU_POOL_BASE ? top - GPU_POOL_BASE : 0; if (PE_parse_boot_argn("lv_gpu_pool_mb", &mb, sizeof(mb)) && mb != 0 && ((uint64_t)mb << 20) < s) { s = (uint` |
 | `lv_gpu_cycle` | `2034-tulip-gpu-power-cycle` | a hung GPU: 0 software resets only, 1 (default) its power off and on when the first one fails, 2 at every recovery |
+| `lv_smmu_hupcf` | `2034-tulip-gpu-power-cycle` | 1 (default): the GPU goes on after an access to a wrong address; 0: it stops, as before |
 | `lv_gpu_safe` | `1182-lavender-gpu-safe` | `uint32_t on = 1; PE_parse_boot_argn("lv_gpu_safe", &on, sizeof(on)); if (on != 0) {` |
 | `lv_gpu_wake_hi` | `1350-lavender-blank-swap` | `wake_hi = 1; (void)PE_parse_boot_argn("lv_gpu_wake_hi", &wake_hi, sizeof(wake_hi)); }` |
 | `lv_gpu_wd_ms` | `1184-lavender-gpu-watchdog` | `uint32_t v = 2000; PE_parse_boot_argn("lv_gpu_wd_ms", &v, sizeof(v)); limit_ms = (int)v;` |
