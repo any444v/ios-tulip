@@ -2013,6 +2013,9 @@ lvmtl_draw(const struct lvmtl_draw *d)
       info.index.resource = d->index->pr;
       dc.start = d->start + d->index_offset / d->index_size;
       dc.index_bias = d->base_vertex;
+      /* Metal's strips always begin anew after the highest index (Maps: each letter of a label, each piece of a road) */
+      info.primitive_restart = d->prim == 2 || d->prim == 4;
+      info.restart_index = d->index_size == 4 ? 0xffffffffu : 0xffffu;
    }
    pctx->draw_vbo(pctx, &info, 0, NULL, &dc, 1);
    if (ve) {               /* (the batch holds the buffers it reads; the context lets them go) */
