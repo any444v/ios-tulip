@@ -443,6 +443,22 @@ tsize(const struct glsl_type *t, bool bindless)
    return glsl_count_attribute_slots(t, false);
 }
 
+/* one past the highest texture slot the shader reads */
+static unsigned
+textures_end(nir_shader *s)
+{
+   unsigned end = 0;
+   nir_foreach_function_impl (impl, s) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type == nir_instr_type_tex)
+               end = MAX2(end, nir_instr_as_tex(instr)->texture_index + 1);
+         }
+      }
+   }
+   return end;
+}
+
 /* what follows the front end, for SPIR-V (lv_spirv_lower_map) and AIR (lvair.c) alike: a5xx's I/O, memory and images,
  * the slots packed when there is a map. all: the slots packed whatever their numbers are */
 static void
@@ -519,6 +535,9 @@ mem:
    s->info.num_ubos = 16;
    s->info.num_ssbos = LVMTL_SSBO_SLOTS;
    nir_shader_gather_info(s, nir_shader_get_entrypoint(s));
+   /* ir3 puts the images' texture descriptors behind num_textures, which gather_info counts from variables. AIR's NIR has
+    * none (0: the image took texture 0's place, and a kernel read its own output instead of the picture) */
+   s->info.num_textures = MAX2(s->info.num_textures, textures_end(s));
 }
 
 static nir_shader *
