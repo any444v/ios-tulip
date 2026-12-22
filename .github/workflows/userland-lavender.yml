@@ -179,6 +179,8 @@ jobs:
           cp $M/libOSMesa.8.dylib out/
           # tulip: the shader comparison (tools/metal/ab), run over SSH; not part of the image
           mkdir -p sym && $CC -o sym/lvab ../tools/metal/ab/lvab.c && codesign -s - -f sym/lvab
+          $CC -fobjc-arc -framework Foundation -framework Metal -framework MetalPerformanceShaders -o sym/lvcnn ../tools/metal/ab/lvcnn.m
+          codesign -s - -f sym/lvcnn
           for f in out/*.dylib out/backboardd out/LVMetal; do codesign -s - -f "$f"; done
           ls -la out
           otool -L out/libtopaz-gl.dylib
