@@ -320,6 +320,18 @@ load(const char *path, size_t *n)
    return d;
 }
 
+static bool
+dimensions(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   unsigned *n = data;
+   if (in->intrinsic == nir_intrinsic_load_local_invocation_index)
+      *n = 3;
+   else if (in->intrinsic == nir_intrinsic_load_workgroup_id || in->intrinsic == nir_intrinsic_load_local_invocation_id ||
+            in->intrinsic == nir_intrinsic_load_global_invocation_id)
+      *n = MAX2(*n, util_last_bit(nir_def_components_read(&in->def)));
+   return false;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -410,9 +422,13 @@ main(int argc, char **argv)
    finish(b, out, "b");
    save(out, "r", &info.rec, sizeof(info.rec));
    save(out, "m", &map, sizeof(map));
+   /* how many of its position's parts a kernel looks at: threads it cannot tell apart would race for the same memory */
+   unsigned dims = 0;
+   if (stage == 2)
+      nir_shader_intrinsics_pass(b, dimensions, nir_metadata_all, &dims);
    const char *text = NULL;
    if (air_module_reflection(NULL, f->bitcode, f->bitcode_size, &text, &err) < 0)
       return 1;
-   printf("stage\t%u\t%u\n%s", stage, info.tgargs, text);
+   printf("stage\t%u\t%u\t%u\n%s", stage, info.tgargs, dims, text);
    return 0;
 }

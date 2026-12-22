@@ -139,11 +139,14 @@ def prog(rec, nir):
     return rec + struct.pack("<I", len(nir)) + nir + b"\0" * (-len(nir) % 4)
 
 
-def case(a, mc, tmp, i, lib, spv, key, info):
+def case(a, mc, tmp, i, lib, spv, key, info, group=None):
     kind, name = key.split("@", 1)
     out = os.path.join(tmp, str(i))
     nbuf = sum(b["type"] == "buffer" for b in info["bindings"])
-    cmd = ["nice", a.abcase, lib, spv, name, out, str(nbuf), str(a.scale), "-s", "0=8", "-s", "1=8", "-s", "2=1"]
+    threads = group or (8, 8, 1)
+    cmd = ["nice", a.abcase, lib, spv, name, out, str(nbuf), str(a.scale)]
+    for c in range(3):
+        cmd += ["-s", f"{c}={threads[c]}"]
     for c in range(4):
         cmd += ["-s", f"{0x7f000000 + c}=8192"]
     if a.const is not None:
@@ -157,6 +160,9 @@ def case(a, mc, tmp, i, lib, spv, key, info):
     rec, nir = {}, {}
     text = [x.split("\t") for x in q.stdout.splitlines()]
     stage = int(text[0][1])
+    if stage == 2 and group is None and int(text[0][3]) < 2:
+        # threads that cannot tell each other apart would race for the same memory: one row of them, or one
+        return case(a, mc, tmp, i, lib, spv, key, info, (8, 1, 1) if int(text[0][3]) else (1, 1, 1))
     try:
         rec["a"] = remap(name, info, read("m"), mc, stage)
         rec["b"] = read("r")
@@ -196,7 +202,7 @@ def case(a, mc, tmp, i, lib, spv, key, info):
     else:
         c += prog(rec["a"], read("a")) + prog(rec["b"], read("b"))
     c += struct.pack("<I", len(bufs)) + b"".join(bufs) + struct.pack("<I", len(texs)) + b"".join(texs)
-    c += struct.pack("<6I", *((8, 8, 1, 8, 8, 1) if stage == 2 else (1, 1, 1, 48, 1, 1)))
+    c += struct.pack("<6I", *((*(8 if x > 1 else 1 for x in threads), *threads) if stage == 2 else (1, 1, 1, 48, 1, 1)))
     for e in "abqrm":
         if os.path.exists(f"{out}.{e}"):
             os.remove(f"{out}.{e}")
