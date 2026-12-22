@@ -38,6 +38,12 @@ struct lvmtl_api {
 	void *(*shader_create_fs)(const void *, size_t, const uint32_t *, const uint32_t *);
 	void *(*shader_create_kept)(int, const void *, size_t);
 	void (*texture_zero)(lvmtl_res *);
+	void (*texture_swizzle)(lvmtl_res *, const uint8_t *);
+	void (*texture_mips)(lvmtl_res *);
+	void (*texture_from_buffer)(lvmtl_res *, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned,
+	                            lvmtl_res *, size_t, size_t, size_t);
+	void *(*shader_empty_fs)(void);
+	void (*buffer_copy)(lvmtl_res *, size_t, lvmtl_res *, size_t, size_t);
 };
 
 /* NULL: CPU-only (no libOSMesa entry points, no GPU in this process, or boot-arg lv_metal_gpu=0) */

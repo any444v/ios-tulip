@@ -55,6 +55,8 @@ NSUInteger lv_bpp(MTLPixelFormat f);
 	BOOL _inBuffer;                 /* _gpu is that memory itself, not a copy */
 	LVTexture *_parent;             /* a view of that texture, from this level and slice on */
 	NSUInteger _viewLevel, _viewSlice;
+	MTLTextureSwizzleChannels _swizzle;     /* what sampling gives for each channel */
+	LVTexture *_withDepth;          /* a stencil texture used beside a depth texture: the one the GPU has for both */
 	LVTexture *_yuv[2];             /* pixel format 500: the surface's planes, made RGB in _gpu before each use */
 	BOOL _yuvVideo, _gpuShared;     /* video range; _gpu belongs to all such textures of this size */
 }
@@ -87,7 +89,20 @@ NSUInteger lv_bpp(MTLPixelFormat f);
 @public
 	void *_cso;
 }
+
 - (instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(MTLDepthStencilDescriptor *)d;
+@end
+
+/* MTLFence: work here goes to the GPU in the order it was encoded, there is nothing to wait for */
+@interface LVFence : LVObject <MTLFence>
+@end
+
+/* small data given with set...Bytes: one buffer for all of an encoder's */
+@interface LVBytes : NSObject {
+	LVBuffer *_chunk;
+	NSUInteger _used;
+}
+- (LVBuffer *)put:(const void *)p length:(NSUInteger)l device:(id<MTLDevice>)device offset:(NSUInteger *)offset;
 @end
 
 @interface LVPipeline : LVState {
@@ -124,6 +139,10 @@ NSUInteger lv_bpp(MTLPixelFormat f);
 	MTLScissorRect _scissor;
 	BOOL _hasScissor;
 	float _blendColor[4];
+	uint32_t _stencilRef[2];         /* front, back */
+	float _bias, _biasSlope, _biasClamp;
+	NSUInteger _baseVertex, _baseInstance;  /* of the draw being recorded */
+	LVBytes *_bytes;
 }
 @property (nonatomic, strong) MTLRenderPassDescriptor *pass;
 @property (nonatomic) NSUInteger draws, gpuDraws;
@@ -167,6 +186,7 @@ NSUInteger lv_bpp(MTLPixelFormat f);
 	id _tex[LV_KERNEL_TEXTURES], _samp[16];
 	uint32_t _tgmem[8];
 	LVComputePipeline *_pipe;
+	LVBytes *_bytes;
 }
 @property (nonatomic) NSUInteger dispatches;
 @end

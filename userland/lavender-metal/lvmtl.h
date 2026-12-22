@@ -37,7 +37,11 @@ struct lvmtl_blend_desc {
 
 struct lvmtl_depth_desc {
 	uint8_t compare, write;                 /* MTLCompareFunction (Always + no write: off) */
-	uint8_t stencil;                        /* 0: off (stencil later) */
+	struct {                                /* front and back faces */
+		uint8_t on, compare;
+		uint8_t fail, zfail, pass;      /* MTLStencilOperation */
+		uint8_t read_mask, write_mask;
+	} st[2];
 };
 
 struct lvmtl_pass {
@@ -46,8 +50,10 @@ struct lvmtl_pass {
 	uint8_t load[LVMTL_MAX_COLOR];          /* MTLLoadAction: 0 don't care, 1 load, 2 clear */
 	float clear[LVMTL_MAX_COLOR][4];
 	lvmtl_res *depth;
-	uint8_t depth_load;
+	unsigned depth_level, depth_slice;
+	uint8_t depth_load, stencil_load;       /* (stencil: in the depth attachment's own format, see lvmtl_texture_create) */
 	double clear_depth;
+	uint8_t clear_stencil;
 	unsigned width, height;
 };
 
@@ -76,6 +82,8 @@ struct lvmtl_draw {
 	unsigned index_size, index_offset;
 	unsigned start, count, instances, base_instance;
 	int base_vertex;
+	uint8_t stencil_ref[2];                 /* front, back */
+	float bias, bias_slope, bias_clamp;     /* setDepthBias:slopeScale:clamp: */
 	/* fbtex[n] = 1 + the fragment stage's texture slot that reads colour attachment n ([[color(n)]] as an input:
 	 * no framebuffer fetch on a5xx, the slot gets a copy of the attachment made right before the draw); 0: none */
 	uint8_t fbtex[LVMTL_MAX_COLOR];
@@ -198,6 +206,16 @@ lvmtl_res *lvmtl_texture_create(unsigned format, unsigned type, unsigned w, unsi
                                 unsigned layers, unsigned levels, unsigned usage);
 /* zeros in every texel (a texture just made: its memory may have been another's) */
 void lvmtl_texture_zero(lvmtl_res *tex);
+/* MTLTextureSwizzle of each channel (0 zero, 1 one, 2-5 red to alpha): what sampling this resource gives */
+void lvmtl_texture_swizzle(lvmtl_res *tex, const uint8_t swizzle[4]);
+/* levels 1 ... from level 0 (generateMipmapsForTexture:) */
+void lvmtl_texture_mips(lvmtl_res *tex);
+/* a buffer's bytes into a texture, in order with the GPU's work (the blit encoder's copyFromBuffer:...toTexture:) */
+void lvmtl_texture_from_buffer(lvmtl_res *tex, unsigned level, unsigned slice, unsigned x, unsigned y, unsigned z,
+                               unsigned w, unsigned h, unsigned d, lvmtl_res *buf, size_t offset, size_t row_bytes,
+                               size_t image_bytes);
+/* a fragment shader that writes nothing: pipelines without a fragment function (depth only: shadows) */
+void *lvmtl_shader_empty_fs(void);
 lvmtl_res *lvmtl_texture_iosurface(uint32_t surface_id, unsigned format, unsigned w, unsigned h);
 /* one plane of a two-plane 4:2:0 surface (R8 luma, RG8 chroma) in place; NULL: copy it instead */
 lvmtl_res *lvmtl_texture_buffer(lvmtl_res *buf, unsigned format, unsigned w, unsigned h, size_t offset, size_t row_bytes);

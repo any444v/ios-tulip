@@ -926,6 +926,15 @@ lv_pbdiag_install(void)
 {
 	BOOL r = (family >= MTLGPUFamilyApple1 && family <= MTLGPUFamilyApple4) || family == MTLGPUFamilyCommon1 ||
 	    family == MTLGPUFamilyCommon2;
+	/*
+	 * RenderBox (SwiftUI's drawing: the home screen's widgets) draws with tile shaders and into Apple's packed 10-bit
+	 * surfaces from Apple3 on: neither is to be had here. As Apple2 it takes plain BGRA ones.
+	 */
+	Dl_info di;
+	if (r && family >= MTLGPUFamilyApple3 && family <= MTLGPUFamilyApple4 && dladdr(__builtin_return_address(0), &di) != 0 &&
+	    di.dli_fname != NULL && strstr(di.dli_fname, "/RenderBox") != NULL) {
+		r = NO;
+	}
 	fprintf(stderr, "LVMetal: -supportsFamily:%ld -> %d\n", (long)family, r);
 	return r;
 }
@@ -936,6 +945,13 @@ lv_pbdiag_install(void)
 	fprintf(stderr, "LVMetal: -supportsFeatureSet:%lu -> %d\n", (unsigned long)set, r);
 	return r;
 }
+
+- (BOOL)supportsVertexAmplificationCount:(NSUInteger)n { return n == 1; }
+- (NSUInteger)featureProfile { return 0; }
+- (NSUInteger)dedicatedMemorySize { return 0; }
+- (NSUInteger)sharedMemorySize { return 1024u << 20; }
+- (id)newResourceGroupFromResources:(const id *)r count:(NSUInteger)n { (void)r; (void)n; return nil; }
+- (id<MTLFence>)newFence { return [[LVFence alloc] initWithDevice:(id<MTLDevice>)self]; }
 
 - (BOOL)supportsTextureSampleCount:(NSUInteger)n
 {
