@@ -1,0 +1,42 @@
+lavender: fd_lv_zero, a new texture's memory cleared by the processor as it lies (LVMetal: lvmtl_texture_zero).
+
+diff --color -ruN mu.orig/src/gallium/drivers/freedreno/freedreno_resource.c mu/src/gallium/drivers/freedreno/freedreno_resource.c
+--- mu.orig/src/gallium/drivers/freedreno/freedreno_resource.c	2026-12-22 17:18:31.048275099 +0500
++++ mu/src/gallium/drivers/freedreno/freedreno_resource.c	2026-12-22 17:18:31.067308703 +0500
+@@ -1098,6 +1098,25 @@
+    return ret;
+ }
+ 
++/*
++ * lavender (LVMetal): a texture just made reads as zeros, as iOS' do: its
++ * memory may come from the bo cache. Zeros are zeros in every tiling, so the
++ * memory is cleared as it lies; false: compressed (the flags would say
++ * something), it takes an upload.
++ */
++bool
++fd_lv_zero(struct pipe_resource *prsc)
++{
++   struct fd_resource *rsc = fd_resource(prsc);
++   if (rsc->layout.ubwc)
++      return false;
++   void *map = fd_bo_map(rsc->bo);
++   if (!map)
++      return false;
++   memset(map, 0, fd_bo_size(rsc->bo));
++   return true;
++}
++
+ static void
+ fd_resource_destroy(struct pipe_screen *pscreen, struct pipe_resource *prsc)
+ {
+diff --color -ruN mu.orig/src/gallium/drivers/freedreno/freedreno_resource.h mu/src/gallium/drivers/freedreno/freedreno_resource.h
+--- mu.orig/src/gallium/drivers/freedreno/freedreno_resource.h	2026-12-22 17:18:31.048559937 +0500
++++ mu/src/gallium/drivers/freedreno/freedreno_resource.h	2026-12-22 17:18:31.064186985 +0500
+@@ -330,6 +330,7 @@
+ 
+ uint32_t fd_setup_slices(struct fd_resource *rsc);
+ void fd_resource_resize(struct pipe_resource *prsc, uint32_t sz);
++bool fd_lv_zero(struct pipe_resource *prsc);
+ void fd_replace_buffer_storage(struct pipe_context *ctx,
+                                struct pipe_resource *dst,
+                                struct pipe_resource *src,

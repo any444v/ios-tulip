@@ -232,6 +232,7 @@ lv_gpu(void)
 		SYM(state_destroy); SYM(buffer_create); SYM(texture_create); SYM(texture_iosurface); SYM(texture_iosurface_plane); SYM(texture_buffer); SYM(texture_upload);
 		SYM(res_destroy); SYM(pass_begin); SYM(draw); SYM(pass_end); SYM(flush); SYM(dispatch); SYM(texture_download); SYM(texture_view); SYM(texture_copy); SYM(texture_copy_box); SYM(shader_spirv2); SYM(spirv_nir);
 		SYM(velems_create); SYM(flush_fence); SYM(wait); SYM(air_nir); SYM(shader_create_fs);
+		SYM(shader_create_kept); SYM(texture_zero);
 #undef SYM
 		if (api.init == NULL || api.flush == NULL || api.draw == NULL || api.shader_spirv == NULL) {
 			fprintf(stderr, "LVMetal: libOSMesa has no lvmtl entry points\n");
@@ -261,6 +262,11 @@ lv_gpu(void)
 				cstest();
 			}
 			lv_load_cache();
+			/* compiled kernels are kept beside the translated ones (lv_metal_store=0: compiled in every process again) */
+			void (*setstore)(const char *, uint64_t) = dlsym(h, "lvmtl_set_store");
+			if (setstore != NULL && lv_bootarg("lv_metal_store", 1) != 0) {
+				setstore(NSTemporaryDirectory().fileSystemRepresentation, lv_mesa_id());
+			}
 			/*
 			 * T9 (lv_metal_cstest=2): the real MPS kernel F11H from the cache, with resources as T6-T8 (which pass) and a
 			 * parameter buffer starting as Pride's did (281x91); faults like Pride's dispatches (FAR 0x41a800) or not.
@@ -462,6 +468,35 @@ lv_mesa_id(void)
 	return mesa_id;
 }
 
+/*
+ * A file for something this build of libOSMesa made: <tmp>/<kind>-<build>-<key>.nir (its own "lvbin" ones are named alike).
+ * What another build left there is of no use to anybody, and is taken away once.
+ */
+NSString *
+lv_kept_file(NSString *kind, uint64_t key)
+{
+	static NSString *dir, *build;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		dir = NSTemporaryDirectory();
+		build = [NSString stringWithFormat:@"-%08x-", (unsigned)lv_mesa_id()];
+		NSString *d = dir, *b = build;
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^{
+			NSFileManager *fm = [NSFileManager new];
+			unsigned n = 0;
+			for (NSString *f in [fm contentsOfDirectoryAtPath:d error:NULL]) {
+				if (([f hasPrefix:@"lvair-"] || [f hasPrefix:@"lvmtl-"] || [f hasPrefix:@"lvbin-"]) && ![f containsString:b]) {
+					n += [fm removeItemAtPath:[d stringByAppendingPathComponent:f] error:NULL];
+				}
+			}
+			if (n != 0) {
+				fprintf(stderr, "LVMetal: %u shader files of other builds removed\n", n);
+			}
+		});
+	});
+	return [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@%@%016llx.nir", kind, build, (unsigned long long)key]];
+}
+
 void *
 lv_shader(const struct lvmc_rec *rec, NSData *specs)
 {
@@ -514,8 +549,7 @@ lv_shader_map(const struct lvmc_rec *rec, NSData *specs, NSData **mapOut)
 		for (unsigned k = 0; k < 64 && rec->name[k]; k++) {
 			h = (h ^ (uint8_t)rec->name[k]) * 1099511628211ull;
 		}
-		file = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"lvmtl-%016llx.nir",
-		    (unsigned long long)h]];
+		file = lv_kept_file(@"lvmtl", h);
 		NSData *disk = [NSData dataWithContentsOfFile:file];
 		/* a file cut by a hard reset before its data reached the disk reads as zeros: made again */
 		uint64_t sum = 0;
@@ -588,7 +622,8 @@ lv_shader_map(const struct lvmc_rec *rec, NSData *specs, NSData **mapOut)
 		CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
 		unsigned n = (unsigned)(specs.length / sizeof(struct lvmtl_spec));
 		if (n == 0) {
-			s = api.shader_create((int)rec->stage, cache + rec->nir_off, rec->nir_size);
+			/* (the cache stays mapped for good: no copy of the NIR) */
+			s = (api.shader_create_kept ?: api.shader_create)((int)rec->stage, cache + rec->nir_off, rec->nir_size);
 		} else if (rec->lib == LVMC_VARIANT || (rec->lib < nlibs && lib_size[rec->lib] != 0)) {
 			const bool variant = rec->lib == LVMC_VARIANT;
 			const uint32_t *words = (const uint32_t *)(cache + (variant ? rec->nir_off : lib_off[rec->lib]));

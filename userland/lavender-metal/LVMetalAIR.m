@@ -206,6 +206,33 @@ lv_air_find(id f, LVAirLibrary *__strong *lib)
 	return found ?: named;
 }
 
+/*
+ * A translated function's file: its info (padded to 16 bytes), its NIR, their checksum (last: a file cut by a hard reset
+ * reads as zeros). Mapped, so that a hundred kernels' NIR, 15 MB, is not the process' own memory. No NIR: refused before
+ * (a big kernel takes half a second to be refused, and mediaserverd asks for forty).
+ */
+#define LV_AIR_AT ((sizeof(struct lvmtl_air_info) + 15) & ~(size_t)15)
+
+static bool
+lv_air_kept(LVAirShader *s, NSString *file)
+{
+	NSData *disk = [NSData dataWithContentsOfFile:file options:NSDataReadingMappedAlways error:NULL];
+	uint64_t sum;
+	if (disk.length < LV_AIR_AT + 8) {
+		return false;
+	}
+	const size_t n = disk.length - 8;
+	const uint8_t *b = disk.bytes;
+	memcpy(&sum, b + n, 8);
+	if (sum != lv_sum64(b, n)) {
+		return false;
+	}
+	memcpy(&s->_info, b, sizeof(s->_info));
+	s->_nir = n > LV_AIR_AT ? [[NSData alloc] initWithBytesNoCopy:(void *)(b + LV_AIR_AT) length:n - LV_AIR_AT
+	    deallocator:^(void *p, NSUInteger l) { (void)p; (void)l; (void)disk.length; }] : nil;
+	return true;
+}
+
 LVAirShader *
 lv_air_shader(id<MTLFunction> f, NSData *specs)
 {
@@ -243,34 +270,26 @@ lv_air_shader(id<MTLFunction> f, NSData *specs)
 	LVAirShader *s = [LVAirShader new];
 	s->_key = key;
 	const CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
-	NSString *file = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"lvair-%016llx.nir",
-	    (unsigned long long)key]];
-	NSData *disk = [NSData dataWithContentsOfFile:file];
-	bool kept = false;
-	if (disk.length >= sizeof(s->_info) + 8) {
-		/* (its checksum last: a file cut by a hard reset reads as zeros) */
-		const size_t n = disk.length - 8;
-		uint64_t sum;
-		memcpy(&sum, (const uint8_t *)disk.bytes + n, 8);
-		if (sum == lv_sum64(disk.bytes, n)) {
-			memcpy(&s->_info, disk.bytes, sizeof(s->_info));
-			/* (no NIR: refused before. A big kernel takes half a second to be refused, and mediaserverd asks for forty) */
-			s->_nir = n > sizeof(s->_info) ? [disk subdataWithRange:NSMakeRange(sizeof(s->_info), n - sizeof(s->_info))] : nil;
-			kept = true;
-		}
-	}
+	NSString *file = lv_kept_file(@"lvair", key);
+	const bool kept = lv_air_kept(s, file);
 	if (!kept) {
 		size_t n = 0;
 		void *nir = g->air_nir(lib->_d + fn->off, fn->size, specs.bytes, (unsigned)(specs.length / sizeof(struct lvmtl_spec)),
 		    &s->_info, &n);
 		NSMutableData *out = [NSMutableData dataWithBytes:&s->_info length:sizeof(s->_info)];
+		out.length = LV_AIR_AT;
 		if (nir != NULL) {
 			s->_nir = [NSData dataWithBytesNoCopy:nir length:n freeWhenDone:YES];
 			[out appendData:s->_nir];
 		}
 		const uint64_t sum = lv_sum64(out.bytes, out.length);
 		[out appendBytes:&sum length:8];
-		[out writeToFile:file atomically:YES];
+		if ([out writeToFile:file atomically:YES] && nir != NULL) {
+			LVAirShader *back = [LVAirShader new];
+			if (lv_air_kept(back, file) && back->_nir != nil) {
+				s->_nir = back->_nir;           /* (the file's instead of the heap's) */
+			}
+		}
 	}
 	const double ms = (CFAbsoluteTimeGetCurrent() - t0) * 1e3;
 	if (s->_nir != nil) {
@@ -316,7 +335,7 @@ lv_air_cso(LVAirShader *s, LVAirShader *vs)
 		}
 		void *cso = s->_info.rec.stage == 1 && vs != nil ?
 		    g->shader_create_fs(s->_nir.bytes, s->_nir.length, vs->_info.vary, s->_info.vary) :
-		    g->shader_create((int)s->_info.rec.stage, s->_nir.bytes, s->_nir.length);
+		    (g->shader_create_kept ?: g->shader_create)((int)s->_info.rec.stage, s->_nir.bytes, s->_nir.length);
 		v = made[key] = [NSValue valueWithPointer:cso];
 	}
 	[lock unlock];

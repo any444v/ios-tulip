@@ -151,6 +151,10 @@ void lvmtl_cstest(void);
 /* stage: 0 vertex, 1 fragment, 2 compute (a kernel: its threadgroup size is SpecIds 0-2, so it comes from SPIR-V) */
 /* a shader from serialized NIR (lvlower.c output, made on the host) */
 void *lvmtl_shader_create(int stage, const void *nir, size_t size);
+/* the same; the NIR stays where it is for as long as the shader lives (no copy of it is made) */
+void *lvmtl_shader_create_kept(int stage, const void *nir, size_t size);
+/* a directory for compiled kernels ("lvbin-<id, 8 digits>-*"), id: of this build of libOSMesa */
+void lvmtl_set_store(const char *dir, uint64_t id);
 /* a shader from SPIR-V with specialization constants (Metal function constants): lvlower.c on the phone */
 void *lvmtl_shader_spirv(int stage, const uint32_t *words, size_t nwords, const char *entry,
                          const struct lvmtl_spec *spec, unsigned nspec);
@@ -192,6 +196,8 @@ lvmtl_res *lvmtl_buffer_create(size_t size, void **map);
 /* textures: type MTLTextureType; usage MTLTextureUsage */
 lvmtl_res *lvmtl_texture_create(unsigned format, unsigned type, unsigned w, unsigned h, unsigned depth,
                                 unsigned layers, unsigned levels, unsigned usage);
+/* zeros in every texel (a texture just made: its memory may have been another's) */
+void lvmtl_texture_zero(lvmtl_res *tex);
 lvmtl_res *lvmtl_texture_iosurface(uint32_t surface_id, unsigned format, unsigned w, unsigned h);
 /* one plane of a two-plane 4:2:0 surface (R8 luma, RG8 chroma) in place; NULL: copy it instead */
 lvmtl_res *lvmtl_texture_buffer(lvmtl_res *buf, unsigned format, unsigned w, unsigned h, size_t offset, size_t row_bytes);

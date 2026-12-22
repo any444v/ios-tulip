@@ -401,14 +401,10 @@ static bool lv_heaplog(void);
 			lv_block(_pixelFormat, &bw, &bh, &bb);
 			_rowBytes = (((_width + bw - 1) / bw) * bb + 63) & ~(NSUInteger)63;
 			_rows = (_height + bh - 1) / bh;
-			/* slices: cube faces x array; twice level 0 for the mip chain (levels after the first are not kept yet) */
+			/* slices: cube faces x array (levels after the first are not kept yet) */
 			NSUInteger faces = (_textureType == MTLTextureTypeCube || _textureType == MTLTextureTypeCubeArray) ? 6 : 1;
 			_slices = faces * _arrayLength * _depth;
-			size_t sz = 2 * _rowBytes * _rows * _slices;
-			_mem = calloc(1, sz ? sz : 64);
-			if (_mem == NULL) {
-				return nil;
-			}
+			_memSize = MAX(_rowBytes * _rows * _slices, (NSUInteger)64);
 		}
 	}
 	return self;
@@ -425,7 +421,7 @@ static bool lv_heaplog(void);
 	one.arrayLength = 1;
 	one.depth = 1;
 	if ((self = [self initWithDevice:device descriptor:one iosurface:NULL plane:0])) {
-		free(_mem);
+		_memSize = 0;
 		NSUInteger bw, bh, bb;
 		lv_block(d.pixelFormat, &bw, &bh, &bb);
 		_textureType = MTLTextureType2D;
@@ -627,7 +623,10 @@ static bool lv_heaplog(void);
 				_gpu = g->texture_create((unsigned)_pixelFormat, (unsigned)_textureType, (unsigned)_width, (unsigned)_height,
 				    (unsigned)_depth, (unsigned)_arrayLength,
 				    (_usage & MTLTextureUsageShaderWrite) ? (unsigned)_mipmapLevelCount : 1, (unsigned)_usage);
-				_dirty = YES;
+				_dirty = _mem != NULL;
+				if (_gpu != NULL && !_dirty && g->texture_zero != NULL) {
+					g->texture_zero(_gpu);
+				}
 			}
 			if (_gpu == NULL) {
 				fprintf(stderr, "LVMetal: no GPU texture for %lux%lu fmt %lu type %lu%s\n", (unsigned long)_width,
@@ -953,7 +952,18 @@ lv_diag_check(id enc, const struct lvmtl_api *g)
 	if (_iosurface != NULL) {
 		return (uint8_t *)IOSurfaceGetBaseAddressOfPlane(_iosurface, _iosurfacePlane) ?: (uint8_t *)IOSurfaceGetBaseAddress(_iosurface);
 	}
+	if (_mem == NULL && _memSize != 0) {
+		@synchronized (self) {
+			_mem = _mem ?: calloc(1, _memSize);
+		}
+	}
 	return _mem;
+}
+
+/* what the texture holds is on the GPU, and the CPU's copy (if there is one at all) is behind it */
+- (lvmtl_res *)lv_onGPU
+{
+	return _iosurface == NULL && _memOwner == nil && _gpu != NULL && (_gpuWritten || _mem == NULL) ? [self lv_gpuRes] : NULL;
 }
 
 - (IOSurfaceRef)iosurface { return _iosurface; }
@@ -987,18 +997,35 @@ lv_diag_check(id enc, const struct lvmtl_api *g)
 		    bytesPerImage:bpi];
 		return;
 	}
-	(void)bpi;
-	uint8_t *base = [self lv_base];
-	NSUInteger bw, bh, bb;
-	lv_block(_pixelFormat, &bw, &bh, &bb);
-	if (level != 0 || base == NULL || bytes == NULL || slice >= _slices || region.origin.x >= _width) {
+	const BOOL solid = _textureType == MTLTextureType3D;
+	const NSUInteger first = solid ? region.origin.z : slice;
+	if (level != 0 || bytes == NULL || first >= _slices || region.origin.x >= _width || region.origin.y >= _height) {
 		return;
 	}
-	base += _rowBytes * _rows * slice;
+	const NSUInteger planes = solid ? MIN(region.size.depth, _slices - first) : 1;
+	NSUInteger bw, bh, bb;
+	lv_block(_pixelFormat, &bw, &bh, &bb);
+	lvmtl_res *gpu = [self lv_onGPU];
+	if (gpu != NULL) {
+		/* straight into the GPU's texture: it holds what the CPU's copy does not */
+		const NSUInteger w = MIN(region.size.width, _width - region.origin.x), h = MIN(region.size.height, _height - region.origin.y);
+		const size_t row = bpr != 0 ? bpr : (w + bw - 1) / bw * bb;
+		lv_gpu()->texture_upload(gpu, 0, solid ? 0 : (unsigned)slice, (unsigned)region.origin.x, (unsigned)region.origin.y,
+		    solid ? (unsigned)first : 0, (unsigned)w, (unsigned)h, (unsigned)planes, bytes, row,
+		    bpi != 0 ? bpi : row * ((h + bh - 1) / bh));
+		return;
+	}
+	uint8_t *base = [self lv_base];
+	if (base == NULL) {
+		return;
+	}
 	NSUInteger ox = region.origin.x / bw * bb, oy = region.origin.y / bh, rows = (region.size.height + bh - 1) / bh;
 	NSUInteger w = MIN((region.size.width + bw - 1) / bw * bb, _rowBytes - ox);
-	for (NSUInteger y = 0; y < rows && oy + y < _rows; y++) {
-		memcpy(base + (oy + y) * _rowBytes + ox, (const uint8_t *)bytes + y * bpr, MIN(w, bpr ? bpr : w));
+	for (NSUInteger z = 0; z < planes; z++) {
+		uint8_t *to = base + _rowBytes * _rows * (first + z);
+		for (NSUInteger y = 0; y < rows && oy + y < _rows; y++) {
+			memcpy(to + (oy + y) * _rowBytes + ox, (const uint8_t *)bytes + z * bpi + y * bpr, MIN(w, bpr ? bpr : w));
+		}
 	}
 	_dirty = YES;
 }
@@ -1016,29 +1043,39 @@ lv_diag_check(id enc, const struct lvmtl_api *g)
 		    slice:slice + _viewSlice];
 		return;
 	}
-	(void)bpi;
+	const BOOL solid = _textureType == MTLTextureType3D;
+	const NSUInteger first = solid ? region.origin.z : slice;
+	if (first >= _slices || out == NULL) {
+		return;
+	}
+	const NSUInteger planes = solid ? MIN(region.size.depth, _slices - first) : 1;
 	const struct lvmtl_api *g = lv_gpu();
-	if (_gpuWritten && _gpu != NULL && g != NULL && g->texture_download != NULL && _iosurface == NULL) {
+	lvmtl_res *gpu = [self lv_onGPU] ?: (_gpuWritten && _iosurface == NULL ? _gpu : NULL);
+	if (gpu != NULL && g->texture_download != NULL) {
 		static int told;
 		if (told++ < 4) {
 			fprintf(stderr, "LVMetal: getBytes %lux%lu of a GPU-drawn %lux%lu texture (read back from the GPU)\n",
 			    (unsigned long)region.size.width, (unsigned long)region.size.height, (unsigned long)_width, (unsigned long)_height);
 		}
-		g->texture_download(_gpu, (unsigned)level, (unsigned)slice, (unsigned)region.origin.x, (unsigned)region.origin.y,
-		    (unsigned)region.size.width, (unsigned)region.size.height, out, bpr);
+		for (NSUInteger z = 0; z < planes; z++) {
+			g->texture_download(gpu, (unsigned)level, (unsigned)(first + z), (unsigned)region.origin.x, (unsigned)region.origin.y,
+			    (unsigned)region.size.width, (unsigned)region.size.height, (uint8_t *)out + z * bpi, bpr);
+		}
 		return;
 	}
 	uint8_t *base = [self lv_base];
 	NSUInteger bw, bh, bb;
 	lv_block(_pixelFormat, &bw, &bh, &bb);
-	if (level != 0 || base == NULL || out == NULL || slice >= _slices || region.origin.x >= _width) {
+	if (level != 0 || base == NULL || region.origin.x >= _width) {
 		return;
 	}
-	base += _rowBytes * _rows * slice;
 	NSUInteger ox = region.origin.x / bw * bb, oy = region.origin.y / bh, rows = (region.size.height + bh - 1) / bh;
 	NSUInteger w = MIN((region.size.width + bw - 1) / bw * bb, _rowBytes - ox);
-	for (NSUInteger y = 0; y < rows && oy + y < _rows; y++) {
-		memcpy((uint8_t *)out + y * bpr, base + (oy + y) * _rowBytes + ox, MIN(w, bpr ? bpr : w));
+	for (NSUInteger z = 0; z < planes; z++) {
+		const uint8_t *from = base + _rowBytes * _rows * (first + z);
+		for (NSUInteger y = 0; y < rows && oy + y < _rows; y++) {
+			memcpy((uint8_t *)out + z * bpi + y * bpr, from + (oy + y) * _rowBytes + ox, MIN(w, bpr ? bpr : w));
+		}
 	}
 }
 

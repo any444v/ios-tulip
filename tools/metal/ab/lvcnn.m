@@ -75,32 +75,33 @@ one(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *only, int k, int in, i
 	const double ms = (CFAbsoluteTimeGetCurrent() - t0) * 1e3;
 	[di readBytes:rp dataLayout:MPSDataLayoutHeightxWidthxFeatureChannels imageIndex:0];
 	double worst = 0, sum = 0;
-	int bad = 0, wx = 0, wy = 0, wo = 0;
+	int bad = 0, other = 0, wx = 0, wy = 0, wo = 0;
 	for (int y = 0; y < dh; y++) {
 		for (int x = 0; x < dw; x++) {
 			for (int o = 0; o < out; o++) {
-				double v = bp[o];
+				double both[2] = { bp[o], bp[o] };      /* with a zero edge, with a clamped one */
 				const int g0 = o / (out / groups) * gi;
 				for (int ky = 0; ky < k; ky++) {
 					for (int kx = 0; kx < k; kx++) {
-						int sx = x * stride + kx - k / 2, sy = y * stride + ky - k / 2;
-						if (clamp) {
-							sx = MIN(MAX(sx, 0), SW - 1);
-							sy = MIN(MAX(sy, 0), SH - 1);
-						} else if (sx < 0 || sy < 0 || sx >= SW || sy >= SH) {
-							continue;
-						}
+						const int ox = x * stride + kx - k / 2, oy = y * stride + ky - k / 2;
+						const int sx = MIN(MAX(ox, 0), SW - 1), sy = MIN(MAX(oy, 0), SH - 1);
+						double t = 0;
 						for (int i = 0; i < gi; i++) {
-							v += (double)wp[((o * k + ky) * k + kx) * gi + i] * (double)sp[(sy * SW + sx) * in + g0 + i];
+							t += (double)wp[((o * k + ky) * k + kx) * gi + i] * (double)sp[(sy * SW + sx) * in + g0 + i];
 						}
+						both[1] += t;
+						both[0] += sx == ox && sy == oy ? t : 0;
 					}
 				}
-				if (neuron == MPSCNNNeuronTypeReLU && v < 0) {
-					v *= 0.25;
-				} else if (neuron == MPSCNNNeuronTypeSigmoid) {
-					v = 1 / (1 + exp(-v));
+				for (int m = 0; m < 2; m++) {
+					if (neuron == MPSCNNNeuronTypeReLU && both[m] < 0) {
+						both[m] *= 0.25;
+					} else if (neuron == MPSCNNNeuronTypeSigmoid) {
+						both[m] = 1 / (1 + exp(-both[m]));
+					}
 				}
-				const double e = fabs(v - (double)rp[(y * dw + x) * out + o]);
+				const double got = (double)rp[(y * dw + x) * out + o], v = both[clamp], e = fabs(v - got);
+				other += !(fabs(both[!clamp] - got) < 0.03);
 				sum += fabs(v);
 				bad += !(e < 0.03);
 				if (!(e <= worst)) {
@@ -110,8 +111,9 @@ one(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *only, int k, int in, i
 			}
 		}
 	}
-	printf("%s %s: %d of %d wrong, worst %.4f at %d,%d channel %d, mean %.3f, %.1f ms%s\n", bad ? "BAD " : "OK  ", line, bad, dw * dh * out,
-	    worst, wx, wy, wo, sum / (dw * dh * out), ms, cb.error != nil ? " (command buffer error)" : "");
+	printf("%s %s: %d of %d wrong, worst %.4f at %d,%d channel %d, mean %.3f, %.1f ms%s%s\n", bad ? "BAD " : "OK  ", line, bad, dw * dh * out,
+	    worst, wx, wy, wo, sum / (dw * dh * out), ms, cb.error != nil ? " (command buffer error)" : "",
+	    bad && !other ? (clamp ? ", all as with a zero edge" : ", all as with a clamped edge") : "");
 	fflush(stdout);
 	return bad == 0;
 }

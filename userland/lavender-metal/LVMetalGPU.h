@@ -36,6 +36,8 @@ struct lvmtl_api {
 	void *(*velems_create)(void *, const struct lvmtl_attr *, unsigned);
 	void *(*air_nir)(const void *, size_t, const struct lvmtl_spec *, unsigned, struct lvmtl_air_info *, size_t *);
 	void *(*shader_create_fs)(const void *, size_t, const uint32_t *, const uint32_t *);
+	void *(*shader_create_kept)(int, const void *, size_t);
+	void (*texture_zero)(lvmtl_res *);
 };
 
 /* NULL: CPU-only (no libOSMesa entry points, no GPU in this process, or boot-arg lv_metal_gpu=0) */
@@ -63,6 +65,7 @@ void lv_library_note(const void *bytes, size_t size, id owner);
 /* checksum of the kept shader files; the Mesa build they are for */
 uint64_t lv_sum64(const void *p, size_t n);
 uint64_t lv_mesa_id(void);
+NSString *lv_kept_file(NSString *kind, uint64_t key);
 
 /* a function translated on the phone from its AIR (LVMetalAIR.m): what the shader cache has not got */
 @interface LVAirShader : NSObject {

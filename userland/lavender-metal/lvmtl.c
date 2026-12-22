@@ -10,11 +10,14 @@
  *    holds the pointers.
  *  - viewport: Metal's top-left origin -> scale y negative; clip z 0..1 (clip_halfz), pixel centres at .5.
  */
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <unistd.h>
 
 #include "pipe/p_context.h"
 #include "pipe/p_defines.h"
@@ -26,6 +29,7 @@
 #include "util/u_sampler.h"
 #include "util/format/u_format.h"
 #include "util/blob.h"
+#include "util/mesa-sha1.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_serialize.h"
 #include "compiler/glsl_types.h"
@@ -98,8 +102,10 @@ static unsigned vs_in_n, vs_in_cap;
 struct cso_info {
    void *cso, *slow;
    struct lv_params k;
-   void *nir;
+   const void *nir;     /* before lv_params_to_consts */
    size_t nir_size;
+   bool borrowed;       /* nir is the caller's (lvmtl_shader_create_kept): not to be freed */
+   bool raw;            /* nir is as it came to lvmtl_shader_create: without tg4_nudge */
 };
 static struct cso_info *cso_infos;
 static unsigned cso_n, cso_cap;
@@ -304,27 +310,262 @@ vs_find(void *cso)
    return NULL;
 }
 
-/* finalized NIR -> the driver's CSO for the stage */
+/*
+ * A store of what a kernel takes long to make: mediaserverd prepares a hundred and seventy of them at its start, 30 seconds of
+ * the processor each time. Small files in the process' temporary directory: a kernel's finished NIR ("fin", below) and
+ * the driver's code (ir3_disk_cache.c, through ir3_lv_cache_get and _put). A file: the head, then the data.
+ */
+struct store_head {
+   uint64_t id, sum;
+   uint8_t key[20];
+   uint32_t size;
+};
+static char store_dir[1024];
+static uint64_t store_id;
+extern void *(*ir3_lv_cache_get)(const uint8_t *key, size_t *size);     /* (userland/mesa/freedreno-ir3-cache.patch) */
+extern void (*ir3_lv_cache_put)(const uint8_t *key, const void *data, size_t size);
+extern int ir3_lv_atomic_order;   /* (userland/mesa/freedreno-a5xx-atomic.patch) */
+
+static uint64_t
+store_sum(const void *p, size_t n)
+{
+   const uint8_t *b = p;
+   uint64_t h = 1469598103934665603ull ^ n, w;
+   for (; n >= 8; n -= 8, b += 8) {
+      memcpy(&w, b, 8);
+      h = (h ^ w) * 1099511628211ull;
+      h ^= h >> 32;
+   }
+   for (; n; n--, b++)
+      h = (h ^ *b) * 1099511628211ull;
+   return h;
+}
+
+/* (what else the code hangs on, besides the build and the shader: into every file's id) */
+static uint64_t
+store_ident(void)
+{
+   const char *nop = getenv("FD_IR3_ENDNOP");
+   return store_id * 31 + (unsigned)ir3_lv_atomic_order * 7u + (nop ? (unsigned)atoi(nop) + 1u : 0u);
+}
+
+static void
+store_name(char *to, size_t n, const uint8_t *key, const char *end)
+{
+   uint64_t k;
+   memcpy(&k, key, 8);
+   snprintf(to, n, "%s/lvbin-%08x-%016llx.%s", store_dir, (unsigned)store_id, (unsigned long long)k, end);
+}
+
 static void *
-make_cso(int stage, nir_shader *nir)
+store_get(const uint8_t *key, size_t *size)
+{
+   char name[1100];
+   struct store_head h;
+   void *data = NULL;
+   *size = 0;
+   store_name(name, sizeof(name), key, "bin");
+   int fd = open(name, O_RDONLY | O_CLOEXEC);
+   if (fd < 0)
+      return NULL;
+   if (read(fd, &h, sizeof(h)) == (ssize_t)sizeof(h) && h.id == store_ident() && !memcmp(h.key, key, sizeof(h.key)) &&
+       h.size && h.size < (64u << 20) && (data = malloc(h.size))) {
+      /* (a file cut short by a hard reset has another sum) */
+      if (read(fd, data, h.size) != (ssize_t)h.size || store_sum(data, h.size) != h.sum) {
+         free(data);
+         data = NULL;
+      } else {
+         *size = h.size;
+      }
+   }
+   close(fd);
+   return data;
+}
+
+static void
+store_put(const uint8_t *key, const void *data, size_t size)
+{
+   static int failed;
+   char name[1100], tmp[1100], end[24];
+   struct store_head h = { .id = store_ident(), .sum = store_sum(data, size), .size = (uint32_t)size };
+   if (failed > 2)
+      return;
+   memcpy(h.key, key, sizeof(h.key));
+   snprintf(end, sizeof(end), "%d", (int)getpid());
+   store_name(name, sizeof(name), key, "bin");
+   store_name(tmp, sizeof(tmp), key, end);
+   int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+   bool ok = fd >= 0 && write(fd, &h, sizeof(h)) == (ssize_t)sizeof(h) && write(fd, data, size) == (ssize_t)size;
+   if (fd >= 0)
+      close(fd);
+   if (ok && rename(tmp, name) == 0)
+      return;
+   if (failed++ == 0)
+      fprintf(stderr, "lvmtl: a compiled shader is not kept in %s: %s\n", store_dir, strerror(errno));
+   if (fd >= 0)
+      unlink(tmp);
+}
+
+/* where to keep compiled shaders, and the id of this build (LVMetal's lv_mesa_id) */
+LVMTL_EXPORT void
+lvmtl_set_store(const char *dir, uint64_t id)
+{
+   if (!dir || !*dir || strlen(dir) >= sizeof(store_dir))
+      return;
+   LOCK;
+   snprintf(store_dir, sizeof(store_dir), "%s", dir);
+   for (size_t n = strlen(store_dir); n > 1 && store_dir[n - 1] == '/'; n--)
+      store_dir[n - 1] = 0;
+   store_id = id;
+   ir3_lv_cache_get = store_get;
+   ir3_lv_cache_put = store_put;
+   UNLOCK;
+}
+
+/*
+ * A kernel's NIR when nothing is left to do but its code: parameters made constants, the driver's clean-up done.
+ */
+struct fin_head {
+   struct lv_params k;
+   uint32_t consts;     /* lv_params_to_consts did something: the NIR before it is needed for kernel_slow */
+};
+
+static int
+arg_nudge(void)
 {
    static int nudge = -1;
    if (nudge < 0)
       nudge = lower_arg("lv_tg4_nudge=");
-   if (nudge)
-      NIR_PASS_V(nir, nir_shader_instructions_pass, tg4_nudge, nir_metadata_control_flow, NULL);
+   return nudge;
+}
+
+static int
+arg_params(void)
+{
    static int params = -1;
    if (params < 0)
       params = lower_arg("lv_params=");        /* (0: every thread loads the parameters, as before) */
+   return params;
+}
+
+static void
+fin_key(uint8_t *key, const void *data, size_t size)
+{
+   const uint32_t how[3] = { 0x316e6966 /* "fin1" */, (uint32_t)arg_nudge(), (uint32_t)arg_params() };
+   struct mesa_sha1 ctx;
+   _mesa_sha1_init(&ctx);
+   _mesa_sha1_update(&ctx, how, sizeof(how));
+   _mesa_sha1_update(&ctx, data, size);
+   _mesa_sha1_final(&ctx, key);
+}
+
+/* ... returned as it reads back: the driver's key of its code is made from the NIR, and is to be the same next time */
+static nir_shader *
+fin_put(const uint8_t *key, const struct cso_info *info, nir_shader *nir)
+{
+   const struct fin_head h = { .k = info->k, .consts = info->nir != NULL };
+   struct blob b;
+   blob_init(&b);
+   blob_write_bytes(&b, &h, sizeof(h));
+   while (b.size % 16)
+      blob_write_uint8(&b, 0);
+   const size_t at = b.size;
+   struct blob n;
+   blob_init(&n);          /* (a blob of its own: its alignment counts from its start) */
+   nir_serialize(&n, nir, true);
+   blob_write_bytes(&b, n.data, n.size);
+   if (!b.out_of_memory && !n.out_of_memory && b.size == at + n.size) {
+      struct blob_reader r;
+      blob_reader_init(&r, n.data, n.size);
+      nir_shader *back = nir_deserialize(NULL, nir->options, &r);
+      if (back && !r.overrun) {
+         store_put(key, b.data, b.size);
+         ralloc_free(nir);
+         nir = back;
+      } else {
+         ralloc_free(back);
+      }
+   }
+   blob_finish(&n);
+   blob_finish(&b);
+   return nir;
+}
+
+static void *
+kernel_cso(nir_shader *nir, struct cso_info *info)
+{
+   struct pipe_compute_state cs = { .ir_type = PIPE_SHADER_IR_NIR, .prog = nir,
+                                    .static_shared_mem = nir->info.shared_size };
+   info->cso = pctx->create_compute_state(pctx, &cs);
+   if (info->cso)
+      cso_note(info);
+   else if (!info->borrowed)
+      free((void *)info->nir);
+   return info->cso;
+}
+
+/* a kernel finished in an earlier process, NULL: not kept. data: its NIR as the caller has it, kept: for good */
+static void *
+fin_get(const uint8_t *key, const void *data, size_t size, bool kept)
+{
+   const size_t at = (sizeof(struct fin_head) + 15) & ~(size_t)15;
+   size_t n;
+   uint8_t *f = store_get(key, &n);
+   struct fin_head h;
+   void *cso = NULL;
+   if (f && n > at) {
+      memcpy(&h, f, sizeof(h));
+      struct cso_info info = { .k = h.k };
+      struct blob_reader r;
+      blob_reader_init(&r, f + at, n - at);
+      nir_shader *nir = nir_deserialize(NULL, screen->get_compiler_options(screen, PIPE_SHADER_IR_NIR, PIPE_SHADER_COMPUTE), &r);
+      if (nir && !r.overrun && nir->info.stage == MESA_SHADER_COMPUTE) {
+         if (h.consts) {
+            info.nir = kept ? data : malloc(size);
+            info.nir_size = size;
+            info.borrowed = kept;
+            info.raw = true;
+            if (!kept)
+               memcpy((void *)info.nir, data, size);
+         }
+         cso = kernel_cso(nir, &info);
+      } else {
+         ralloc_free(nir);
+      }
+   }
+   free(f);
+   return cso;
+}
+
+/* finalized NIR -> the driver's CSO for the stage. src (NULL: not known): what a kernel's NIR was read from */
+struct cso_src {
+   const void *data;
+   size_t size;
+   bool kept;
+   const uint8_t *key;
+};
+
+static void *
+make_cso(int stage, nir_shader *nir, const struct cso_src *src)
+{
+   if (arg_nudge())
+      NIR_PASS_V(nir, nir_shader_instructions_pass, tg4_nudge, nir_metadata_control_flow, NULL);
    struct cso_info info = { 0 };
-   if (stage == 2 && params) {
+   if (stage == 2 && arg_params() && src && src->kept) {
+      if (lv_params_to_consts(nir, &info.k)) {
+         info.nir = src->data;
+         info.nir_size = src->size;
+         info.borrowed = info.raw = true;
+      }
+   } else if (stage == 2 && arg_params()) {
       struct blob b;
       blob_init(&b);
       nir_serialize(&b, nir, false);
       if (!b.out_of_memory && lv_params_to_consts(nir, &info.k)) {
-         info.nir = malloc(b.size);
+         void *copy = malloc(b.size);
+         memcpy(copy, b.data, b.size);
+         info.nir = copy;
          info.nir_size = b.size;
-         memcpy(info.nir, b.data, b.size);
       }
       blob_finish(&b);
    } else {
@@ -337,14 +578,9 @@ make_cso(int stage, nir_shader *nir)
       free(err);
    }
    if (stage == 2) {
-      struct pipe_compute_state cs = { .ir_type = PIPE_SHADER_IR_NIR, .prog = nir,
-                                       .static_shared_mem = nir->info.shared_size };
-      info.cso = pctx->create_compute_state(pctx, &cs);
-      if (info.cso)
-         cso_note(&info);
-      else
-         free(info.nir);
-      return info.cso;
+      if (src && src->key && !err)
+         nir = fin_put(src->key, &info, nir);
+      return kernel_cso(nir, &info);
    }
    struct pipe_shader_state s = { .type = PIPE_SHADER_IR_NIR, .ir.nir = nir };
    if (stage == 1) {
@@ -371,7 +607,6 @@ make_cso(int stage, nir_shader *nir)
 }
 
 extern int ir3_shader_debug;   /* (enum ir3_shader_debug in ir3_compiler.h) */
-extern int ir3_lv_atomic_order;   /* (userland/mesa/freedreno-a5xx-atomic.patch) */
 
 static int cs_atomic_test;
 
@@ -396,16 +631,24 @@ lvmtl_set_debug(unsigned ir3_flags)
    fprintf(stderr, "lvmtl: ir3_shader_debug %#x\n", ir3_flags);
 }
 
-LVMTL_EXPORT void *
-lvmtl_shader_create(int stage, const void *data, size_t size)
+static void *
+shader_create(int stage, const void *data, size_t size, bool kept)
 {
    if (stage < 0 || stage > 2)
       return NULL;
    gl_shader_stage st = gl_stages[stage];
-   int fragment = stage == 1;
    void *cso = NULL;
+   uint8_t key[20];
    LOCK;
-   (void)fragment;
+   const bool store = stage == 2 && store_dir[0] && !ir3_shader_debug;
+   if (store) {
+      fin_key(key, data, size);
+      cso = fin_get(key, data, size, kept);
+      if (cso) {
+         UNLOCK;
+         return cso;
+      }
+   }
    const nir_shader_compiler_options *o = screen->get_compiler_options(screen, PIPE_SHADER_IR_NIR, pipe_stages[stage]);
    struct blob_reader r;
    blob_reader_init(&r, data, size);
@@ -413,12 +656,25 @@ lvmtl_shader_create(int stage, const void *data, size_t size)
    if (r.overrun)
       fprintf(stderr, "lvmtl: a shader of %zu bytes is cut short: not used\n", size);
    if (nir && !r.overrun && nir->info.stage == st) {
-      cso = make_cso(stage, nir);
+      const struct cso_src src = { .data = data, .size = size, .kept = kept, .key = store ? key : NULL };
+      cso = make_cso(stage, nir, &src);
    } else if (nir) {
       ralloc_free(nir);
    }
    UNLOCK;
    return cso;
+}
+
+LVMTL_EXPORT void *
+lvmtl_shader_create(int stage, const void *data, size_t size)
+{
+   return shader_create(stage, data, size, false);
+}
+
+LVMTL_EXPORT void *
+lvmtl_shader_create_kept(int stage, const void *data, size_t size)
+{
+   return shader_create(stage, data, size, true);
 }
 
 LVMTL_EXPORT void *
@@ -443,7 +699,7 @@ lvmtl_shader_spirv2(int stage, const uint32_t *words, size_t nwords, const char 
    nir_shader *nir = lv_spirv_lower_map(words, nwords, gl_stages[stage], entry, sp, nspec, o, slotmap ? &map : NULL);
    LOCK;
    if (nir)
-      cso = make_cso(stage, nir);
+      cso = make_cso(stage, nir, NULL);
    if (slotmap)
       memcpy(slotmap, &map, sizeof(map));
    UNLOCK;
@@ -534,7 +790,7 @@ lvmtl_shader_create_fs(const void *data, size_t size, const uint32_t *vs_vary, c
       return NULL;
    lv_air_link_stages(nir, vs_vary, fs_vary);
    LOCK;
-   void *cso = make_cso(1, nir);
+   void *cso = make_cso(1, nir, NULL);
    UNLOCK;
    return cso;
 }
@@ -547,7 +803,8 @@ lvmtl_shader_destroy(void *shader, int stage)
    if (ci) {
       if (ci->slow)
          pctx->delete_compute_state(pctx, ci->slow);
-      free(ci->nir);
+      if (!ci->borrowed)
+         free((void *)ci->nir);
       *ci = cso_infos[--cso_n];
    }
    if (stage == 2)
@@ -839,6 +1096,28 @@ lvmtl_texture_create(unsigned format, unsigned type, unsigned w, unsigned h, uns
       return NULL;
    }
    return r;
+}
+
+extern bool fd_lv_zero(struct pipe_resource *prsc);   /* (userland/mesa/freedreno-lvzero.patch) */
+
+/* a texture just made: all of it zeros, as iOS' are */
+LVMTL_EXPORT void
+lvmtl_texture_zero(lvmtl_res *tex)
+{
+   struct pipe_resource *pr = tex->pr;
+   LOCK;
+   if (!fd_lv_zero(pr)) {
+      const unsigned row = util_format_get_stride(pr->format, pr->width0);
+      const size_t image = (size_t)row * util_format_get_nblocksy(pr->format, pr->height0);
+      void *none = calloc(1, image);
+      for (unsigned i = 0; none && i < (pr->target == PIPE_TEXTURE_3D ? pr->depth0 : pr->array_size); i++) {
+         struct pipe_box box;
+         u_box_3d(0, 0, i, pr->width0, pr->height0, 1, &box);
+         pctx->texture_subdata(pctx, pr, 0, PIPE_MAP_WRITE, &box, none, row, image);
+      }
+      free(none);
+   }
+   UNLOCK;
 }
 
 static struct lv_mem *surface_mems;
@@ -1771,11 +2050,14 @@ kernel_slow(struct cso_info *ci)
    struct blob_reader r;
    blob_reader_init(&r, ci->nir, ci->nir_size);
    nir_shader *nir = nir_deserialize(NULL, o, &r);
+   if (ci->raw && arg_nudge())
+      NIR_PASS_V(nir, nir_shader_instructions_pass, tg4_nudge, nir_metadata_control_flow, NULL);
    char *err = screen->finalize_nir(screen, nir);
    free(err);
    struct pipe_compute_state cs = { .ir_type = PIPE_SHADER_IR_NIR, .prog = nir, .static_shared_mem = nir->info.shared_size };
    ci->slow = pctx->create_compute_state(pctx, &cs);
-   free(ci->nir);
+   if (!ci->borrowed)
+      free((void *)ci->nir);
    ci->nir = NULL;
    static int told;
    if (told++ < 8)

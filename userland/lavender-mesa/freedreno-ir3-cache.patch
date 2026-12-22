@@ -1,0 +1,155 @@
+lavender: compiled compute shaders are kept on disk, and their NIR is not kept in memory.
+
+Mesa's own disk cache wants a build id note, which a Mach-O library lacks, and a directory of the user's. Here ir3's part of it
+(the variant written out and read back) goes to a store given by LVMetal (lvmtl_set_store): small files in the process'
+temporary directory. mediaserverd prepares about 170 kernels at its start, 30 seconds of the processor every time.
+
+A compute shader has one variant on a5xx (the empty key): with ir3_lv_pack_nir its NIR goes once that is made. Others are
+serialized as before (freedreno-a5xx-packnir.patch).
+
+diff --color -ruN mu.orig/src/freedreno/ir3/ir3_disk_cache.c mu/src/freedreno/ir3/ir3_disk_cache.c
+--- mu.orig/src/freedreno/ir3/ir3_disk_cache.c	2026-12-22 17:18:31.047889552 +0500
++++ mu/src/freedreno/ir3/ir3_disk_cache.c	2026-12-22 17:18:31.060938008 +0500
+@@ -27,6 +27,23 @@
+  * their draw-pass counterpart, both variants are serialized together.
+  */
+ 
++/*
++ * lavender: Mesa's own disk cache asks for a build id note, which a Mach-O
++ * library lacks, and for a directory of the user's. LVMetal gives its own
++ * store instead (lvmtl_set_cache): small files in the process' temporary
++ * directory. key: 20 bytes, already with the id of this very build in it.
++ */
++void *(*ir3_lv_cache_get)(const uint8_t *key, size_t *size) = NULL;
++void (*ir3_lv_cache_put)(const uint8_t *key, const void *data, size_t size) = NULL;
++
++static bool
++lv_cache_on(const struct ir3_shader *shader)
++{
++   /* (a compute shader's: what keeps a camera's start busy. Its code dumped: compiled, to be seen) */
++   return ir3_lv_cache_get && ir3_lv_cache_put && !ir3_shader_debug &&
++          shader->type == MESA_SHADER_COMPUTE;
++}
++
+ void
+ ir3_disk_cache_init(struct ir3_compiler *compiler)
+ {
+@@ -52,7 +69,7 @@
+ ir3_disk_cache_init_shader_key(struct ir3_compiler *compiler,
+                                struct ir3_shader *shader)
+ {
+-   if (!compiler->disk_cache)
++   if (!compiler->disk_cache && !lv_cache_on(shader))
+       return;
+ 
+    struct mesa_sha1 ctx;
+@@ -97,8 +114,11 @@
+    blob_write_bytes(&blob, &v->key, sizeof(v->key));
+    blob_write_uint8(&blob, v->binning_pass);
+ 
+-   disk_cache_compute_key(shader->compiler->disk_cache, blob.data, blob.size,
+-                          cache_key);
++   if (shader->compiler->disk_cache)
++      disk_cache_compute_key(shader->compiler->disk_cache, blob.data, blob.size,
++                             cache_key);
++   else
++      _mesa_sha1_compute(blob.data, blob.size, cache_key);
+ 
+    blob_finish(&blob);
+ }
+@@ -198,7 +218,7 @@
+ ir3_disk_cache_retrieve(struct ir3_shader *shader,
+                         struct ir3_shader_variant *v)
+ {
+-   if (!shader->compiler->disk_cache)
++   if (!shader->compiler->disk_cache && !lv_cache_on(shader))
+       return false;
+ 
+    cache_key cache_key;
+@@ -212,7 +232,9 @@
+    }
+ 
+    size_t size;
+-   void *buffer = disk_cache_get(shader->compiler->disk_cache, cache_key, &size);
++   void *buffer = shader->compiler->disk_cache ?
++      disk_cache_get(shader->compiler->disk_cache, cache_key, &size) :
++      ir3_lv_cache_get(cache_key, &size);
+ 
+    if (debug)
+       fprintf(stderr, "%s\n", buffer ? "found" : "missing");
+@@ -237,7 +259,7 @@
+ ir3_disk_cache_store(struct ir3_shader *shader,
+                      struct ir3_shader_variant *v)
+ {
+-   if (!shader->compiler->disk_cache)
++   if (!shader->compiler->disk_cache && !lv_cache_on(shader))
+       return;
+ 
+    cache_key cache_key;
+@@ -258,6 +280,9 @@
+    if (v->binning)
+       store_variant(&blob, v->binning);
+ 
+-   disk_cache_put(shader->compiler->disk_cache, cache_key, blob.data, blob.size, NULL);
++   if (shader->compiler->disk_cache)
++      disk_cache_put(shader->compiler->disk_cache, cache_key, blob.data, blob.size, NULL);
++   else if (!blob.out_of_memory)
++      ir3_lv_cache_put(cache_key, blob.data, blob.size);
+    blob_finish(&blob);
+ }
+diff --color -ruN mu.orig/src/freedreno/ir3/ir3_shader.c mu/src/freedreno/ir3/ir3_shader.c
+--- mu.orig/src/freedreno/ir3/ir3_shader.c	2026-12-22 17:18:31.048038941 +0500
++++ mu/src/freedreno/ir3/ir3_shader.c	2026-12-22 17:18:31.058620235 +0500
+@@ -448,7 +448,18 @@
+    if (!ir3_lv_pack_nir)
+       return;
+    mtx_lock(&shader->variants_lock);
+-   if (!shader->lv_packed && shader->nir_finalized) {
++   if (shader->type == MESA_SHADER_COMPUTE && shader->variants) {
++      /* (a5xx compute shaders have one variant, of the empty key, and here it
++       *  is: a hundred convolutions' NIR was 15 MB for nothing) */
++      if (!shader->lv_dropped) {
++         shader->lv_dropped = true;
++         exec_list_make_empty(&nir->functions);
++         exec_list_make_empty(&nir->variables);
++         nir->constant_data = NULL;
++         nir->constant_data_size = 0;
++         nir_sweep(nir);
++      }
++   } else if (!shader->lv_packed && shader->nir_finalized) {
+       struct blob blob;
+       blob_init(&blob);
+       nir_serialize(&blob, nir, true);
+@@ -488,7 +499,10 @@
+    mtx_lock(&shader->variants_lock);
+    struct ir3_shader_variant *v = shader_variant(shader, key);
+ 
+-   if (!v) {
++   if (!v && shader->lv_dropped) {
++      mesa_loge("lavender: another variant of compute shader %u asked for", shader->id);
++      v = shader->variants;
++   } else if (!v) {
+       /* compile new variant if it doesn't exist already: */
+       nir_shader *info = shader->nir;
+       if (shader->lv_packed) {
+diff --color -ruN mu.orig/src/freedreno/ir3/ir3_shader.h mu/src/freedreno/ir3/ir3_shader.h
+--- mu.orig/src/freedreno/ir3/ir3_shader.h	2026-12-22 17:18:31.048208069 +0500
++++ mu/src/freedreno/ir3/ir3_shader.h	2026-12-22 17:18:31.056013423 +0500
+@@ -995,6 +995,7 @@
+     */
+    void *lv_packed;
+    size_t lv_packed_size;
++   bool lv_dropped;     /* (a compute shader's: nothing else will be compiled) */
+    struct ir3_stream_output_info stream_output;
+ 
+    /* per shader stage specific info: */
+@@ -1147,6 +1148,9 @@
+ 
+ void *ir3_shader_assemble(struct ir3_shader_variant *v);
+ extern int ir3_lv_pack_nir;
++/* lavender (ir3_disk_cache.c): LVMetal's own store of compiled shaders */
++extern void *(*ir3_lv_cache_get)(const uint8_t *key, size_t *size);
++extern void (*ir3_lv_cache_put)(const uint8_t *key, const void *data, size_t size);
+ void ir3_lv_shader_pack(struct ir3_shader *shader);
+ 
+ struct ir3_shader_variant *

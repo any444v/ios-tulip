@@ -41,7 +41,8 @@ NSUInteger lv_bpp(MTLPixelFormat f);
 
 @interface LVTexture : LVObject <MTLTexture, LVGPUResource> {
 @public
-	uint8_t *_mem;
+	uint8_t *_mem;                  /* the CPU's copy, from its first use of it (-lv_base): most textures are the GPU's alone */
+	size_t _memSize;
 	IOSurfaceRef _iosurface;
 	NSUInteger _iosurfacePlane, _rowBytes, _slices, _rows;
 	lvmtl_res *_gpu;                /* stage 3: made at first GPU use; CPU writes uploaded when _dirty */
