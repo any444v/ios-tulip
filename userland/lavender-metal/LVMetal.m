@@ -947,7 +947,10 @@ lv_pbdiag_install(void)
 - (BOOL)supportsFeatureSet:(MTLFeatureSet)set
 {
 	BOOL r = set <= 15;     /* iOS GPU families 1-4, v1-v5 (MTLFeatureSet_iOS_GPUFamily1_v1 .. GPUFamily4_v2) */
-	fprintf(stderr, "LVMetal: -supportsFeatureSet:%lu -> %d\n", (unsigned long)set, r);
+	static _Atomic uint64_t told;   /* (CoreAnimation asks at every pipeline) */
+	if (set < 64 && !(atomic_fetch_or(&told, 1ull << set) & (1ull << set))) {
+		fprintf(stderr, "LVMetal: -supportsFeatureSet:%lu -> %d\n", (unsigned long)set, r);
+	}
 	return r;
 }
 
@@ -987,6 +990,15 @@ lv_pbdiag_install(void)
 - (NSUInteger)maxTransferRate { return 0; }
 - (BOOL)areProgrammableSamplePositionsSupported { return NO; }
 - (BOOL)areRasterOrderGroupsSupported { return NO; }
+/*
+ * _MTLDevice works these out from the family. There are no tile shaders: CoreAnimation's render server makes its own at
+ * the start when it is told there are, and aborts when it gets none (backboardd, image s1). Memory for a tile's length
+ * only is no gain with frames drawn straight into memory (sysmem).
+ */
+- (BOOL)supportsTileShaders { return NO; }
+- (BOOL)supportsRasterOrderGroups { return NO; }
+- (BOOL)supportsRasterOrderGroupsColorAttachment { return NO; }
+- (BOOL)supportsMemorylessRenderTargets { return NO; }
 - (BOOL)isDepth24Stencil8PixelFormatSupported { return YES; }
 - (BOOL)supports32BitFloatFiltering { return YES; }
 - (BOOL)supports32BitMSAA { return NO; }
@@ -1293,6 +1305,16 @@ lv_mtl_new_library(id self, SEL cmd, id arg, NSError **error)
 {
 	(void)f;
 	return 64;
+}
+
+/*
+ * (MTLDeviceSPI) CoreAnimation makes linear textures of its images' own memory when their rows and address are multiples of
+ * this. Never in the window server: the image goes into a texture of its own, compressed (one copy either way,
+ * newBufferWithBytesNoCopy: above makes one).
+ */
+- (NSUInteger)deviceLinearReadOnlyTextureAlignmentBytes
+{
+	return strcmp(getprogname(), "backboardd") == 0 ? (NSUInteger)1 << 40 : 64;
 }
 
 - (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)f

@@ -284,6 +284,7 @@ lv_air_shader(id<MTLFunction> f, NSData *specs)
 	}
 	LVAirShader *s = [LVAirShader new];
 	s->_key = key;
+	s->_specs = specs;
 	const CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
 	NSString *file = lv_kept_file(@"lvair", key);
 	const bool kept = lv_air_kept(s, file);

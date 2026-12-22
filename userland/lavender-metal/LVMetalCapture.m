@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 
 #import "LVMetalObjects.h"
@@ -316,5 +317,185 @@ lv_capture(LVRenderEncoder *e, const struct lvmtl_pass *p, const struct lvmtl_ap
 		}
 		fprintf(stderr, "LVMetal: capture %d: %u draws, %ld bytes%s: %s\n", count, n, size, bad ? " (write error)" : "", path.UTF8String);
 		last = CFAbsoluteTimeGetCurrent();
+	}
+}
+
+/*
+ * tulip: what a process' next command buffers do, asked for while it runs (no boot-arg): the file /private/var/tmp/lvframe
+ * holding "NAME N" makes the process NAME write its next N command buffers to /private/var/tmp/lvframe.txt - a line for
+ * each encoder and each draw. Looked for once a second.
+ */
+bool lv_frame_timed;
+static FILE *lv_frame_file;
+
+void
+lv_frame_took(unsigned pass, double seconds)
+{
+	if (lv_frame_file != NULL) {
+		fprintf(lv_frame_file, "  took %u: %.2f ms\n", pass, seconds * 1e3);
+	}
+}
+
+/* a buffer's bytes for one of a draw's pointers or vertex buffers; NULL: not had, or fewer than n */
+static const uint8_t *
+lv_draw_bytes(NSDictionary *bufs, lvmtl_res *r, size_t off, size_t n)
+{
+	LVBuffer *b = r != NULL ? bufs[[NSValue valueWithPointer:r]] : nil;
+	return b != nil && b->_mem != NULL && off + n <= b.length ? (const uint8_t *)b->_mem + off : NULL;
+}
+
+/* where a draw of CoreAnimation's goes on its target (position: attribute 0, four floats; the matrix: the vertex function's
+ * first buffer) and the colour of its first vertex (attribute 3) */
+static void
+lv_draw_where(FILE *f, const struct lvmtl_draw *d, LVPipeline *p, NSDictionary *bufs)
+{
+	const struct lvmtl_attr *a = &p->_at[0], *c = &p->_at[3];
+	const unsigned slot = (unsigned)(d->vs.ptr[0] >> 32);
+	const float *m = slot < d->nssbo ? (const float *)lv_draw_bytes(bufs, d->ssbo[slot], (uint32_t)d->vs.ptr[0], 64) : NULL;
+	if (m == NULL || a->format == 0 || a->stride == 0 || d->count > 256) {
+		return;
+	}
+	const uint8_t *ix = d->index != NULL ? lv_draw_bytes(bufs, d->index, d->index_offset + (size_t)d->start * d->index_size,
+	    (size_t)d->count * d->index_size) : NULL;
+	float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+	for (unsigned i = 0; i < d->count; i++) {
+		size_t v = d->index == NULL ? d->start + i : ix == NULL ? 0 : d->index_size == 4 ? ((const uint32_t *)ix)[i] : ((const uint16_t *)ix)[i];
+		v += (size_t)d->base_vertex;
+		const float *q = (const float *)lv_draw_bytes(bufs, d->vb[0], d->vb_offset[0] + a->offset + v * a->stride, 16);
+		if (q == NULL) {
+			return;
+		}
+		const float w = m[3] * q[0] + m[7] * q[1] + m[11] * q[2] + m[15] * q[3];
+		const float x = d->viewport[0] + d->viewport[2] * ((m[0] * q[0] + m[4] * q[1] + m[8] * q[2] + m[12] * q[3]) / w + 1) / 2;
+		const float y = d->viewport[1] + d->viewport[3] * (1 - (m[1] * q[0] + m[5] * q[1] + m[9] * q[2] + m[13] * q[3]) / w) / 2;
+		x0 = MIN(x0, x); x1 = MAX(x1, x); y0 = MIN(y0, y); y1 = MAX(y1, y);
+	}
+	fprintf(f, "; at %.1f,%.1f to %.1f,%.1f", x0, y0, x1, y1);
+	const uint8_t *k = c->format != 0 ? lv_draw_bytes(bufs, d->vb[0], d->vb_offset[0] + c->offset, 16) : NULL;
+	if (k != NULL) {
+		fprintf(f, " colour fmt %u %08x %08x %08x %08x", c->format, ((const uint32_t *)k)[0], ((const uint32_t *)k)[1],
+		    ((const uint32_t *)k)[2], ((const uint32_t *)k)[3]);
+	}
+}
+
+void
+lv_frame_log(NSArray *passes, NSArray *drawables)
+{
+	static CFAbsoluteTime last;
+	static int left, no, timed;
+	FILE *f = lv_frame_file;
+	static NSMutableArray *seen;
+	const CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+	if (left == 0) {
+		if (lv_frame_timed || f != NULL) {      /* (the last one's times are written now) */
+			lv_frame_timed = false;
+			lv_frame_file = NULL;
+			if (f != NULL) {
+				fclose(f);
+			}
+		}
+		if (now - last < 1) {
+			return;
+		}
+		last = now;
+		FILE *ask = fopen("/private/var/tmp/lvframe", "r");
+		if (ask == NULL) {
+			return;
+		}
+		static struct timespec done;
+		struct stat st = { 0 };
+		if (fstat(fileno(ask), &st) != 0 || (st.st_mtimespec.tv_sec == done.tv_sec && st.st_mtimespec.tv_nsec == done.tv_nsec)) {
+			fclose(ask);
+			return;
+		}
+		done = st.st_mtimespec;                 /* (another user's file in a sticky directory: it stays) */
+		char who[64] = "";
+		int n = 0;
+		timed = 0;
+		const int got = fscanf(ask, "%63s %d %d", who, &n, &timed);
+		fclose(ask);
+		if (got < 2 || strcmp(who, getprogname()) != 0) {
+			return;
+		}
+		f = lv_frame_file = fopen("/private/var/tmp/lvframe.txt", "w");
+		left = f != NULL ? n : 0;
+		no = 0;
+		seen = [NSMutableArray array];
+		if (left <= 0) {
+			return;
+		}
+	}
+	lv_frame_timed = timed != 0;
+	fprintf(f, "== %d at %.4f: %lu encoders, %lu drawables\n", no++, now, (unsigned long)passes.count, (unsigned long)drawables.count);
+	for (id enc in passes) {
+		if (![enc isKindOfClass:[LVRenderEncoder class]]) {
+			fprintf(f, "  %s\n", object_getClassName(enc));
+			continue;
+		}
+		LVRenderEncoder *e = enc;
+		NSMutableDictionary *pipes = [NSMutableDictionary dictionary], *texs = [NSMutableDictionary dictionary],
+		    *bufs = [NSMutableDictionary dictionary];
+		for (id o in e->_keep) {
+			if ([o isKindOfClass:[LVPipeline class]]) {
+				pipes[[NSValue valueWithPointer:((LVPipeline *)o)->_blend]] = o;
+			} else if ([o isKindOfClass:[LVTexture class]] && [(LVTexture *)o lv_gpuRes] != NULL) {
+				texs[[NSValue valueWithPointer:[(LVTexture *)o lv_gpuRes]]] = o;
+			} else if ([o isKindOfClass:[LVBuffer class]] && ((LVBuffer *)o)->_gpu != NULL) {
+				bufs[[NSValue valueWithPointer:((LVBuffer *)o)->_gpu]] = o;
+			}
+		}
+		fprintf(f, "  pass %lu draws:", (unsigned long)e->_records.count);
+		for (unsigned i = 0; i < LVMTL_MAX_COLOR; i++) {
+			MTLRenderPassColorAttachmentDescriptor *a = e.pass.colorAttachments[i];
+			id<MTLTexture> t = a.texture;
+			if (t != nil) {
+				IOSurfaceRef s = [(id)t isKindOfClass:[LVTexture class]] ? ((LVTexture *)t)->_iosurface : NULL;
+				fprintf(f, " color%u %p %lux%lu fmt %lu surface %u load %lu store %lu", i, (__bridge void *)t, (unsigned long)t.width,
+				    (unsigned long)t.height, (unsigned long)t.pixelFormat, s != NULL ? IOSurfaceGetID(s) : 0, (unsigned long)a.loadAction,
+				    (unsigned long)a.storeAction);
+			}
+		}
+		fprintf(f, "\n");
+		for (NSData *r in e->_records) {
+			const struct lvmtl_draw *d = r.bytes;
+			LVPipeline *p = pipes[[NSValue valueWithPointer:d->blend]];
+			if (p != nil && ![seen containsObject:p]) {
+				[seen addObject:p];
+			}
+			fprintf(f, "    %p %s n %u x %u, scissor %d,%d %dx%d, vp %.0f,%.0f %.0fx%.0f%s", (__bridge void *)p, p != nil ? p->_names.UTF8String : "?", d->count, d->instances,
+			    d->scissor[0], d->scissor[1], d->scissor[2], d->scissor[3], d->viewport[0], d->viewport[1], d->viewport[2], d->viewport[3],
+			    d->fbtex[0] || d->fbtex[1] || d->fbtex[2] || d->fbtex[3] ? ", READS TARGET" : "");
+			for (unsigned i = 0; i < d->fs.ntex; i++) {
+				LVTexture *t = d->fs.tex[i] != NULL ? texs[[NSValue valueWithPointer:d->fs.tex[i]]] : nil;
+				if (t != nil) {
+					fprintf(f, "; tex%u %p %lux%lu fmt %lu%s", i, (__bridge void *)t, (unsigned long)t.width, (unsigned long)t.height,
+					    (unsigned long)t.pixelFormat, t->_canvas ? " canvas" : t->_iosurface != NULL ? " surface" : t->_inBuffer ? " buffer" : "");
+				}
+			}
+			if (p != nil) {
+				lv_draw_where(f, d, p, bufs);
+			}
+			fprintf(f, "\n");
+		}
+	}
+	fflush(f);
+	if (--left == 0) {
+		for (LVPipeline *p in seen) {           /* the pipelines met: blending, and the functions' constants */
+			fprintf(f, "pipeline %p %s: blend %u (rgb %u: %u %u, a %u: %u %u) mask %u;", (__bridge void *)p, p->_names.UTF8String,
+			    p->_bd.rt[0].enable, p->_bd.rt[0].rgb_op, p->_bd.rt[0].src_rgb, p->_bd.rt[0].dst_rgb, p->_bd.rt[0].a_op,
+			    p->_bd.rt[0].src_a, p->_bd.rt[0].dst_a, p->_bd.rt[0].write_mask);
+			for (int st = 0; st < 2; st++) {
+				NSData *sp_of = p->_air[st] != nil ? p->_air[st]->_specs : p->_fspecs[st];
+				const struct lvmtl_spec *sp = sp_of.bytes;
+				fprintf(f, " %s key %016llx", st ? "fs" : "vs", p->_air[st] != nil ? (unsigned long long)p->_air[st]->_key : 0ull);
+				for (NSUInteger k = 0; k < sp_of.length / sizeof(*sp); k++) {
+					if (sp[k].id < 3 + 65536 || sp[k].id >= 0x40000) {
+						fprintf(f, " %u=%llx", sp[k].id - 3, (unsigned long long)sp[k].bits);
+					}
+				}
+			}
+			fprintf(f, "\n");
+		}
+		seen = nil;
 	}
 }

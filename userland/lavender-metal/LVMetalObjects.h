@@ -59,6 +59,9 @@ NSUInteger lv_bpp(MTLPixelFormat f);
 	LVTexture *_withDepth;          /* a stencil texture used beside a depth texture: the one the GPU has for both */
 	LVTexture *_yuv[2];             /* pixel format 500: the surface's planes, made RGB in _gpu before each use */
 	BOOL _yuvVideo, _gpuShared;     /* video range; _gpu belongs to all such textures of this size */
+	BOOL _yuvMade;                  /* _gpu is its own and holds the picture of the surface's seed _yuvSeed */
+	uint32_t _yuvSeed;
+	BOOL _canvas;                   /* a surface of the display's: _gpu is the canvas (LVMetalDisplay.m) */
 }
 @property (nonatomic, readonly) MTLTextureType textureType;
 @property (nonatomic, readonly) MTLPixelFormat pixelFormat;
@@ -128,7 +131,9 @@ NSUInteger lv_bpp(MTLPixelFormat f);
 	unsigned _nvb;
 	LVAirShader *_air[2];            /* both functions translated here (LVMetalAIR.m), or none: then _rec is theirs */
 	BOOL _toldNoShaders;             /* (one line when something draws with it and its functions are not cached) */
-	struct lvmtl_blend_desc _bd;     /* (these two for a capture) */
+	struct lvmtl_blend_desc _bd;     /* (for a capture) */
+	BOOL _caVertex, _opaque;         /* CoreAnimation's vertex function (matrix: its first buffer, position: attribute 0) */
+	BOOL _unwanted;         /* its draws are left out (CoreAnimation's luma boost) */
 	struct lvmtl_attr _at[LVMTL_MAX_ATTR];
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(MTLRenderPipelineDescriptor *)d;
@@ -236,6 +241,25 @@ NSUInteger lv_texture_bytes(MTLTextureDescriptor *d);
 @end
 
 /* one pass to a file (LVMetalCapture.m); lv_capture_on: from how many draws on, 0: this process has none to write */
+/* LVMetalDisplay.m: the display's surfaces, drawn on in one texture of our own */
+lvmtl_res *lv_canvas_for(const struct lvmtl_api *g, IOSurfaceRef s, MTLPixelFormat format, NSUInteger w, NSUInteger h);
+void lv_canvas_drawn(IOSurfaceRef s, int x, int y, int w, int h);
+void lv_canvas_show(const struct lvmtl_api *g);
+
+/* a draw as recorded; of CoreAnimation's own vertex functions also where its corners are */
+struct lv_rec {
+	struct lvmtl_draw d;
+	const float *matrix;            /* 4 x 4, columns; NULL: not such a draw */
+	const uint8_t *pos;             /* vertex 0's position, four floats */
+	const uint8_t *idx;
+	uint32_t stride;
+	bool opaque;                    /* writes every pixel it covers whatever was there */
+};
+/* skip[i] = 1: draw i of a pass on one w x h colour target is covered by later ones */
+unsigned lv_covered(NSArray *records, int w, int h, uint8_t *skip);
+void lv_frame_log(NSArray *passes, NSArray *drawables);
+extern bool lv_frame_timed;              /* its command buffer now: every pass submitted and waited for by itself */
+void lv_frame_took(unsigned pass, double seconds);
 int lv_capture_on(void);
 uint64_t lv_capture_sum(const struct lvmtl_draw *d, NSArray *keep);
 void lv_capture(LVRenderEncoder *e, const struct lvmtl_pass *p, const struct lvmtl_api *g);

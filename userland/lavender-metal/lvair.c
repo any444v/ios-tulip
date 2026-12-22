@@ -426,6 +426,27 @@ lv_air_width(const char *type)
 }
 
 /*
+ * A struct put together byte by byte in a word that starts undefined (undef & 0xffffff00 | a, then & 0xffff00ff | b ...):
+ * every bit ends up known, but nothing folds while the first word is not a number. It may be any: 0. (Not in a vecN, a
+ * bcsel or a phi: nir_opt_undef and nir_opt_remove_phis make more of it there.)
+ */
+static bool
+lv_air_undef(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if (alu->op != nir_op_iand && alu->op != nir_op_ior)
+      return false;
+   bool done = false;
+   for (unsigned i = 0; i < 2; i++) {
+      if (alu->src[i].src.ssa->parent_instr->type != nir_instr_type_undef)
+         continue;
+      b->cursor = nir_before_instr(&alu->instr);
+      nir_src_rewrite(&alu->src[i].src, nir_imm_zero(b, alu->src[i].src.ssa->num_components, alu->def.bit_size));
+      done = true;
+   }
+   return done;
+}
+
+/*
  * bitcode: one function's module, as it is in the metallib. spec: its constants (LVMetal's ids: 3 + index, vectors'
  * components 0x40000 + 4 * index + n), for a kernel also its threadgroup size (0-2) and memory lengths (LVMTL_SPEC_TGMEM).
  * NULL and out->error: this function is not for this path.
@@ -504,13 +525,24 @@ lv_air_lower(const void *bitcode, size_t size, const struct lvmtl_spec *spec, un
    NIR_PASS_V(s, nir_lower_vars_to_ssa);
    bool progress;
    int rounds = 0;
-   do {                       /* (the function constants' dead branches go first: what they bind is not bound then) */
+   /*
+    * The function constants' dead branches go first: what they bind is not bound then. A condition is often a constant
+    * joined with a value (select i1 false, x, false; a phi of one block): folding alone leaves those, and every variant
+    * of CoreAnimation's one fragment function kept all of its code and the reads of three colour attachments.
+    * (lower_vars_to_ssa again: the words of lv_air_scratch have constant places only once those are folded.)
+    */
+   do {
       progress = false;
+      NIR_PASS(progress, s, nir_lower_vars_to_ssa);
       NIR_PASS(progress, s, nir_copy_prop);
+      NIR_PASS(progress, s, nir_opt_remove_phis);
       NIR_PASS(progress, s, nir_opt_constant_folding);
+      NIR_PASS(progress, s, nir_opt_algebraic);
+      NIR_PASS(progress, s, nir_opt_undef);
+      NIR_PASS(progress, s, nir_shader_alu_pass, lv_air_undef, nir_metadata_control_flow, NULL);
       NIR_PASS(progress, s, nir_opt_dead_cf);
       NIR_PASS(progress, s, nir_opt_dce);
-   } while (progress && ++rounds < 16);
+   } while (progress && ++rounds < 32);
    NIR_PASS_V(s, nir_shader_intrinsics_pass, lv_air_intrin, nir_metadata_control_flow, &a);
    NIR_PASS_V(s, nir_shader_instructions_pass, lv_air_instr, nir_metadata_control_flow, &a);
    if (a.err[0])

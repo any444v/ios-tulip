@@ -579,7 +579,9 @@ lv_swizzle(const struct lvmtl_api *g, lvmtl_res *r, MTLTextureSwizzleChannels c)
 	@synchronized (self) {
 		if (!_gpuTried) {
 			_gpuTried = YES;
-			if (_pixelFormat == 500 && _iosurface != NULL && IOSurfaceGetPlaneCount(_iosurface) == 2) {
+			if (_iosurface != NULL && (_gpu = lv_canvas_for(g, _iosurface, _pixelFormat, _width, _height)) != NULL) {
+				_canvas = _gpuShared = YES;
+			} else if (_pixelFormat == 500 && _iosurface != NULL && IOSurfaceGetPlaneCount(_iosurface) == 2) {
 				[self lv_yuvPlanes:g];
 			} else if (_iosurface != NULL) {
 				/*
@@ -724,6 +726,7 @@ static __thread void *lv_staged_written;
  */
 #define LV_STILL_PIXELS 6000000ul
 static __thread BOOL lv_still_written;
+static __thread BOOL lv_surface_written;       /* an IOSurface since the last commit of this thread */
 
 /* lv_mst=N: N lines of staged-texture traffic (surface, plane, view, bytes in the middle) */
 static void
@@ -910,6 +913,7 @@ lv_diag_check(id enc, const struct lvmtl_api *g)
 	if (_iosurface != NULL && IOSurfaceGetWidth(_iosurface) * IOSurfaceGetHeight(_iosurface) >= LV_STILL_PIXELS) {
 		lv_still_written = YES;
 	}
+	lv_surface_written |= _iosurface != NULL;
 	if (!_gpuWritten && !_staged && _iosurface != NULL) {
 		IOSurfaceSetValue(_iosurface, CFSTR("lv-gpuw"), (__bridge CFNumberRef)@1);     /* the kernel makes it fresh for readers */
 	}
@@ -1587,6 +1591,17 @@ lv_srgb_pair(MTLPixelFormat a, MTLPixelFormat b)
 			_velems = g->velems_create(_shader[0], at, LVMTL_MAX_ATTR);
 			memcpy(_at, at, sizeof(_at));
 		}
+		_caVertex = [d.vertexFunction.name hasPrefix:@"fixed_vert_lph"] && _at[0].format == MTLVertexFormatFloat4 && _at[0].vb == 0 &&
+		    _at[0].stride >= 16 && _rec[0] != NULL && _rec[0]->nbuf > 0;
+		/* CoreAnimation's "luma boost": a pass over the whole screen that reads it and lifts the dark colours, for the
+		 * OLED panels of the iPhone we say we are when they are dimmed. Not for this LCD, and OpenGL never had it. */
+		static int boost = -1;
+		if (boost < 0) {
+			boost = lv_bootarg("lv_metal_boost", 0) != 0;
+		}
+		_unwanted = !boost && [d.fragmentFunction.name hasPrefix:@"luma_boost"];
+		_opaque = !bd.rt[0].enable && bd.rt[0].write_mask == 15 && !bd.alpha_to_coverage && _shader[1] != NULL &&
+		    g->shader_flags != NULL && g->shader_flags(_shader[1]) == 0;
 		fprintf(stderr, "LVMetal: pipeline %s: vs %p fs %p, vertex elements %p (%u buffers)\n", _names.UTF8String,
 		    _shader[0], _shader[1], _velems, _nvb);
 	}
@@ -1936,7 +1951,7 @@ lv_ssbo_slot(lvmtl_res **tab, unsigned *n, __unsafe_unretained id *ids, unsigned
 		fprintf(stderr, "LVMetal: draw with pipeline %s: not drawn, its functions are not in the cache\n",
 		    _pipe->_names.UTF8String);
 	}
-	if (_pipe == nil || ![_pipe lv_drawable] || count == 0 || n == 0) {
+	if (_pipe == nil || ![_pipe lv_drawable] || count == 0 || n == 0 || _pipe->_unwanted) {
 		return;
 	}
 	static int ccwflip = -1;
@@ -2101,7 +2116,23 @@ lv_ssbo_slot(lvmtl_res **tab, unsigned *n, __unsafe_unretained id *ids, unsigned
 		d.index_offset = (unsigned)io;
 		[_keep addObject:ib];
 	}
-	[_records addObject:[NSData dataWithBytes:&d length:sizeof(d)]];
+	struct lv_rec rec = { .d = d };
+	if (_pipe->_caVertex && d.count == 6 && d.instances == 1 && t == MTLPrimitiveTypeTriangle && d.base_vertex >= 0) {
+		const unsigned m = (uint8_t)_pipe->_rec[0]->buf[0], v = _pipe->_vbidx[0];
+		LVBuffer *mb = m < 31 && [_buf[0][m] isKindOfClass:[LVBuffer class]] ? _buf[0][m] : nil;
+		LVBuffer *vb = [_buf[0][v] isKindOfClass:[LVBuffer class]] ? _buf[0][v] : nil;
+		LVBuffer *xb = [(id)ib isKindOfClass:[LVBuffer class]] ? (LVBuffer *)ib : nil;
+		if (mb->_mem != NULL && _off[0][m] + 64 <= mb.length && vb->_mem != NULL && (ib == nil || (xb->_mem != NULL &&
+		    io + (start + 6) * d.index_size <= xb.length))) {
+			rec.matrix = (const float *)((const uint8_t *)mb->_mem + _off[0][m]);
+			rec.pos = (const uint8_t *)vb->_mem + _off[0][v] + _pipe->_at[0].offset;
+			rec.stride = _pipe->_at[0].stride;
+			rec.idx = ib != nil ? (const uint8_t *)xb->_mem + io + start * d.index_size : NULL;
+			rec.opaque = _pipe->_opaque && _depth == nil && _fill == MTLTriangleFillModeFill && _cull == MTLCullModeNone &&
+			    d.fbtex[0] == 0 && d.fbtex[1] == 0 && d.fbtex[2] == 0 && d.fbtex[3] == 0;
+		}
+	}
+	[_records addObject:[NSData dataWithBytes:&rec length:sizeof(rec)]];
 	self.gpuDraws++;
 	if (lv_capture_on() != 0) {
 		const uint64_t sum = lv_capture_sum(&d, _keep);
@@ -3235,8 +3266,28 @@ lv_finish_upto(LVCommandBuffer *cb)
 	}
 	for (LVTexture *t in e->_yuvs) {
 		struct lvmtl_yuv u;
+		/* (once for each change of the surface: a layer of the wallpaper, 1105 x 1160, is one of these in every frame) */
+		const uint32_t seed = IOSurfaceGetSeed(t->_iosurface);
+		if (t->_yuvMade && t->_yuvSeed == seed && !t->_gpuShared) {
+			continue;
+		}
 		if (g->yuv != NULL && [t lv_yuv:&u]) {
 			g->yuv(&u);
+			t->_yuvMade = YES;
+			t->_yuvSeed = seed;
+		}
+	}
+	for (NSUInteger i = 0; i < LVMTL_MAX_COLOR; i++) {
+		LVTexture *t = (LVTexture *)e.pass.colorAttachments[i].texture;
+		if (t == nil || ![t isKindOfClass:[LVTexture class]] || !t->_canvas) {
+			continue;
+		}
+		if (p.load[i] == MTLLoadActionClear) {
+			lv_canvas_drawn(t->_iosurface, 0, 0, 0, 0);
+		}
+		for (NSData *r in e->_records) {
+			const int *sc = ((const struct lvmtl_draw *)r.bytes)->scissor;
+			lv_canvas_drawn(t->_iosurface, sc[0], sc[1], sc[2], sc[3]);
 		}
 	}
 	/*
@@ -3256,14 +3307,32 @@ lv_finish_upto(LVCommandBuffer *cb)
 		}
 	}
 	const unsigned rows = bands > 1 ? (p.height / bands + 31) & ~31u : p.height;
+	static int cover = -1;
+	if (cover < 0) {
+		cover = lv_bootarg("lv_metal_cover", 1);        /* (0: every draw is made, also those nothing shows of) */
+	}
+	uint8_t *skip = NULL, few[64];
+	const NSUInteger nrec = e->_records.count;
+	if (cover && bands <= 1 && nrec > 1 && dr == NULL && p.color[0] != NULL && p.color[1] == NULL && p.color[2] == NULL && p.color[3] == NULL) {
+		skip = nrec <= sizeof(few) ? few : malloc(nrec);
+		if (skip != NULL && lv_covered(e->_records, (int)p.width, (int)p.height, skip) == 0) {
+			if (skip != few) {
+				free(skip);
+			}
+			skip = NULL;
+		}
+	}
 	for (unsigned top = 0; top < p.height; top += rows) {
 		if (top != 0) {
 			memset(p.load, 1 /* load */, sizeof(p.load));
 		}
 		g->pass_begin(&p);
+		unsigned at = 0;
 		for (NSData *r in e->_records) {
 			if (bands <= 1) {
-				g->draw(r.bytes);
+				if (skip == NULL || !skip[at++]) {
+					g->draw(r.bytes);
+				}
 				continue;
 			}
 			struct lvmtl_draw d = *(const struct lvmtl_draw *)r.bytes;
@@ -3282,6 +3351,9 @@ lv_finish_upto(LVCommandBuffer *cb)
 		if (area >= 3000000) {
 			g->flush(0);
 		}
+	}
+	if (skip != few) {
+		free(skip);
 	}
 	if (lv_capture_on() != 0) {
 		lv_capture(e, &p, g);
@@ -3407,6 +3479,7 @@ lv_thumb(id enc, unsigned commit)
 	NSMutableArray *const staged = [NSMutableArray array];
 	lv_staged_written = (__bridge void *)staged;
 	lv_still_written = NO;
+	lv_frame_log(_passes, _drawables);
 	for (id enc in _passes) {
 		if ([enc isKindOfClass:[LVComputeEncoder class]]) {
 			LVComputeEncoder *ce = enc;
@@ -3497,11 +3570,15 @@ lv_thumb(id enc, unsigned commit)
 		draws += e.draws;
 		gpuDraws += e.gpuDraws;
 		if (g != NULL) {
-			if (lv_prof() != 0) {
+			if (lv_prof() != 0 || lv_frame_timed) {
 				g->flush(1);
 				const CFAbsoluteTime p0 = CFAbsoluteTimeGetCurrent();
 				whole &= [self lv_runPass:e gpu:g];
 				g->flush(1);
+				if (lv_frame_timed) {
+					lv_frame_took((unsigned)[_passes indexOfObjectIdenticalTo:e], CFAbsoluteTimeGetCurrent() - p0);
+					continue;
+				}
 				id<MTLTexture> pt = e.pass.colorAttachments[0].texture;
 				lv_prof_add([NSString stringWithFormat:@"%@ %lux%lu fmt %lu, %lu draws", e->_pipe != nil ? e->_pipe->_names : @"(clear)",
 				    (unsigned long)pt.width, (unsigned long)pt.height, (unsigned long)pt.pixelFormat, (unsigned long)e.draws], NULL,
@@ -3519,6 +3596,9 @@ lv_thumb(id enc, unsigned commit)
 			}
 		}
 	}
+	if (g != NULL) {
+		lv_canvas_show(g);
+	}
 	static int async = -1, still = -1;
 	if (async < 0) {
 		still = (int)lv_bootarg("lv_metal_still", 1);   /* (0: stills are not waited for either) */
@@ -3528,6 +3608,12 @@ lv_thumb(id enc, unsigned commit)
 	lv_stat_add(0, t1 - t0);
 	if (g != NULL && async && g->flush_fence != NULL && g->wait != NULL && lv_prof() == 0) {
 		_fence = g->flush_fence();
+		/* Others may read a surface as soon as this returns: the display, the scaler, the client of a snapshot. The kernel has
+		 * them wait for the work it knows of, and the driver keeps small submissions back. */
+		if ((lv_surface_written || surfaceBuffers != nil) && g->submit != NULL) {
+			g->submit(_fence);
+		}
+		lv_surface_written = NO;
 		_staged = staged;
 		_surfaceBuffers = surfaceBuffers;
 		if (still && lv_still_written) {

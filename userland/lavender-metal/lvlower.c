@@ -495,6 +495,38 @@ textures_end(nir_shader *s)
    return end;
 }
 
+/*
+ * A buffer number known here and past the slots: the null pointer (LVMTL_NULL_PTR), on a way the program does not take or
+ * where Metal says nothing about the outcome. Zeros and no write: the passes below keep tables by buffer number and would
+ * read far behind them.
+ */
+static bool
+lv_null_access(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   unsigned n;
+   switch (in->intrinsic) {
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+   case nir_intrinsic_get_ssbo_size:
+      n = 0;
+      break;
+   case nir_intrinsic_store_ssbo:
+      n = 1;
+      break;
+   default:
+      return false;
+   }
+   if (!nir_src_is_const(in->src[n]) || nir_src_as_uint(in->src[n]) < LVMTL_SSBO_SLOTS)
+      return false;
+   if (n == 0) {
+      b->cursor = nir_before_instr(&in->instr);
+      nir_def_rewrite_uses(&in->def, nir_imm_zero(b, in->def.num_components, in->def.bit_size));
+   }
+   nir_instr_remove(&in->instr);
+   return true;
+}
+
 /* what follows the front end, for SPIR-V (lv_spirv_lower_map) and AIR (lvair.c) alike: a5xx's I/O, memory and images,
  * the slots packed when there is a map. all: the slots packed whatever their numbers are */
 static void
@@ -572,6 +604,7 @@ mem:
       } while (progress && ++rounds < 16);
       lv_pack_slots(s, map, all);
    }
+   NIR_PASS_V(s, nir_shader_intrinsics_pass, lv_null_access, nir_metadata_control_flow, NULL);
    s->info.num_ubos = 16;
    s->info.num_ssbos = LVMTL_SSBO_SLOTS;
    nir_shader_gather_info(s, nir_shader_get_entrypoint(s));

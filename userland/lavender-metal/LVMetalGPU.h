@@ -26,6 +26,7 @@ struct lvmtl_api {
 	void (*pass_end)(void);
 	void (*flush)(int);
 	void *(*flush_fence)(void);
+	void (*submit)(void *);
 	void (*wait)(void *);
 	void (*dispatch)(const struct lvmtl_dispatch *);
 	lvmtl_res *(*texture_view)(lvmtl_res *, unsigned, unsigned, unsigned, unsigned, unsigned);
@@ -33,6 +34,7 @@ struct lvmtl_api {
 	void (*texture_copy)(lvmtl_res *, unsigned, unsigned, lvmtl_res *, unsigned, unsigned);
 	void (*texture_copy_box)(lvmtl_res *, unsigned, unsigned, unsigned, unsigned, lvmtl_res *, unsigned, unsigned, unsigned,
 	    unsigned, unsigned, unsigned);
+	unsigned (*shader_flags)(void *);
 	void *(*velems_create)(void *, const struct lvmtl_attr *, unsigned);
 	void *(*air_nir)(const void *, size_t, const struct lvmtl_spec *, unsigned, struct lvmtl_air_info *, size_t *);
 	void *(*shader_create_fs)(const void *, size_t, const uint32_t *, const uint32_t *);
@@ -79,6 +81,7 @@ NSString *lv_kept_file(NSString *kind, uint64_t key);
 @public
 	struct lvmtl_air_info _info;
 	NSData *_nir;
+	NSData *_specs;                  /* the function constants it was made with (lv_frame_log) */
 	uint64_t _key;
 	void *_emb[32];                  /* its own samplers (lv_air_cso makes them; kept for ever) */
 }

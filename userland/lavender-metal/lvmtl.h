@@ -208,6 +208,8 @@ void lvmtl_dispatch(const struct lvmtl_dispatch *d);
 /* the same for a texture that draws sample, before their pass begins */
 void lvmtl_yuv(const struct lvmtl_yuv *u);
 void lvmtl_shader_destroy(void *shader, int stage);
+/* what a vertex or fragment shader does: bit 0 it may discard, bit 1 it writes buffers or images (0 of an unknown one: 3) */
+unsigned lvmtl_shader_flags(void *shader);
 void *lvmtl_sampler_create(const struct lvmtl_sampler_desc *d);
 void *lvmtl_blend_create(const struct lvmtl_blend_desc *d);
 void *lvmtl_depth_create(const struct lvmtl_depth_desc *d);
@@ -264,5 +266,6 @@ void lvmtl_buffer_copy(lvmtl_res *dst, size_t dst_off, lvmtl_res *src, size_t sr
 void lvmtl_flush(int wait);
 /* flush without waiting; lvmtl_wait(what it returned) returns when that work is done */
 void *lvmtl_flush_fence(void);
+void lvmtl_submit(void *fence);     /* the driver may still hold it back: to the kernel now */
 void lvmtl_wait(void *fence);
 #endif

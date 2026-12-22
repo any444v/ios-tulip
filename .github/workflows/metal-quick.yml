@@ -28,7 +28,7 @@ jobs:
           CC="$(xcrun --sdk iphoneos -f clang) -target arm64-apple-ios16.0 -isysroot $SDK -O1 -fobjc-arc -framework Foundation -framework Metal"
           M=userland/lavender-metal
           mkdir -p out
-          $CC -bundle -framework IOSurface -framework IOKit -o out/LVMetal $M/LVMetal.m $M/LVMetalObjects.m $M/LVMetalGPU.m $M/LVMetalAIR.m $M/LVMetalCapture.m
+          $CC -bundle -framework IOSurface -framework IOKit -o out/LVMetal $M/LVMetal.m $M/LVMetalObjects.m $M/LVMetalGPU.m $M/LVMetalAIR.m $M/LVMetalCapture.m $M/LVMetalDisplay.m
           $CC -framework MetalPerformanceShaders -o out/lvcnn tools/metal/ab/lvcnn.m
           $CC -o out/lvtex tools/metal/ab/lvtex.m
           xcrun --sdk iphoneos metal -target air64-apple-ios16.0 -o out/lvtex.metallib tools/metal/ab/lvtex.metal
