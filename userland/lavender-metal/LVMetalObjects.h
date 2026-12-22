@@ -100,6 +100,14 @@ NSUInteger lv_bpp(MTLPixelFormat f);
 @interface LVFence : LVObject <MTLFence>
 @end
 
+/*
+ * MTLSharedEvent within the process. The system's own (_MTLSharedEvent, from IOSurface) keeps its value in memory the kernel
+ * shares with it, which ours does not do: reading it took down WebKit's GPU process at the first WebGL picture.
+ */
+@interface LVSharedEvent : LVObject <MTLSharedEvent>
+@property (readonly) unsigned int eventPort;
+@end
+
 /* small data given with set...Bytes: one buffer for all of an encoder's */
 @interface LVBytes : NSObject {
 	LVBuffer *_chunk;

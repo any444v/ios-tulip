@@ -1329,6 +1329,84 @@ lv_srgb_pair(MTLPixelFormat a, MTLPixelFormat b)
 @implementation LVFence
 @end
 
+@implementation LVSharedEvent {
+	NSCondition *_changed;
+	uint64_t _value;
+	NSMutableArray *_waiting;        /* @[ value, queue, block ] */
+}
+- (instancetype)initWithDevice:(id<MTLDevice>)device
+{
+	if ((self = [super initWithDevice:device])) {
+		_changed = [NSCondition new];
+		_waiting = [NSMutableArray array];
+	}
+	return self;
+}
+
+- (uint64_t)signaledValue
+{
+	[_changed lock];
+	const uint64_t v = _value;
+	[_changed unlock];
+	return v;
+}
+
+- (void)setSignaledValue:(uint64_t)v
+{
+	NSMutableArray *reached = [NSMutableArray array];
+	[_changed lock];
+	_value = v;
+	for (NSArray *w in _waiting) {
+		if ([w[0] unsignedLongLongValue] <= v) {
+			[reached addObject:w];
+		}
+	}
+	[_waiting removeObjectsInArray:reached];
+	[_changed broadcast];
+	[_changed unlock];
+	for (NSArray *w in reached) {
+		MTLSharedEventNotificationBlock block = w[2];
+		dispatch_async(w[1], ^{ block(self, v); });
+	}
+}
+
+- (void)notifyListener:(MTLSharedEventListener *)listener atValue:(uint64_t)value block:(MTLSharedEventNotificationBlock)block
+{
+	dispatch_queue_t q = listener.dispatchQueue ?: dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
+	block = [block copy];
+	[_changed lock];
+	const uint64_t now = _value;
+	if (now < value) {
+		[_waiting addObject:@[ @(value), q, block ]];
+	}
+	[_changed unlock];
+	if (now >= value) {
+		dispatch_async(q, ^{ block(self, now); });
+	}
+}
+
+- (BOOL)waitUntilSignaledValue:(uint64_t)value timeoutMS:(uint64_t)ms
+{
+	NSDate *end = ms > 86400000 ? NSDate.distantFuture : [NSDate dateWithTimeIntervalSinceNow:(double)ms / 1000];
+	[_changed lock];
+	while (_value < value && [_changed waitUntilDate:end]) {
+	}
+	const BOOL there = _value >= value;
+	[_changed unlock];
+	return there;
+}
+
+/* (a handle finds its event again in this process only) */
+- (MTLSharedEventHandle *)newSharedEventHandle
+{
+	MTLSharedEventHandle *h = [[MTLSharedEventHandle alloc] init];
+	objc_setAssociatedObject(h, @selector(newSharedEventHandle), self, OBJC_ASSOCIATION_RETAIN);
+	return h;
+}
+
+- (unsigned int)eventPort { return 0; }
+@end
+
 @implementation LVBytes
 - (LVBuffer *)put:(const void *)p length:(NSUInteger)l device:(id<MTLDevice>)device offset:(NSUInteger *)offset
 {

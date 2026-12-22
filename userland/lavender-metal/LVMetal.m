@@ -952,6 +952,12 @@ lv_pbdiag_install(void)
 - (NSUInteger)sharedMemorySize { return 1024u << 20; }
 - (id)newResourceGroupFromResources:(const id *)r count:(NSUInteger)n { (void)r; (void)n; return nil; }
 - (id<MTLFence>)newFence { return [[LVFence alloc] initWithDevice:(id<MTLDevice>)self]; }
+- (id<MTLEvent>)newEvent { return [[LVSharedEvent alloc] initWithDevice:(id<MTLDevice>)self]; }
+- (id<MTLSharedEvent>)newSharedEvent { return [[LVSharedEvent alloc] initWithDevice:(id<MTLDevice>)self]; }
+- (id<MTLSharedEvent>)newSharedEventWithHandle:(MTLSharedEventHandle *)h
+{
+	return h != nil ? objc_getAssociatedObject(h, @selector(newSharedEventHandle)) : nil;
+}
 
 - (BOOL)supportsTextureSampleCount:(NSUInteger)n
 {
