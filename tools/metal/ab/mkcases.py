@@ -35,7 +35,7 @@ def number(name, r, member):
         return struct.pack("<f", v) if name == "float" else half(v)
     if name == "bool":
         return bytes([r.randint(0, 1)])
-    v = 64 if any(k in low for k in ("width", "height", "stride")) else r.randint(0, 3)
+    v = 64 if any(k in low for k in ("width", "height", "stride", "dim", "size", "extent", "resolution")) else r.randint(0, 3)
     size = {"char": 1, "uchar": 1, "short": 2, "ushort": 2, "int": 4, "uint": 4, "long": 8, "ulong": 8, "size_t": 8}.get(name)
     return v.to_bytes(size, "little") if size else None
 
@@ -145,7 +145,7 @@ def case(a, mc, tmp, i, lib, spv, key, info):
     nbuf = sum(b["type"] == "buffer" for b in info["bindings"])
     cmd = ["nice", a.abcase, lib, spv, name, out, str(nbuf), str(a.scale), "-s", "0=8", "-s", "1=8", "-s", "2=1"]
     for c in range(4):
-        cmd += ["-s", f"{0x7f000000 + c}=1024"]
+        cmd += ["-s", f"{0x7f000000 + c}=8192"]
     if a.const is not None:
         for c in range(40):
             cmd += ["-s", f"{3 + c}={a.const}"]

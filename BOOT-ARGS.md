@@ -167,6 +167,7 @@ Toplam **486** benzersiz boot-arg.
 | `lv_gpu_memacc` | 2006 | 2006-tulip-gpu-memacc.patch |
 | `lv_gpu_mhz` | 1026,1171,1177 | 1177-lavender-gpu-pll.patch |
 | `lv_gpu_pool_mb` | 1189,2003 | 2003-tulip-wide-ram-gpu-pool.patch |
+| `lv_gpu_cycle` | 2034 | 2034-tulip-gpu-power-cycle.patch |
 | `lv_gpu_safe` | 1182 | 1182-lavender-gpu-safe.patch |
 | `lv_gpu_wd_ms` | 1184 | 1184-lavender-gpu-watchdog.patch |
 | `lv_gpumem` | 1013 | 1013-lavender-gpu-cp.patch |

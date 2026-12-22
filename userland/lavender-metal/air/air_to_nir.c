@@ -5075,6 +5075,9 @@ nir_block_of(struct air_ctx *c, const struct air_block *b)
    return n;
 }
 
+static bool val_leaves(struct air_ctx *c, const struct air_type *t, struct air_val *v, nir_def **out, unsigned *n);
+#define AIR_MAX_ARG_LEAVES 256
+
 static bool
 emit_return(struct air_ctx *c, const struct air_inst *in)
 {
@@ -5089,26 +5092,33 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
     * has no such parameter and its return is its render targets, below.
     */
    if (c->num_ret_fields) {
-      /* A callee returning a struct: one out-parameter per member, because a
-       * NIR parameter carries a number and a struct here is a tree of values.
-       * The members with no parameter are the ones nothing can read (see
-       * ret_fields in air_private.h), and a member the callee left out of its
+      /* A callee returning a struct or an array: one out-parameter per number in
+       * it (type_leaves), because a NIR parameter carries a number and a struct
+       * here is a tree of values. A member the callee left out of its
        * insertvalue chain is undef -- Metal's own vertex-output structs leave
        * their padding field exactly that way, so this is the normal case and
        * not a defect.
+       *
+       * (lavender: it was one per MEMBER, and a member that is an array or a
+       * struct came back undefined without a word: PridePoster's `setup` lost
+       * its particles' positions, two `[3 x float]`.)
        */
-      if (v->kind != AIR_VAL_AGG || v->num_elems != c->num_ret_fields)
+      if (v->kind != AIR_VAL_AGG)
          return air_error(c, "instruction: a returned struct that was never built, "
                              "from a function called in the module");
-      for (unsigned i = 0; i < v->num_elems; i++) {
-         if (!c->ret_fields[i] || !v->elems[i])
+      nir_def *lv[AIR_MAX_ARG_LEAVES];
+      unsigned n = 0;
+      if (!val_leaves(c, in->operands[0]->type, v, lv, &n))
+         return false;
+      if (n != c->num_ret_fields)
+         return air_error(c, "instruction: a returned value of %u numbers for %u "
+                             "parameters, from a function called in the module",
+                          n, c->num_ret_fields);
+      for (unsigned i = 0; i < n; i++) {
+         if (nir_src_is_undef(nir_src_for_ssa(lv[i])))
             continue;
-         if (v->elems[i]->kind != AIR_VAL_SSA)
-            return air_error(c, "instruction: field %u of a returned struct is not a "
-                                "number, from a function called in the module", i);
-         nir_def *d = v->elems[i]->def;
-         nir_store_deref(&c->b, c->ret_fields[i], d,
-                         nir_component_mask(d->num_components));
+         nir_store_deref(&c->b, c->ret_fields[i], lv[i],
+                         nir_component_mask(lv[i]->num_components));
       }
       return true;
    }
@@ -5259,8 +5269,6 @@ val_holds_ptr(const struct air_val *v)
  * because "in step" is a claim and a call whose sources are one short is a
  * segfault inside nir_instr_insert rather than a message.
  */
-#define AIR_MAX_ARG_LEAVES 64
-
 /* the numbers inside a type, or why it has one that no parameter can carry */
 static bool
 type_leaves(struct air_ctx *c, const struct air_type *t,
@@ -5784,11 +5792,12 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
     * a number belongs", which was emit_return inside the callee asking for the
     * returned struct as a register.
     */
-   bool ret_struct = has_ret && rt->kind == AIR_TYPE_STRUCT;
+   bool ret_struct = has_ret && (rt->kind == AIR_TYPE_STRUCT || rt->kind == AIR_TYPE_ARRAY);
+   const struct air_type *rl[AIR_MAX_ARG_LEAVES];
    unsigned nret = 0;
    if (ret_struct) {
-      for (unsigned i = 0; i < rt->num_members; i++)
-         nret += ret_member_is_number(rt->members[i]);
+      if (!type_leaves(c, rt, rl, &nret))
+         return NULL;
    } else if (has_ret) {
       nret = 1;
    }
@@ -5827,14 +5836,12 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    unsigned idx = 0;
    const struct glsl_type *ret_glsl = NULL;
    if (ret_struct) {
-      for (unsigned i = 0; i < rt->num_members; i++) {
-         if (!ret_member_is_number(rt->members[i]))
-            continue;
+      for (unsigned i = 0; i < nret; i++) {
          fn->params[idx++] = (nir_parameter){
             .num_components = 1, .bit_size = 32,
             .is_return = true,
             .mode = nir_var_function_temp,
-            .type = param_glsl_type(c, rt->members[i]),
+            .type = param_glsl_type(c, rl[i]),
          };
       }
    } else if (has_ret) {
@@ -5924,17 +5931,13 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
     * call's source at inline time and nir_opt_deref removes the cast afterwards.
     */
    if (ret_struct) {
-      c->ret_fields = rzalloc_array(c->mem_ctx, nir_deref_instr *,
-                                    MAX2(rt->num_members, 1));
-      c->num_ret_fields = rt->num_members;
-      unsigned p = 0;
-      for (unsigned i = 0; i < rt->num_members; i++) {
-         if (!ret_member_is_number(rt->members[i]))
-            continue;
+      c->ret_fields = rzalloc_array(c->mem_ctx, nir_deref_instr *, MAX2(nret, 1));
+      c->num_ret_fields = nret;
+      for (unsigned i = 0; i < nret; i++) {
          c->ret_fields[i] =
-            nir_build_deref_cast(&c->b, nir_load_param(&c->b, p++),
+            nir_build_deref_cast(&c->b, nir_load_param(&c->b, i),
                                  nir_var_function_temp,
-                                 param_glsl_type(c, rt->members[i]), 0);
+                                 param_glsl_type(c, rl[i]), 0);
       }
    } else if (has_ret) {
       c->ret_deref = nir_build_deref_cast(&c->b, nir_load_param(&c->b, 0),
@@ -6150,24 +6153,23 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
 
    const struct air_type *rt = f->fn_type->elem;   /* FUNCTION: the return type */
    bool has_ret = rt && rt->kind != AIR_TYPE_VOID;
-   bool ret_struct = has_ret && rt->kind == AIR_TYPE_STRUCT;
+   bool ret_struct = has_ret && (rt->kind == AIR_TYPE_STRUCT || rt->kind == AIR_TYPE_ARRAY);
 
    nir_variable *tmp = NULL;
-   /* One local per member for a struct return, in the member order
-    * translate_callee made its parameters from; the ones with no parameter stay
-    * NULL and the aggregate's element for them stays NULL too, which is the
-    * same thing an extractvalue of an undef field already reads.
+   /* One local per number in a returned struct or array, in the order
+    * translate_callee made its parameters from (type_leaves).
     */
-   nir_variable **fields = ret_struct ?
-      rzalloc_array(c->mem_ctx, nir_variable *, MAX2(rt->num_members, 1)) : NULL;
+   const struct air_type *rl[AIR_MAX_ARG_LEAVES];
+   nir_variable *fields[AIR_MAX_ARG_LEAVES];
+   unsigned nret = 0;
+   if (ret_struct && !type_leaves(c, rt, rl, &nret))
+      return false;
    nir_call_instr *call = nir_call_instr_create(c->nir, fn);
    unsigned idx = 0;
    if (ret_struct) {
-      for (unsigned i = 0; i < rt->num_members; i++) {
-         if (!ret_member_is_number(rt->members[i]))
-            continue;
+      for (unsigned i = 0; i < nret; i++) {
          fields[i] = nir_local_variable_create(c->b.impl,
-                                               param_glsl_type(c, rt->members[i]),
+                                               param_glsl_type(c, rl[i]),
                                                "callret");
          call->params[idx++] =
             nir_src_for_ssa(&nir_build_deref_var(&c->b, fields[i])->def);
@@ -6224,11 +6226,11 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
    nir_builder_instr_insert(&c->b, &call->instr);
 
    if (ret_struct) {
-      struct air_val *agg = air_val_agg(c, rt->num_members);
-      for (unsigned i = 0; i < rt->num_members; i++)
-         if (fields[i])
-            agg->elems[i] = air_val_ssa(c, nir_load_var(&c->b, fields[i]));
-      air_set(c, &in->base, agg);
+      nir_def *lv[AIR_MAX_ARG_LEAVES];
+      unsigned taken = 0;
+      for (unsigned i = 0; i < nret; i++)
+         lv[i] = nir_load_var(&c->b, fields[i]);
+      air_set(c, &in->base, val_from_leaves(c, rt, lv, &taken));
    } else if (has_ret) {
       air_set(c, &in->base, air_val_ssa(c, nir_load_var(&c->b, tmp)));
    }

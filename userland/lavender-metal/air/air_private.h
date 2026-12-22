@@ -205,13 +205,10 @@ struct air_ctx {
     * resolution is kept here, keyed by the offset + 1, and a load of a pointer from the same offset gives it back */
    struct hash_table *scratch_ptrs;
 
-   /* ... and, for a callee whose return type is a STRUCT, one out-parameter per
-    * member instead of one for the whole value: a NIR function parameter
-    * carries a number, and a struct is a tree of values in this translator and
-    * never a NIR value at all. ret_fields is indexed by the AIR member number
-    * and is NULL for a member that is not a number -- the `[8 x i8]` tail
-    * padding that Metal's own vertex-output structs carry, which takes no
-    * parameter because nothing may read or write it. num_ret_fields is
+   /* ... and, for a callee whose return type is a STRUCT or an ARRAY, one
+    * out-parameter per number in it (type_leaves) instead of one for the whole
+    * value: a NIR function parameter carries a number, and a struct is a tree
+    * of values in this translator and never a NIR value at all. num_ret_fields is
     * non-zero only while such a callee is being translated, and that is how
     * emit_return tells this case from the scalar one.
     */

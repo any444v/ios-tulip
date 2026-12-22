@@ -195,6 +195,36 @@ now_ms(void)
 	return (double)t.tv_sec * 1e3 + (double)t.tv_nsec / 1e6;
 }
 
+/* whether the GPU still works: after a hang that the kernel could not clear it takes everything and does nothing */
+static bool
+alive(void)
+{
+	static unsigned n;
+	const float want = 1.0f + (float)(++n % 64);
+	struct lvmtl_pass p;
+	memset(&p, 0, sizeof(p));
+	lvmtl_res *rt = g.texture_create(FMT_OUT, 2, 16, 16, 1, 1, 1, 5);
+	if (rt == NULL) {
+		return false;
+	}
+	p.color[0] = rt;
+	p.load[0] = 2;
+	p.clear[0][0] = p.clear[0][1] = p.clear[0][2] = p.clear[0][3] = want;
+	p.width = p.height = 16;
+	g.pass_begin(&p);
+	g.pass_end();
+	g.flush(1);
+	float px[16 * 16 * 4];
+	memset(px, 0, sizeof(px));
+	g.texture_download(rt, 0, 0, 0, 0, 16, 16, px, 16 * 16);
+	g.res_destroy(rt);
+	bool ok = true;
+	for (unsigned i = 0; i < 16 * 16 * 4; i++) {
+		ok &= px[i] == want;
+	}
+	return ok;
+}
+
 struct bound {
 	lvmtl_res *b[32], *t[32], *extra;
 	void *map[32];
@@ -606,6 +636,13 @@ main(int argc, char **argv)
 	}
 	void *smp = g.sampler_create(&sd), *blend = g.blend_create(&bd), *depth = g.depth_create(&dd);
 	unsigned same = 0, diff = 0, bad = 0;
+	/* (LVAB_SIDE=a or b: that side alone, to see which of them hangs) */
+	const char *only = getenv("LVAB_SIDE");
+	const int first = only != NULL && *only == 'b', last = only != NULL && *only == 'a' ? 1 : 2;
+	if (!alive()) {
+		printf("DEAD\n");
+		return 4;
+	}
 	for (uint32_t c = 0; c < ncases; c++) {
 		const char *name = bytes(64);
 		const uint32_t st = u32();
@@ -657,14 +694,21 @@ main(int argc, char **argv)
 		out_n[0] = out_n[1] = 0;
 		nkinds = 0;
 		const char *why = NULL;
-		for (int side = 0; side < 2 && why == NULL; side++) {
+		for (int side = first; side < last && why == NULL; side++) {
 			at_side = side;
 			why = run(side, st, &p[side * 2], &p[side * 2 + 1], b, nb, t, nt, grid, block, smp, blend, depth);
 		}
+		const bool dead = !alive();
 		alarm(0);
+		if (dead) {
+			printf("FAIL %s: side %c: the GPU does not work any more\nDEAD\n", name, 'a' + at_side);
+			return 4;
+		}
 		if (why != NULL) {
 			printf("FAIL %s: side %c: %s\n", name, 'a' + at_side, why);
 			bad++;
+		} else if (last - first < 2) {
+			printf("DONE %s: %zu written, %u ms\n", name, wrote[first], took[first]);
 		} else if (compare(name)) {
 			diff++;
 		} else {

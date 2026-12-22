@@ -1,0 +1,234 @@
+tulip 2034: a hung GPU gets its power cut when the software reset does not bring it back
+
+A shader that goes wrong (a wild address, an endless loop) hangs the Adreno; the recovery resets it with
+RBBM_SW_RESET_CMD and starts the CP again. That failed now and then ("recovery FAILED: RBBM_STATUS c00003c1 rptr 0
+wptr 9 ... try 2"): the rest of the hung job went on reading and writing (SMMU faults right after the reset), the CP
+never took ME_INIT, and nothing was drawn any more until a reboot. A second software reset did not help either.
+
+Now the second and third tries switch the GX power domain off and on, as KGSL does when its soft reset fails
+(lv_gpu_cycle=0 never, 1 this, 2 at every recovery). Nobody may read a GPU register meanwhile: the governor and the
+metrics look at lv_gpu_dark. And 500 recoveries a boot instead of 20.
+
+diff --color '--color=never' -ruN a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp	2026-12-22 15:11:57.419161730 +0500
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp	2026-12-22 15:11:57.471844056 +0500
+@@ -303,7 +303,8 @@
+ 
+ /*
+  * lavender (mk_gpuhang1.py): the GPU stopped answering: report it, then reset it and go on as Linux
+- * a5xx_recover() does (boot-arg gpu_recover=0: stay stopped; at most 20 a boot). With the lock held.
++ * a5xx_recover() does (boot-arg gpu_recover=0: stay stopped; at most 500 a boot, tulip 2034: it was 20, and one bad
++ * shader takes several). With the lock held.
+  */
+ static uint32_t gGPURecovered;
+ 
+@@ -315,7 +316,7 @@
+ 	gGPUReported = true;
+ 	redwood_gpu_report(why);
+ 	PE_parse_boot_argn("gpu_recover", &recover, sizeof(recover));
+-	if (recover != 0 && gGPURecovered < 20 && redwood_gpu_recover()) {
++	if (recover != 0 && gGPURecovered < 500 && redwood_gpu_recover()) {
+ 		gGPURecovered++;
+ 		gGPUReported = false;
+ 		IOLog("RedwoodGPU: the GPU was reset (%u so far)\n", gGPURecovered);
+diff --color '--color=never' -ruN a/iokit/Kernel/arm/TopazAdreno.cpp b/iokit/Kernel/arm/TopazAdreno.cpp
+--- a/iokit/Kernel/arm/TopazAdreno.cpp	2026-12-22 15:11:57.418164387 +0500
++++ b/iokit/Kernel/arm/TopazAdreno.cpp	2026-12-22 15:12:22.488156299 +0500
+@@ -1253,6 +1253,9 @@
+ 
+ /* ---------------------------------------------------------------- the interface RedwoodGPU.cpp uses */
+ 
++extern "C" volatile uint32_t lv_gpu_dark;                    /* TopazRpm.cpp (2034): the GPU's power is off */
++extern "C" bool lavender_gpu_power_cycle(void);
++
+ bool
+ redwood_gpu_ready(void)
+ {
+@@ -1268,7 +1271,7 @@
+ 	case 0x03: *value = 0x05000900; return true;            /* CHIP_ID (DT qcom,chipid) */
+ 	case 0x04: *value = core_mhz * 1000000ull; return true; /* MAX_FREQ */
+ 	case 0x05:                                              /* TIMESTAMP: CP always-on counter */
+-		*value = ready ? ((uint64_t)gpu_rd(0x4d3) << 32 | gpu_rd(0x4d2)) : 0;     /* RBBM_ALWAYSON_COUNTER */
++		*value = ready && lv_gpu_dark == 0 ? ((uint64_t)gpu_rd(0x4d3) << 32 | gpu_rd(0x4d2)) : 0;     /* RBBM_ALWAYSON_COUNTER */
+ 		return true;
+ 	case 0x06: *value = GMEM_BASE; return true;             /* GMEM_BASE */
+ 	case 0x07: *value = 1; return true;                     /* PRIORITIES */
+@@ -1371,6 +1374,10 @@
+ 		return 0;
+ 	}
+ 	IOLockLock(hw_lock);
++	if (lv_gpu_dark != 0) {                         /* tulip (2034): a recovery left it without power */
++		IOLockUnlock(hw_lock);
++		return 0;
++	}
+ 	for (int spin = 0; ring_free() < need && spin < 20000; spin++) {
+ 		IODelay(100);
+ 	}
+@@ -1520,7 +1527,7 @@
+ bool
+ redwood_gpu_vbif(uint64_t *out, const uint8_t *sel_next)
+ {
+-	if (!ready) {
++	if (!ready || lv_gpu_dark != 0) {
+ 		return false;
+ 	}
+ 	for (uint32_t n = 0; n < 4; n++) {
+@@ -1550,7 +1557,7 @@
+ {
+ 	static const uint16_t reg[14] = { 0x408, 0x40a, 0x40c, 0x40e, 0x418, 0x41a, 0x41c, 0x428, 0x42a, 0x42c, 0x440, 0x442, 0x444, 0x446 };
+ 
+-	if (!ready) {
++	if (!ready || lv_gpu_dark != 0) {
+ 		return false;
+ 	}
+ 	for (uint32_t i = 0; i < count && i < 14; i++) {
+@@ -1567,7 +1574,7 @@
+ bool
+ redwood_gpu_stats(uint64_t *busy, uint32_t *mhz, uint32_t *submits, uint32_t *recovered, uint32_t *failed)
+ {
+-	if (!ready) {
++	if (!ready || lv_gpu_dark != 0) {
+ 		return false;
+ 	}
+ 	uint32_t hi = gpu_rd(0x3b1), lo = gpu_rd(0x3b0);
+@@ -1601,7 +1608,7 @@
+ 			IOLog("LVGPU safe: GPU hang with clock gating on: gating off, top clock 588 MHz from now on\n");
+ 		}
+ 	}
+-	bool halted = false;
++	bool halted = false, cycled = false;
+ 	int tries = 0;
+ 
+ 	IOLockLock(hw_lock);
+@@ -1621,8 +1628,22 @@
+ 		gpu_wr(0x43, 0);
+ 		IODelay(tries == 0 ? 100 : 2000);
+ 		gpu_wr(0x3080, 0);
++		/*
++		 * tulip (2034): a second software reset never helped where the first did not ("recovery FAILED ... try 2"),
++		 * the GPU's power off and on does. Boot-arg lv_gpu_cycle: 0 never, 1 when the software reset failed
++		 * (default), 2 at every recovery.
++		 */
++		uint32_t cycle = 1;
++		PE_parse_boot_argn("lv_gpu_cycle", &cycle, sizeof(cycle));
++		if ((cycle == 1 && tries > 0) || cycle == 2) {
++			if (!lavender_gpu_power_cycle()) {
++				ok = false;
++				break;
++			}
++			cycled = true;
++		}
+ 		ok = cp_start();
+-	} while (!ok && ++tries < 2);
++	} while (!ok && ++tries < 3);
+ 	lv_gpu_recovered += ok ? 1 : 0;                 /* lavender: counted for the LVM line (mk_metrics.py) */
+ 	lv_gpu_recover_failed += ok ? 0 : 1;
+ 	if (ok && mem.va != NULL) {
+@@ -1630,8 +1651,14 @@
+ 		sweet_dcache_clean((vm_offset_t)mem.va, 64);
+ 	}
+ 	IOLockUnlock(hw_lock);
+-	IOLog("TopazGPU: recovery %s: RBBM_STATUS %08x rptr %u wptr %u fence %u (bus halt %s, try %d)\n", ok ? "done" : "FAILED",
+-	    gpu_rd(0x4f5), gpu_rd(0x806), wptr % RB_DWORDS, seqno, halted ? "acknowledged" : "NOT acknowledged", tries + (ok ? 1 : 0));
++	if (lv_gpu_dark != 0) {                         /* no power: a register read would not come back */
++		ready = false;
++		IOLog("TopazGPU: recovery FAILED: the GPU did not get its power back, it stays off\n");
++		return false;
++	}
++	IOLog("TopazGPU: recovery %s: RBBM_STATUS %08x rptr %u wptr %u fence %u (bus halt %s, try %d%s)\n", ok ? "done" : "FAILED",
++	    gpu_rd(0x4f5), gpu_rd(0x806), wptr % RB_DWORDS, seqno, halted ? "acknowledged" : "NOT acknowledged", tries + (ok ? 1 : 0),
++	    cycled ? ", power cycled" : "");
+ 	return ok;
+ }
+ 
+diff --color '--color=never' -ruN a/iokit/Kernel/arm/TopazRpm.cpp b/iokit/Kernel/arm/TopazRpm.cpp
+--- a/iokit/Kernel/arm/TopazRpm.cpp	2026-12-22 15:11:57.418564765 +0500
++++ b/iokit/Kernel/arm/TopazRpm.cpp	2026-12-22 15:11:57.470664225 +0500
+@@ -474,6 +474,13 @@
+ 	return c;
+ }
+ 
++/*
++ * tulip (2034): not 0 while the GX domain is off, or about to be (lavender_gpu_power_cycle): a read of a GPU register
++ * would not come back. Everyone who reads them outside of TopazAdreno's lock looks here first.
++ */
++extern "C" volatile uint32_t lv_gpu_dark;
++volatile uint32_t lv_gpu_dark;
++
+ static void
+ lv_gpu_rcg(uint32_t src, uint32_t div, uint32_t mhz)
+ {
+@@ -507,6 +514,62 @@
+ 	return false;
+ }
+ 
++/*
++ * tulip (2034): the GPU's GX domain off and on again: what a software reset leaves behind (the UCHE and the shader
++ * cores of a hung job went on writing, the CP did not take ME_INIT: "recovery FAILED", a black screen until a reboot)
++ * goes with the power. KGSL does the same when its soft reset fails (adreno_reset: the power levels down and up). Off in
++ * msm gdsc.c order: the clocks, SW_COLLAPSE, PWR_ON gone, the clamp; on as lavender_gpu_probe below. The CX domain, the
++ * rails and the SMMU, whose registers are on CX, stay. The registers are at their reset values after it: cp_start().
++ */
++extern "C" bool lavender_gpu_power_cycle(void);
++bool
++lavender_gpu_power_cycle(void)
++{
++	if (lv_gpucc == NULL) {
++		return false;
++	}
++	lv_gpu_dark = 1;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	IOSleep(3);                             /* (whoever is reading registers now is done with it) */
++	const uint32_t was = lv_r(lv_gpucc, 0x1094);
++	lv_w(lv_gpucc, 0x1098, lv_r(lv_gpucc, 0x1098) & ~1u);           /* gfx3d */
++	lv_w(lv_gpucc, 0x10d0, lv_r(lv_gpucc, 0x10d0) & ~1u);           /* rbbmtimer */
++	IODelay(10);
++	lv_w(lv_gpucc, 0x1094, lv_r(lv_gpucc, 0x1094) | 1u);
++	IODelay(1);
++	int n = 0;
++	while (n < 200 && (lv_r(lv_gpucc, 0x1094) & 0x80000000u)) {
++		IODelay(10);
++		n++;
++	}
++	const uint32_t off = lv_r(lv_gpucc, 0x1094);
++	lv_w(lv_gpucc, 0x130, lv_r(lv_gpucc, 0x130) | 1u);
++	IODelay(1000);
++
++	lv_w(lv_gpucc, 0x1090, 1);
++	IODelay(10);
++	lv_w(lv_gpucc, 0x1090, 0);
++	lv_w(lv_gpucc, 0x130, lv_r(lv_gpucc, 0x130) | (1u << 4));
++	IODelay(1);
++	lv_w(lv_gpucc, 0x130, lv_r(lv_gpucc, 0x130) & ~(1u << 4));
++	lv_w(lv_gpucc, 0x1094, lv_r(lv_gpucc, 0x1094) & ~1u);
++	IODelay(10);
++	lv_w(lv_gpucc, 0x130, lv_r(lv_gpucc, 0x130) & ~1u);
++	bool ok = lv_branch(lv_gpucc, 0x1098, "gfx3d");
++	(void)lv_branch(lv_gpucc, 0x10d0, "rbbmtimer");
++	for (int i = 0; i < 1000 && !(lv_r(lv_gpucc, 0x1094) & 0x80000000u); i++) {
++		IODelay(10);
++	}
++	ok &= (lv_r(lv_gpucc, 0x1094) & 0x80000000u) != 0;
++	IODelay(100);
++	LOG("LVGPU power cycle %s: gx %#x -> %#x (%d us) -> %#x, clamp %#x, gfx3d %#x", ok ? "ok" : "FAILED", was, off, n * 10,
++	    lv_r(lv_gpucc, 0x1094), lv_r(lv_gpucc, 0x130), lv_r(lv_gpucc, 0x1098));
++	if (ok) {                               /* (off for good: nobody reads a register any more) */
++		lv_gpu_dark = 0;
++	}
++	return ok;
++}
++
+ static void
+ lavender_gpu_probe(uint32_t level)
+ {
+@@ -1629,6 +1692,10 @@
+ 			lv_gpu_pll_ok = lv_gpu_pll(0, 588);
+ 			LOG("LVGPU safe: top clock now %u MHz (%s)", lv_gpu_pll_ok ? 588 : 600, lv_gpu_pll_ok ? "GPU PLL0" : "GPLL0");
+ 		}
++		if (lv_gpu_dark != 0) {                 /* tulip (2034) */
++			t0 = 0;
++			continue;
++		}
+ 		uint32_t hi = g_r(0x3b1), lo = g_r(0x3b0);
+ 		if (g_r(0x3b1) != hi) {
+ 			hi = g_r(0x3b1);
