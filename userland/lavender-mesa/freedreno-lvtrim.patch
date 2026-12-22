@@ -1,0 +1,91 @@
+lavender: buffers in the caches are let go some seconds after a process stops drawing, not at its next drawing.
+
+diff --color -ruN mu.orig/src/freedreno/drm/freedreno_bo_cache.c mu/src/freedreno/drm/freedreno_bo_cache.c
+--- mu.orig/src/freedreno/drm/freedreno_bo_cache.c	2026-12-22 17:32:35.250897922 +0500
++++ mu/src/freedreno/drm/freedreno_bo_cache.c	2026-12-22 17:32:35.251725396 +0500
+@@ -263,6 +263,54 @@
+    return NULL;
+ }
+ 
++#ifdef __APPLE__
++#include <dispatch/dispatch.h>
++
++/*
++ * lavender: old buffers leave the caches when others come in. A process that
++ * stops drawing kept all of its last ones: mediaserverd 200 MB after it had
++ * prepared the camera's kernels, and it was killed for that. So the caches
++ * are looked at some seconds after a buffer came, until they are empty.
++ */
++static void lv_trim_later(struct fd_device *dev);
++
++static bool
++lv_cache_empty(struct fd_bo_cache *cache)
++{
++   bool empty = true;
++   simple_mtx_lock(&cache->lock);
++   for (int i = 0; i < cache->num_buckets; i++)
++      empty &= list_is_empty(&cache->cache_bucket[i].list);
++   simple_mtx_unlock(&cache->lock);
++   return empty;
++}
++
++static void
++lv_trim(void *arg)
++{
++   struct fd_device *dev = arg;
++   struct timespec time;
++
++   clock_gettime(CLOCK_MONOTONIC, &time);
++   p_atomic_set(&dev->lv_trim_pending, 0);
++   fd_bo_cache_cleanup(&dev->bo_cache, time.tv_sec);
++   fd_bo_cache_cleanup(&dev->ring_cache, time.tv_sec);
++   if (!lv_cache_empty(&dev->bo_cache) || !lv_cache_empty(&dev->ring_cache))
++      lv_trim_later(dev);
++   fd_device_del(dev);
++}
++
++static void
++lv_trim_later(struct fd_device *dev)
++{
++   if (p_atomic_xchg(&dev->lv_trim_pending, 1))
++      return;
++   dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 5 * (int64_t)NSEC_PER_SEC),
++                    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
++                    fd_device_ref(dev), lv_trim);
++}
++#endif
++
+ int
+ fd_bo_cache_free(struct fd_bo_cache *cache, struct fd_bo *bo)
+ {
+@@ -274,6 +322,7 @@
+    /* see if we can be green and recycle: */
+    if (bucket) {
+       struct timespec time;
++      struct fd_device *dev = bo->dev;
+ 
+       bo->funcs->madvise(bo, false);
+ 
+@@ -289,6 +338,11 @@
+ 
+       fd_alloc_log(bo, FD_ALLOC_ACTIVE, FD_ALLOC_CACHE);
+       fd_bo_cache_cleanup(cache, time.tv_sec);
++#ifdef __APPLE__
++      lv_trim_later(dev);
++#else
++      (void)dev;
++#endif
+ 
+       return 0;
+    }
+diff --color -ruN mu.orig/src/freedreno/drm/freedreno_priv.h mu/src/freedreno/drm/freedreno_priv.h
+--- mu.orig/src/freedreno/drm/freedreno_priv.h	2026-12-22 17:32:35.252496571 +0500
++++ mu/src/freedreno/drm/freedreno_priv.h	2026-12-22 17:32:35.253255205 +0500
+@@ -207,6 +207,7 @@
+ 
+    struct fd_bo_cache bo_cache;
+    struct fd_bo_cache ring_cache;
++   int lv_trim_pending;     /* lavender (freedreno_bo_cache.c): the caches will be looked at */
+ 
+    /**
+     * Heap for mappable + cached-coherent + gpu-readonly (ie. cmdstream)
