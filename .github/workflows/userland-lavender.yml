@@ -181,7 +181,8 @@ jobs:
           mkdir -p sym && $CC -o sym/lvab ../tools/metal/ab/lvab.c && codesign -s - -f sym/lvab
           $CC -fobjc-arc -framework Foundation -framework Metal -framework MetalPerformanceShaders -o sym/lvcnn ../tools/metal/ab/lvcnn.m
           codesign -s - -f sym/lvcnn
-          $CC -fobjc-arc -framework Foundation -framework Metal -o sym/lvtex ../tools/metal/ab/lvtex.m && codesign -s - -f sym/lvtex
+          $CC -fobjc-arc -framework Foundation -framework Metal -o sym/lvtex ../tools/metal/ab/lvtex.m
+          codesign -s - -f sym/lvtex
           xcrun --sdk iphoneos metal -target air64-apple-ios16.0 -o sym/lvtex.metallib ../tools/metal/ab/lvtex.metal
           for f in out/*.dylib out/backboardd out/LVMetal; do codesign -s - -f "$f"; done
           ls -la out

@@ -165,7 +165,7 @@ mips(const char *name, MTLPixelFormat f, NSUInteger bpp)
 }
 
 static id<MTLRenderPipelineState>
-pipe(NSString *v, NSString *f, MTLPixelFormat color, MTLPixelFormat depth)
+pipeline(NSString *v, NSString *f, MTLPixelFormat color, MTLPixelFormat depth)
 {
 	MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
 	d.vertexFunction = [lib newFunctionWithName:v];
@@ -223,7 +223,7 @@ many(void)
 {
 	const char *name = "16 buffers in one draw";
 	id<MTLRenderPipelineState> p;
-	if (!wanted(name) || (p = pipe(@"many_v", @"many_f", MTLPixelFormatRGBA32Float, MTLPixelFormatInvalid)) == nil) {
+	if (!wanted(name) || (p = pipeline(@"many_v", @"many_f", MTLPixelFormatRGBA32Float, MTLPixelFormatInvalid)) == nil) {
 		return;
 	}
 	id<MTLTexture> t = tex(MTLPixelFormatRGBA32Float, 8, 8, 1, MTLTextureType2D);
@@ -258,7 +258,7 @@ cube(void)
 {
 	const char *name = "a cube map in the vertex function";
 	id<MTLRenderPipelineState> p;
-	if (!wanted(name) || (p = pipe(@"cube_v", @"sum_f", MTLPixelFormatRGBA32Float, MTLPixelFormatInvalid)) == nil) {
+	if (!wanted(name) || (p = pipeline(@"cube_v", @"sum_f", MTLPixelFormatRGBA32Float, MTLPixelFormatInvalid)) == nil) {
 		return;
 	}
 	id<MTLTexture> c = tex(MTLPixelFormatRGBA8Unorm, 8, 8, 1, MTLTextureTypeCube);
@@ -294,7 +294,7 @@ sides(void)
 {
 	const char *name = "triangle sides and culling";
 	id<MTLRenderPipelineState> p;
-	if (!wanted(name) || (p = pipe(@"side_v", @"side_f", MTLPixelFormatRGBA32Float, MTLPixelFormatInvalid)) == nil) {
+	if (!wanted(name) || (p = pipeline(@"side_v", @"side_f", MTLPixelFormatRGBA32Float, MTLPixelFormatInvalid)) == nil) {
 		return;
 	}
 	unsigned wrong = 0, of = 0;
@@ -331,8 +331,8 @@ static void
 depth(const char *name, MTLPixelFormat f, NSUInteger w, NSUInteger h, bool clear)
 {
 	id<MTLRenderPipelineState> p, r;
-	if (!wanted(name) || (p = pipe(@"side_v", @"none_f", MTLPixelFormatInvalid, f)) == nil ||
-	    (r = pipe(@"side_v", @"depth_f", MTLPixelFormatRGBA32Float, MTLPixelFormatInvalid)) == nil) {
+	if (!wanted(name) || (p = pipeline(@"side_v", @"none_f", MTLPixelFormatInvalid, f)) == nil ||
+	    (r = pipeline(@"side_v", @"depth_f", MTLPixelFormatRGBA32Float, MTLPixelFormatInvalid)) == nil) {
 		return;
 	}
 	id<MTLTexture> z = tex(f, w, h, 1, MTLTextureType2D), t = tex(MTLPixelFormatRGBA32Float, w, h, 1, MTLTextureType2D);
