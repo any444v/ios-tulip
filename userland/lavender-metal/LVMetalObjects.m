@@ -687,6 +687,13 @@ static bool lv_heaplog(void);
 /* the staged textures that the command buffer being committed on this thread has written (-[LVCommandBuffer commit]). One
  * list for all the threads let one copy back a picture that another had only begun to draw. */
 static __thread void *lv_staged_written;
+/*
+ * tulip: this thread's commit draws on a surface of a still picture's size. iOS hands that to the encoder right after the
+ * commit and leaves the wait to the kernel, which here knows nothing of the GPU's work: the first photo after a boot (its
+ * kernels are still being compiled) was read before it was drawn and came out solid green. So such a commit does wait.
+ */
+#define LV_STILL_PIXELS 6000000ul
+static __thread BOOL lv_still_written;
 
 /* lv_mst=N: N lines of staged-texture traffic (surface, plane, view, bytes in the middle) */
 static void
@@ -870,6 +877,9 @@ lv_diag_check(id enc, const struct lvmtl_api *g)
 - (void)lv_gpuWillWrite
 {
 	[_parent lv_gpuWillWrite];
+	if (_iosurface != NULL && IOSurfaceGetWidth(_iosurface) * IOSurfaceGetHeight(_iosurface) >= LV_STILL_PIXELS) {
+		lv_still_written = YES;
+	}
 	if (!_gpuWritten && !_staged && _iosurface != NULL) {
 		IOSurfaceSetValue(_iosurface, CFSTR("lv-gpuw"), (__bridge CFNumberRef)@1);     /* the kernel makes it fresh for readers */
 	}
@@ -2679,6 +2689,7 @@ lv_thumb(id enc, unsigned commit)
 	NSMutableArray<LVBuffer *> *surfaceBuffers = nil;
 	NSMutableArray *const staged = [NSMutableArray array];
 	lv_staged_written = (__bridge void *)staged;
+	lv_still_written = NO;
 	for (id enc in _passes) {
 		if ([enc isKindOfClass:[LVComputeEncoder class]]) {
 			LVComputeEncoder *ce = enc;
@@ -2791,17 +2802,27 @@ lv_thumb(id enc, unsigned commit)
 			}
 		}
 	}
-	static int async = -1;
+	static int async = -1, still = -1;
 	if (async < 0) {
+		still = (int)lv_bootarg("lv_metal_still", 1);   /* (0: stills are not waited for either) */
 		async = (int)lv_bootarg("lv_metal_async", 1);
 	}
 	const CFAbsoluteTime t1 = CFAbsoluteTimeGetCurrent();
 	lv_stat_add(0, t1 - t0);
 	if (g != NULL && async && g->flush_fence != NULL && g->wait != NULL && lv_prof() == 0) {
 		_fence = g->flush_fence();
-		lv_staged_written = NULL;
 		_staged = staged;
 		_surfaceBuffers = surfaceBuffers;
+		if (still && lv_still_written) {
+			/* the picture only: the handlers stay with the queue, in their order (the caller may hold a lock they take) */
+			g->flush(1);
+			[LVTexture lv_stagedBack:staged];
+			for (LVBuffer *b in surfaceBuffers) {
+				[b lv_surfaceOut];
+			}
+			_staged = _surfaceBuffers = nil;
+		}
+		lv_staged_written = NULL;
 		extern volatile unsigned lv_commits;
 		lv_commits++;
 		_status = MTLCommandBufferStatusCommitted;
