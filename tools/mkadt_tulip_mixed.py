@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Convert tulip.adt into a TOPAZ_MIXED / SWEET-compatible ADT for lavender-16k-mixed.
 
-Usage: python3 tools/mkadt_tulip_mixed.py [--ram4g] [--ramtop HEX] [--bt] IN.adt OUT.adt
+Usage: python3 tools/mkadt_tulip_mixed.py [--ram4g] [--ramtop HEX] [--bt] [--baseband] IN.adt OUT.adt
 
 --ram4g: the 4 GB tulip has DRAM at 0x80000000-0xffffffff and 0x100000000+, nothing at 0x40000000.
 The wide span then starts at 0x80000000; the carve-outs, splash framebuffer, ramoops and GPU pool sit at the
@@ -57,8 +57,11 @@ def main():
     bt = "--bt" in sys.argv[1:]
     if bt:
         sys.argv.remove("--bt")
+    baseband = "--baseband" in sys.argv[1:]
+    if baseband:
+        sys.argv.remove("--baseband")
     if len(sys.argv) != 3:
-        print(f"Usage: {sys.argv[0]} [--ram4g] [--ramtop HEX] [--bt] IN.adt OUT.adt", file=sys.stderr)
+        print(f"Usage: {sys.argv[0]} [--ram4g] [--ramtop HEX] [--bt] [--baseband] IN.adt OUT.adt", file=sys.stderr)
         sys.exit(1)
 
     root, _ = adt.parse(open(sys.argv[1], "rb").read())
@@ -161,6 +164,18 @@ def main():
     product = child(root, "product")
     if product is not None:
         put(product, "artwork-display-gamut", cstr("sRGB"))
+
+    # 8. /baseband (--baseband): launchd loads the cellular CommCenter job only when this node exists, and
+    # libTelephonyBaseband reads its "config" timings. As ios-lavender's mkadt.py --baseband: no function-* and no
+    # interrupts (they point at Apple's GPIO/PMU nodes); device-imei is the zero placeholder.
+    if baseband:
+        d22, _ = adt.parse(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "d22ap.adt"), "rb").read())
+        keep = ("device_type", "compatible", "config", "class", "imeisv", "device-imei", "region-sku")
+        node = adt.Node()
+        node.props = [("name", 0, cstr("baseband"))]
+        node.props += [(k, 0, v) for k, flag, v in child(d22, "baseband").props if k in keep]
+        node.children = []
+        root.children.append(node)
 
     blob = adt.serialize(root)
     open(sys.argv[2], "wb").write(blob)

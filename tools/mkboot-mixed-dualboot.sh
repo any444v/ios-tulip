@@ -18,6 +18,9 @@
 #         vendor partition. Without AVE, HEIC photos (the default format) are never written.
 # BT      1: Bluetooth (bt=1 and the iPhone X's uart1/bluetooth node); bluetoothd needs the launchd.plist change of
 #         tools/jb/addjob.py
+# CELL    1: telephony (abp=1: the kernel plays the iPhone's baseband and bridges its QMI pipes to the phone's modem;
+#         modem_mode=0: radio on; lv_pds=1: GNSS for locationd) and the /baseband node, with which launchd starts
+#         CommCenter; needs the CommCenter job of tools/jb/addcell.py in the root's launchd.plist
 # KA, RA  bootloader load addresses of the shim and the payload (default: the stock header values;
 #         0xb8000000 did not boot)
 set -euo pipefail
@@ -40,12 +43,14 @@ lv_gpu_dvfs_up=35 gltc=0 lv_push_ms=2000 lv_usb_mux=1${EXTRA:+ $EXTRA}"
 [ "${CAMERA:-0}" = 1 ] || CMDLINE="$CMDLINE lv_isp=0 lv_ave=0"
 BTADT=
 if [ "${BT:-0}" = 1 ]; then CMDLINE="$CMDLINE bt=1"; BTADT=--bt; fi
+CELLADT=
+if [ "${CELL:-0}" = 1 ]; then CMDLINE="$CMDLINE abp=1 modem_mode=0 lv_pds=1"; CELLADT=--baseband; fi
 for a in ${TRIM:-}; do CMDLINE=$(printf %s " $CMDLINE " | sed "s| $a | |; s|^ ||; s| \$||"); done
 n=$(printf %s "$CMDLINE" | wc -c)
 [ "$n" -le 484 ] || { echo "cmdline is $n bytes, the limit is 484" >&2; exit 1; }
 
 python3 -I "$HERE/tools/mkadt_tulip.py" --wide --xr "$W/tulip.adt" >/dev/null
-python3 -I "$HERE/tools/mkadt_tulip_mixed.py" --ram4g --ramtop "${RAMTOP:-0x17e4c0000}" $BTADT "$W/tulip.adt" "$W/tulip-mixed-ram4g.adt"
+python3 -I "$HERE/tools/mkadt_tulip_mixed.py" --ram4g --ramtop "${RAMTOP:-0x17e4c0000}" $BTADT $CELLADT "$W/tulip.adt" "$W/tulip-mixed-ram4g.adt"
 python3 -I "$HERE/tools/mkpayload_tulip.py" "$KERNEL" "$W/tulip-mixed-ram4g.adt" "$W/payload.bin" \
 	--fw "$FWDIR" --userland "$UDIR" --cmdline "$CMDLINE"
 # The bootloader puts the payload at about 0x83400000 whatever the header says; past 0x85600000 (the
