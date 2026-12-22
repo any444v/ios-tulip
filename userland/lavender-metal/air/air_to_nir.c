@@ -3210,6 +3210,36 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
          .binding = index,
          .is_image = write,
       };
+      /* `array<texture2d<half>, 3>`: air.location_index is followed by the first index and the COUNT, and the
+       * parameter is a pointer to an array of handles (byval). A slot that holds a tree of N textures. */
+      uint64_t count = 1;
+      const int li = md_key(node, "air.location_index");
+      if (li >= 0)
+         md_int(node, li + 2, &count);
+      if (count > 1) {
+         if (count > 128)
+            return air_error(c, "interface: an array of %u textures", (unsigned)count);
+         struct air_type *h = rzalloc(c->mem_ctx, struct air_type);
+         h->kind = AIR_TYPE_POINTER;
+         h->addrspace = 1;
+         struct air_type *at = rzalloc(c->mem_ctx, struct air_type);
+         at->kind = AIR_TYPE_ARRAY;
+         at->elem = h;
+         at->count = count;
+         const unsigned slot = new_slot(c, at, NULL);
+         struct air_val *tree = air_val_agg(c, (unsigned)count);
+         for (unsigned i = 0; i < count; i++) {
+            if (!add_resource(c, write ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE, index + i, 0,
+                              sample || read, write, param, node))
+               return false;
+            p.binding = index + i;
+            tree->elems[i] = air_val_ptr(c, p);
+         }
+         c->slots[slot].val = tree;
+         struct air_ptr sp = { .class = AIR_PTR_SLOT, .binding = slot, .pointee = at };
+         c->params[param] = air_val_ptr(c, sp);
+         return true;
+      }
       struct air_resource *r = add_resource(c, write ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE, index, 0,
                                             sample || read, write, param, node);
       c->params[param] = air_val_ptr(c, p);
@@ -4548,6 +4578,107 @@ alloca_gets_pointer(struct air_ctx *c, const struct air_inst *a)
    return false;
 }
 
+/* A copy of handles: SRC is a slot that holds an array of them (a parameter `array<texture2d, 3>`), DST a local --
+ * scratch, beside which each handle is kept (scratch_ptr_store), or a slot. PhotosUICore's fragment_main copies its
+ * two arrays into a struct that is passed around. */
+bool
+air_copy_handles(struct air_ctx *c, struct air_val *dst, struct air_val *src, uint64_t bytes,
+                 const struct air_block *block, bool *done)
+{
+   unsigned from, to;
+   uint64_t so, d;
+   *done = false;
+   if (!slot_at_const(c, src, &from, &so))
+      return true;
+   const bool to_slot = slot_at_const(c, dst, &to, &d);
+   if ((!to_slot && !scratch_const_offset(dst, &d)) || bytes % 8)
+      return air_error(c, "intrinsic: a copy of a local that holds pointers to somewhere other than a local");
+   static const struct air_type tex = { .kind = AIR_TYPE_POINTER, .addrspace = 1 };
+   for (uint64_t off = 0; off < bytes; off += 8) {
+      struct air_val **cell = slot_cell(c, from, so + off, &tex);
+      if (!cell || !*cell || (*cell)->kind != AIR_VAL_PTR)
+         return air_error(c, "intrinsic: a copy of a local that holds pointers: byte %u is not a texture",
+                          (unsigned)(so + off));
+      if (to_slot) {
+         struct air_val **into = slot_cell(c, to, d + off, &tex);
+         if (!into)
+            return air_error(c, "intrinsic: a copy of a texture to byte %u of a local, which names no member of it",
+                             (unsigned)(d + off));
+         *into = *cell;
+      } else {
+         scratch_ptr_store(c, d + off, *cell, block);
+      }
+   }
+   *done = true;
+   return true;
+}
+
+/* A load of a pointer from a local at an offset known only at run time: the one index of its getelementptr that is
+ * not a constant names the array it walks, so the pointer is one of that array's elements -- a choice between them
+ * (AIR_VAL_PTR_SELECT), which a texture operation makes on each. NULL without an error: not that shape. */
+static struct air_val *
+load_indexed_handle(struct air_ctx *c, const struct air_inst *in, const struct air_val *p)
+{
+   const struct air_value *src = in->operands[0];
+   if (!src || src->kind != AIR_VALUE_INSTRUCTION || p->kind != AIR_VAL_PTR || !p->ptr.offset)
+      return NULL;
+   const struct air_inst *g = (const struct air_inst *)src;
+   if (g->op != AIR_OP_GEP)
+      return NULL;
+   struct air_val *base = air_get(c, g->operands[0]);
+   uint64_t off;
+   unsigned slot = 0;
+   const bool in_slot = base && slot_at_const(c, base, &slot, &off);
+   if (!base || (!in_slot && !scratch_const_offset(base, &off)))
+      return NULL;
+   uint64_t k, n = 0, stride = 0;
+   const struct air_type *t = g->aux_type;
+   if (!air_const_uint(g->operands[1], &k))
+      return NULL;
+   off += k * air_type_alloc_size(c->m, t);
+   for (unsigned i = 2; i < g->num_operands; i++) {
+      const bool known = air_const_uint(g->operands[i], &k);
+      if (t->kind == AIR_TYPE_STRUCT) {
+         if (!known || k >= t->num_members)
+            return NULL;
+         off += air_struct_member_offset(c->m, t, k);
+         t = t->members[k];
+      } else if (t->kind == AIR_TYPE_ARRAY) {
+         const uint64_t es = air_type_alloc_size(c->m, t->elem);
+         if (known) {
+            off += k * es;
+         } else {
+            if (n)
+               return NULL;
+            n = t->count;
+            stride = es;
+         }
+         t = t->elem;
+      } else {
+         return NULL;
+      }
+   }
+   if (!n || n > 32)
+      return NULL;
+   struct air_val *res = NULL;
+   for (uint64_t i = n; i-- > 0;) {
+      struct air_val *v = NULL;
+      const uint64_t at = off + i * stride;
+      if (in_slot) {
+         struct air_val **cell = slot_cell(c, slot, at, in->base.type);
+         v = cell ? *cell : NULL;
+      } else {
+         struct hash_entry *e = c->scratch_ptrs ? _mesa_hash_table_search(c->scratch_ptrs, (void *)(uintptr_t)(at + 1)) : NULL;
+         struct scratch_ptr *sp = e ? e->data : NULL;
+         v = sp && (sp->stores == 1 || sp->block == in->parent) ? sp->val : NULL;
+      }
+      if (!v)
+         return NULL;
+      res = !res ? v : air_val_ptr_select(c, nir_ieq_imm(&c->b, p->ptr.offset, at), v, res);
+   }
+   return res;
+}
+
 static bool
 translate_instruction(struct air_ctx *c, const struct air_inst *in)
 {
@@ -4916,6 +5047,17 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          if (cell)
             return air_error(c, "instruction: a load from a member of a local that "
                                 "holds a pointer and has not been written");
+      }
+      if (in->base.type && in->base.type->kind == AIR_TYPE_POINTER && p->kind == AIR_VAL_PTR &&
+          (p->ptr.class == AIR_PTR_SLOT || p->ptr.class == AIR_PTR_SCRATCH) && p->ptr.offset &&
+          !nir_src_is_const(nir_src_for_ssa(p->ptr.offset))) {
+         struct air_val *res = load_indexed_handle(c, in, p);
+         if (c->error[0])
+            return false;
+         if (res) {
+            air_set(c, &in->base, res);
+            return true;
+         }
       }
       if (p->kind == AIR_VAL_PTR && p->ptr.class == AIR_PTR_SLOT)
          return air_error(c, "instruction: a load at an offset into a local that holds "

@@ -1649,6 +1649,12 @@ lv_prof_add(NSString *name, void *shader, double seconds)
 - (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i { if (i < 31) { _tex[0][i] = t; } }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i { if (i < 16) { _samp[1][i] = s; } }
 - (void)setVertexSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i { if (i < 16) { _samp[0][i] = s; } }
+/* the texture and its sampler in one call (PhotosUICore's grid; without it every photo was drawn with no texture) */
+- (void)setFragmentTexture:(id<MTLTexture>)t atTextureIndex:(NSUInteger)i samplerState:(id<MTLSamplerState>)s atSamplerIndex:(NSUInteger)k
+{
+	[self setFragmentTexture:t atIndex:i];
+	[self setFragmentSamplerState:s atIndex:k];
+}
 /* the range setters (NRF binds its fragment textures with these: they went to forwardInvocation and were lost) */
 - (void)setVertexBuffers:(id<MTLBuffer> const *)b offsets:(const NSUInteger *)o withRange:(NSRange)r
 {

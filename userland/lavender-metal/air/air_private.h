@@ -338,6 +338,8 @@ struct air_val *air_get(struct air_ctx *c, const struct air_value *v);
 void air_set(struct air_ctx *c, const struct air_value *v, struct air_val *val);
 /* two values merged on COND (numbers selected, pointers kept as a choice); NULL with an error */
 struct air_val *air_merge_choice(struct air_ctx *c, nir_def *cond, struct air_val *a, struct air_val *b);
+bool air_copy_handles(struct air_ctx *c, struct air_val *dst, struct air_val *src, uint64_t bytes,
+                      const struct air_block *block, bool *done);
 /* zero of TYPE as a value (an aggregate of zeros, a null pointer); NULL with an error */
 struct air_val *air_zero_val(struct air_ctx *c, const struct air_type *t);
 /* the slots of image BINDING's mip levels (nir_air.h, level_of_plus1): *BASE is level 0's, *COUNT of them, the
