@@ -271,7 +271,7 @@ quad(const struct reads *r, float scale)
       nir_store_var(b, v, nir_vec(b, c, 4), 15);
    }
    struct lv_slotmap map;
-   lv_lower_tail(b->shader, MESA_SHADER_VERTEX, &map, true);
+   lv_lower_tail(b->shader, MESA_SHADER_VERTEX, &map, true, 0);
    return b->shader;
 }
 

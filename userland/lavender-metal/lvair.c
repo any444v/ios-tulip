@@ -516,7 +516,7 @@ lv_air_lower(const void *bitcode, size_t size, const struct lvmtl_spec *spec, un
    if (a.err[0])
       goto fail;
    struct lv_slotmap map;
-   lv_lower_tail(s, stage, &map, true);
+   lv_lower_tail(s, stage, &map, true, a.nbuf);
    nir_shader_intrinsics_pass(s, lv_air_chosen, nir_metadata_all, &a);
    if (a.err[0] || !lv_air_record(&a, &map, out))
       goto fail;

@@ -20,6 +20,7 @@
 
 #ifndef LVMTL_SSBO_SLOTS
 #define LVMTL_SSBO_SLOTS 8      /* (as lvmtl.h) */
+#define LVMTL_ALL_SLOTS 16
 #endif
 
 static bool
@@ -270,7 +271,7 @@ unatomic(nir_builder *b, nir_intrinsic_instr *in, void *data)
 static bool
 global_atomic(nir_builder *b, nir_intrinsic_instr *in, void *data)
 {
-   (void)data;
+   const unsigned slots = *(const unsigned *)data;
    if (in->intrinsic != nir_intrinsic_global_atomic && in->intrinsic != nir_intrinsic_global_atomic_swap)
       return false;
    bool swap = in->intrinsic == nir_intrinsic_global_atomic_swap, used = !nir_def_is_unused(&in->def);
@@ -278,7 +279,7 @@ global_atomic(nir_builder *b, nir_intrinsic_instr *in, void *data)
    nir_def *slot = nir_unpack_64_2x32_split_y(b, in->src[0].ssa);
    nir_def *off = nir_unpack_64_2x32_split_x(b, in->src[0].ssa);
    nir_def *res = used ? nir_imm_intN_t(b, 0, in->def.bit_size) : NULL;
-   for (unsigned i = 0; i < LVMTL_SSBO_SLOTS; i++) {
+   for (unsigned i = 0; i < slots; i++) {
       nir_if *nif = nir_push_if(b, nir_ieq_imm(b, slot, i));
       nir_def *v = swap
          ? nir_ssbo_atomic_swap(b, in->def.bit_size, nir_imm_int(b, i), off, in->src[1].ssa, in->src[2].ssa,
@@ -497,8 +498,10 @@ textures_end(nir_shader *s)
 /* what follows the front end, for SPIR-V (lv_spirv_lower_map) and AIR (lvair.c) alike: a5xx's I/O, memory and images,
  * the slots packed when there is a map. all: the slots packed whatever their numbers are */
 static void
-lv_lower_tail(nir_shader *s, gl_shader_stage stage, struct lv_slotmap *map, bool all)
+lv_lower_tail(nir_shader *s, gl_shader_stage stage, struct lv_slotmap *map, bool all, unsigned nbuf)
 {
+   /* a kernel of few buffers has them in the first slots; a draw's are of two functions */
+   unsigned slots = stage == MESA_SHADER_COMPUTE && nbuf <= LVMTL_SSBO_SLOTS ? LVMTL_SSBO_SLOTS : LVMTL_ALL_SLOTS;
    NIR_PASS_V(s, nir_lower_variable_initializers, ~0);
    NIR_PASS_V(s, nir_split_var_copies);
    NIR_PASS_V(s, nir_split_per_member_structs);
@@ -539,7 +542,7 @@ mem:
    NIR_PASS_V(s, nir_lower_explicit_io, nir_var_mem_push_const, nir_address_format_32bit_offset);
    NIR_PASS_V(s, nir_lower_explicit_io, nir_var_mem_ubo | nir_var_mem_ssbo, nir_address_format_32bit_index_offset);
    NIR_PASS_V(s, nir_lower_explicit_io, nir_var_mem_global, nir_address_format_64bit_global);
-   NIR_PASS_V(s, nir_shader_intrinsics_pass, global_atomic, nir_metadata_none, NULL);
+   NIR_PASS_V(s, nir_shader_intrinsics_pass, global_atomic, nir_metadata_none, &slots);
    NIR_PASS_V(s, nir_shader_intrinsics_pass, lower_res, nir_metadata_control_flow, NULL);
    NIR_PASS_V(s, nir_shader_intrinsics_pass, widen_io, nir_metadata_control_flow, NULL);
    const nir_lower_mem_access_bit_sizes_options mo = { .callback = mem32, .modes = nir_var_mem_ssbo | nir_var_mem_ubo | nir_var_mem_shared,
@@ -615,7 +618,7 @@ lv_spirv_lower_map(const uint32_t *words, size_t nwords, gl_shader_stage stage, 
          NIR_PASS(progress, s, nir_opt_dce);
       } while (progress && ++rounds < 16);
    }
-   lv_lower_tail(s, stage, map, false);
+   lv_lower_tail(s, stage, map, false, 0);
    return s;
 }
 

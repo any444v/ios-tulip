@@ -1518,6 +1518,13 @@ lvmtl_texture_download(lvmtl_res *tex, unsigned level, unsigned slice, unsigned 
    UNLOCK;
 }
 
+/* what a copy asks for: all the format has and no more, or freedreno draws the copy (fd5_blitter.c, can_do_blit) */
+static unsigned
+copy_mask(enum pipe_format f)
+{
+   return util_format_get_mask(f);
+}
+
 /* a region of src into dst (blit encoder copyFromTexture:...): w x h at (sx, sy) to (dx, dy), clipped to both */
 LVMTL_EXPORT void
 lvmtl_texture_copy_box(lvmtl_res *dst, unsigned dst_level, unsigned dst_slice, unsigned dx, unsigned dy, lvmtl_res *src,
@@ -1545,7 +1552,7 @@ lvmtl_texture_copy_box(lvmtl_res *dst, unsigned dst_level, unsigned dst_slice, u
    b.src.level = src_level;
    b.src.format = src->pr->format;
    u_box_3d(sx, sy, src_slice, w, h, 1, &b.src.box);
-   b.mask = util_format_is_depth_or_stencil(dst->pr->format) ? PIPE_MASK_ZS : PIPE_MASK_RGBA;
+   b.mask = copy_mask(dst->pr->format);
    b.filter = PIPE_TEX_FILTER_NEAREST;
    LOCK;
    if (dst_level)
@@ -1576,7 +1583,7 @@ lvmtl_texture_copy(lvmtl_res *dst, unsigned dst_level, unsigned dst_slice, lvmtl
    b.src.level = src_level;
    b.src.format = src->pr->format;
    u_box_3d(0, 0, src_slice, w, h, 1, &b.src.box);
-   b.mask = PIPE_MASK_RGBA;
+   b.mask = copy_mask(dst->pr->format);
    b.filter = PIPE_TEX_FILTER_NEAREST;
    LOCK;
    pctx->blit(pctx, &b);
@@ -1883,8 +1890,11 @@ bind_stage(enum pipe_shader_type st, const struct lvmtl_stage *s, const uint8_t 
    for (unsigned i = 0; i < s->nsamp; i++)
       smp[i] = s->samp[i];
    pctx->bind_sampler_states(pctx, st, 0, LVMTL_MAX_TEX, smp);
-   if (s->nimg) {
+   /* (those of an earlier draw go: their slots may be buffers' now) */
+   static unsigned had[PIPE_SHADER_TYPES];
+   if (s->nimg || had[st]) {
       struct pipe_image_view iv[8];
+      const unsigned n = MIN2(s->nimg, 8);
       memset(iv, 0, sizeof(iv));
       for (unsigned i = 0; i < s->nimg && i < 8; i++) {
          if (!s->img[i])
@@ -1899,7 +1909,8 @@ bind_stage(enum pipe_shader_type st, const struct lvmtl_stage *s, const uint8_t 
             iv[i].u.tex.last_layer = s->img[i]->slice + s->img[i]->slices - 1;
          }
       }
-      pctx->set_shader_images(pctx, st, 0, s->nimg, 0, iv);
+      pctx->set_shader_images(pctx, st, 0, n, had[st] > n ? had[st] - n : 0, iv);
+      had[st] = n;
    }
 }
 
@@ -1986,7 +1997,7 @@ lvmtl_draw(const struct lvmtl_draw *d)
    pctx->set_blend_color(pctx, &bc);
    pctx->set_stencil_ref(pctx, (struct pipe_stencil_ref){ .ref_value = { d->stencil_ref[0], d->stencil_ref[1] } });
 
-   struct pipe_shader_buffer sb[LVMTL_MAX_BUF] = { 0 };
+   struct pipe_shader_buffer sb[LVMTL_ALL_SLOTS] = { 0 };
    for (unsigned i = 0; i < d->nssbo; i++) {
       if (!d->ssbo[i])
          continue;
@@ -2281,7 +2292,7 @@ dispatch_locked(const struct lvmtl_dispatch *d)
       }
    }
    pctx->bind_compute_state(pctx, shader);
-   struct pipe_shader_buffer sb[LVMTL_MAX_BUF] = { 0 };
+   struct pipe_shader_buffer sb[LVMTL_ALL_SLOTS] = { 0 };
    for (unsigned i = 0; i < d->nssbo; i++) {
       if (!d->ssbo[i])
          continue;

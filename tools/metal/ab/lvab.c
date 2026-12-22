@@ -242,19 +242,29 @@ stage(struct lvmtl_stage *s, const struct prog *p, struct bound *r, lvmtl_res **
 	const struct lvmc_rec *rec = p->rec;
 	s->shader = shader;
 	s->nbuf = rec->nbuf;
+	unsigned nimg = 0;
+	for (unsigned i = 0; i < rec->ntex; i++) {
+		const unsigned slot = rec->tex[i].slot & 0x7f;
+		nimg = (rec->tex[i].slot & 0x80) && slot < 8 && slot + 1 > nimg ? slot + 1 : nimg;
+	}
 	for (unsigned i = 0; i < rec->nbuf; i++) {
 		lvmtl_res *b = r->b[rec->buf[i] & 31];
 		unsigned j = 0;
 		while (j < *nssbo && ssbo[j] != b) {
 			j++;
 		}
-		if (b == NULL || j == LVMTL_SSBO_SLOTS) {
+		if (b != NULL && j == *nssbo) {
+			const int at = lvmtl_next_slot(j, nimg);
+			if (at >= 0) {
+				ssbo[at] = b;
+				*nssbo = (unsigned)at + 1;
+			}
+			j = at >= 0 ? (unsigned)at : LVMTL_ALL_SLOTS;
+		}
+		if (b == NULL || j == LVMTL_ALL_SLOTS) {
 			fprintf(stderr, "lvab: buffer %d of %s: %s\n", rec->buf[i], rec->name, b == NULL ? "not in the case" : "no slot");
 			lacks[at_side]++;
 			continue;
-		}
-		if (j == *nssbo) {
-			ssbo[(*nssbo)++] = b;
 		}
 		s->ptr[i] = (uint64_t)j << 32;
 	}

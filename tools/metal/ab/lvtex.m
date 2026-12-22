@@ -1,0 +1,424 @@
+/* tulip GPU stage: textures, copies, buffers and triangle sides through the Metal API, each against what it must give.
+ * usage: lvtex LIBRARY.metallib [text]     only the tests whose name has the text
+ * Every one of them stands for something an application showed: the glyph atlas of Maps that lost its letters when it grew,
+ * its buildings with more buffers than we bound, its map culled the wrong way round, depth read as a texture.
+ * To get a Metal device the program must have a name of boot-arg lv_metal_procs (any with *): copy it as "nebulad".
+ */
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <math.h>
+
+static id<MTLDevice> dev;
+static id<MTLCommandQueue> q;
+static id<MTLLibrary> lib;
+static const char *only;
+static int bad;
+
+static bool
+wanted(const char *name)
+{
+	return only == NULL || strstr(name, only) != NULL;
+}
+
+static void
+result(const char *name, unsigned wrong, unsigned of, NSString *first)
+{
+	printf("%s %-44s %u of %u wrong%s%s\n", wrong ? "BAD " : "ok  ", name, wrong, of, wrong ? ": " : "", wrong ? first.UTF8String : "");
+	bad += wrong != 0;
+}
+
+static id<MTLTexture>
+tex(MTLPixelFormat f, NSUInteger w, NSUInteger h, NSUInteger levels, MTLTextureType type)
+{
+	MTLTextureDescriptor *d = [MTLTextureDescriptor new];
+	d.pixelFormat = f;
+	d.width = w;
+	d.height = h;
+	d.mipmapLevelCount = levels;
+	d.textureType = type;
+	d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+	d.storageMode = f >= MTLPixelFormatDepth16Unorm ? MTLStorageModePrivate : MTLStorageModeShared;
+	return [dev newTextureWithDescriptor:d];
+}
+
+/* what a texture holds, by way of the blit encoder */
+static NSData *
+bytes(id<MTLTexture> t, NSUInteger level, NSUInteger bpp)
+{
+	const NSUInteger w = MAX(t.width >> level, 1u), h = MAX(t.height >> level, 1u);
+	id<MTLBuffer> b = [dev newBufferWithLength:w * h * bpp options:MTLResourceStorageModeShared];
+	memset(b.contents, 0xa5, b.length);
+	id<MTLCommandBuffer> cb = [q commandBuffer];
+	id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+	[e copyFromTexture:t sourceSlice:0 sourceLevel:level sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+	    toBuffer:b destinationOffset:0 destinationBytesPerRow:w * bpp destinationBytesPerImage:w * h * bpp];
+	[e endEncoding];
+	[cb commit];
+	[cb waitUntilCompleted];
+	return [NSData dataWithBytes:b.contents length:b.length];
+}
+
+/* an atlas of 16x16 cells: some uploaded, then the atlas grows (a new one, the old one copied in), some more, and again.
+ * each: a command buffer for every cell instead of one for a round; pass: the atlas is drawn from between the two */
+#define CELL 16
+static void
+atlas(const char *name, MTLPixelFormat f, NSUInteger bpp, bool each)
+{
+	if (!wanted(name)) {
+		return;
+	}
+	const NSUInteger w = 256, per = w / CELL, heights[4] = { 208, 464, 928, 1696 };
+	id<MTLTexture> t = nil;
+	NSUInteger cells = 0;
+	for (int round = 0; round < 4; round++) {
+		id<MTLTexture> n = tex(f, w, heights[round], 1, MTLTextureType2D);
+		id<MTLCommandBuffer> cb = [q commandBuffer];
+		id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+		if (t != nil) {
+			[e copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+			    sourceSize:MTLSizeMake(w, t.height, 1) toTexture:n destinationSlice:0 destinationLevel:0
+			    destinationOrigin:MTLOriginMake(0, 0, 0)];
+		}
+		t = n;
+		const NSUInteger to = heights[round] / CELL * per - 5, count = to - cells;
+		id<MTLBuffer> src = [dev newBufferWithLength:count * CELL * CELL * bpp options:MTLResourceStorageModeShared];
+		uint8_t *s = src.contents;
+		for (NSUInteger i = 0; i < count; i++) {
+			memset(s + i * CELL * CELL * bpp, (int)(1 + (cells + i) % 251), CELL * CELL * bpp);
+		}
+		for (NSUInteger i = 0; i < count; i++) {
+			const NSUInteger c = cells + i;
+			[e copyFromBuffer:src sourceOffset:i * CELL * CELL * bpp sourceBytesPerRow:CELL * bpp
+			    sourceBytesPerImage:CELL * CELL * bpp sourceSize:MTLSizeMake(CELL, CELL, 1) toTexture:t destinationSlice:0
+			    destinationLevel:0 destinationOrigin:MTLOriginMake(c % per * CELL, c / per * CELL, 0)];
+			if (each && i % 8 == 7) {
+				[e endEncoding];
+				[cb commit];
+				cb = [q commandBuffer];
+				e = [cb blitCommandEncoder];
+			}
+		}
+		cells = to;
+		[e endEncoding];
+		[cb commit];
+	}
+	NSData *got = bytes(t, 0, bpp);
+	const uint8_t *g = got.bytes;
+	unsigned wrong = 0;
+	NSString *first = nil;
+	for (NSUInteger c = 0; c < cells; c++) {
+		const uint8_t want = (uint8_t)(1 + c % 251);
+		bool same = true;
+		uint8_t is = 0;
+		for (NSUInteger y = 0; y < CELL && same; y++) {
+			const uint8_t *r = g + ((c / per * CELL + y) * w + c % per * CELL) * bpp;
+			for (NSUInteger x = 0; x < CELL * bpp && same; x++) {
+				same = r[x] == want;
+				is = r[x];
+			}
+		}
+		if (!same && wrong++ == 0) {
+			first = [NSString stringWithFormat:@"cell %lu has %u, not %u", (unsigned long)c, is, want];
+		}
+	}
+	result(name, wrong, (unsigned)cells, first);
+}
+
+static void
+mips(const char *name, MTLPixelFormat f, NSUInteger bpp)
+{
+	if (!wanted(name)) {
+		return;
+	}
+	/* quarters of one value each: every level down to 2x2 has the same four */
+	const NSUInteger w = 128;
+	id<MTLTexture> t = tex(f, w, w, 7, MTLTextureType2D);
+	id<MTLBuffer> src = [dev newBufferWithLength:w * w * bpp options:MTLResourceStorageModeShared];
+	uint8_t *s = src.contents;
+	for (NSUInteger y = 0; y < w; y++) {
+		for (NSUInteger x = 0; x < w; x++) {
+			memset(s + (y * w + x) * bpp, (int)(40 + (y >= w / 2) * 100 + (x >= w / 2) * 50), bpp);
+		}
+	}
+	id<MTLCommandBuffer> cb = [q commandBuffer];
+	id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+	[e copyFromBuffer:src sourceOffset:0 sourceBytesPerRow:w * bpp sourceBytesPerImage:w * w * bpp sourceSize:MTLSizeMake(w, w, 1)
+	    toTexture:t destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+	[e generateMipmapsForTexture:t];
+	[e endEncoding];
+	[cb commit];
+	unsigned wrong = 0, of = 0;
+	NSString *first = nil;
+	for (NSUInteger l = 1; l < 7; l++) {
+		NSData *got = bytes(t, l, bpp);
+		const uint8_t *g = got.bytes;
+		const NSUInteger lw = w >> l;
+		for (NSUInteger i = 0; i < lw * lw; i++, of++) {
+			const int want = (int)(40 + (i / lw >= lw / 2) * 100 + (i % lw >= lw / 2) * 50);
+			if (abs(g[i * bpp] - want) > 1 && wrong++ == 0) {
+				first = [NSString stringWithFormat:@"level %lu, texel %lu has %u, not %d", (unsigned long)l, (unsigned long)i,
+				    g[i * bpp], want];
+			}
+		}
+	}
+	result(name, wrong, of, first);
+}
+
+static id<MTLRenderPipelineState>
+pipe(NSString *v, NSString *f, MTLPixelFormat color, MTLPixelFormat depth)
+{
+	MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+	d.vertexFunction = [lib newFunctionWithName:v];
+	d.fragmentFunction = [lib newFunctionWithName:f];
+	d.colorAttachments[0].pixelFormat = color;
+	d.depthAttachmentPixelFormat = depth;
+	NSError *err = nil;
+	id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:d error:&err];
+	if (p == nil) {
+		printf("BAD  no pipeline of %s and %s: %s\n", v.UTF8String, f.UTF8String, err.localizedDescription.UTF8String);
+		bad++;
+	}
+	return p;
+}
+
+static MTLRenderPassDescriptor *
+pass(id<MTLTexture> color, id<MTLTexture> depth, double clear)
+{
+	MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor new];
+	if (color != nil) {
+		d.colorAttachments[0].texture = color;
+		d.colorAttachments[0].loadAction = MTLLoadActionClear;
+		d.colorAttachments[0].storeAction = MTLStoreActionStore;
+	}
+	if (depth != nil) {
+		d.depthAttachment.texture = depth;
+		d.depthAttachment.loadAction = MTLLoadActionClear;
+		d.depthAttachment.clearDepth = clear;
+		d.depthAttachment.storeAction = MTLStoreActionStore;
+	}
+	return d;
+}
+
+static unsigned
+compare(const float *got, NSUInteger n, void (^want)(NSUInteger, float *), float eps, NSString **first)
+{
+	unsigned wrong = 0;
+	for (NSUInteger i = 0; i < n; i++) {
+		float w[4];
+		want(i, w);
+		bool same = true;
+		for (int c = 0; c < 4; c++) {
+			same &= fabsf(got[i * 4 + c] - w[c]) <= eps;
+		}
+		if (!same && wrong++ == 0) {
+			*first = [NSString stringWithFormat:@"pixel %lu has %g %g %g %g, not %g %g %g %g", (unsigned long)i, got[i * 4],
+			    got[i * 4 + 1], got[i * 4 + 2], got[i * 4 + 3], w[0], w[1], w[2], w[3]];
+		}
+	}
+	return wrong;
+}
+
+static void
+many(void)
+{
+	const char *name = "16 buffers in one draw";
+	id<MTLRenderPipelineState> p;
+	if (!wanted(name) || (p = pipe(@"many_v", @"many_f", MTLPixelFormatRGBA32Float, MTLPixelFormatInvalid)) == nil) {
+		return;
+	}
+	id<MTLTexture> t = tex(MTLPixelFormatRGBA32Float, 8, 8, 1, MTLTextureType2D);
+	id<MTLCommandBuffer> cb = [q commandBuffer];
+	id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(t, nil, 0)];
+	[e setRenderPipelineState:p];
+	for (NSUInteger i = 0; i < 16; i++) {
+		const float v = (float)(1u << i);
+		id<MTLBuffer> b = [dev newBufferWithBytes:&v length:4 options:MTLResourceStorageModeShared];
+		if (i < 8) {
+			[e setVertexBuffer:b offset:0 atIndex:i];
+		} else {
+			[e setFragmentBuffer:b offset:0 atIndex:i - 8];
+		}
+	}
+	[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	[e endEncoding];
+	[cb commit];
+	NSData *got = bytes(t, 0, 16);
+	NSString *first = nil;
+	const unsigned wrong = compare(got.bytes, 64, ^(NSUInteger i, float *w) {
+		(void)i;
+		for (int c = 0; c < 4; c++) {
+			w[c] = (float)(3u << (2 * c)) * 257;
+		}
+	}, 0, &first);
+	result(name, wrong, 64, first);
+}
+
+static void
+cube(void)
+{
+	const char *name = "a cube map in the vertex function";
+	id<MTLRenderPipelineState> p;
+	if (!wanted(name) || (p = pipe(@"cube_v", @"sum_f", MTLPixelFormatRGBA32Float, MTLPixelFormatInvalid)) == nil) {
+		return;
+	}
+	id<MTLTexture> c = tex(MTLPixelFormatRGBA8Unorm, 8, 8, 1, MTLTextureTypeCube);
+	uint8_t face[8 * 8 * 4];
+	for (NSUInteger s = 0; s < 6; s++) {
+		memset(face, (int)(20 + s * 40), sizeof(face));
+		[c replaceRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0 slice:s withBytes:face bytesPerRow:32 bytesPerImage:sizeof(face)];
+	}
+	id<MTLTexture> t = tex(MTLPixelFormatRGBA32Float, 48, 8, 1, MTLTextureType2D);
+	id<MTLCommandBuffer> cb = [q commandBuffer];
+	id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(t, nil, 0)];
+	[e setRenderPipelineState:p];
+	[e setVertexTexture:c atIndex:0];
+	[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:6];
+	[e endEncoding];
+	[cb commit];
+	NSData *got = bytes(t, 0, 16);
+	const float *g = got.bytes;
+	unsigned wrong = 0;
+	NSString *first = nil;
+	for (int s = 0; s < 6; s++) {
+		const float *v = g + (7 * 48 + s * 8 + 1) * 4, want = (float)(20 + s * 40) / 255;
+		if (fabsf(v[0] - want) > 0.002f && wrong++ == 0) {
+			first = [NSString stringWithFormat:@"face %d gave %g, not %g", s, v[0], want];
+		}
+	}
+	result(name, wrong, 6, first);
+}
+
+/* a triangle, clockwise on the screen (y up in clip space) or not: is it drawn, and is it the front one */
+static void
+sides(void)
+{
+	const char *name = "triangle sides and culling";
+	id<MTLRenderPipelineState> p;
+	if (!wanted(name) || (p = pipe(@"side_v", @"side_f", MTLPixelFormatRGBA32Float, MTLPixelFormatInvalid)) == nil) {
+		return;
+	}
+	unsigned wrong = 0, of = 0;
+	NSString *first = nil;
+	for (int cw = 0; cw < 2; cw++) {
+		for (int wind = 0; wind < 2; wind++) {
+			for (int cull = 0; cull < 3; cull++, of++) {
+				const float ccwp[12] = { -1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1 }, cwp[12] = { -1, -1, 0, 1, -1, 3, 0, 1, 3, -1, 0, 1 };
+				id<MTLTexture> t = tex(MTLPixelFormatRGBA32Float, 8, 8, 1, MTLTextureType2D);
+				id<MTLCommandBuffer> cb = [q commandBuffer];
+				id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(t, nil, 0)];
+				[e setRenderPipelineState:p];
+				[e setVertexBytes:cw ? cwp : ccwp length:sizeof(cwp) atIndex:0];
+				[e setFrontFacingWinding:wind ? MTLWindingCounterClockwise : MTLWindingClockwise];
+				[e setCullMode:cull == 0 ? MTLCullModeNone : cull == 1 ? MTLCullModeFront : MTLCullModeBack];
+				[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+				[e endEncoding];
+				[cb commit];
+				const float *g = bytes(t, 0, 16).bytes;
+				const bool front = cw != wind, drawn = cull == 0 || (cull == 1) != front;
+				const float r = drawn && front, gr = drawn && !front;
+				if ((g[0] != r || g[1] != gr) && wrong++ == 0) {
+					first = [NSString stringWithFormat:@"%s triangle, front %s, cull %s: %g %g, not %g %g", cw ? "clockwise" : "other",
+					    wind ? "counter" : "clockwise", cull == 0 ? "none" : cull == 1 ? "front" : "back", g[0], g[1], r, gr];
+				}
+			}
+		}
+	}
+	result(name, wrong, of, first);
+}
+
+/* a slope of depth over the whole picture on a cleared one, then read back both ways: by a shader and by a copy */
+static void
+depth(const char *name, MTLPixelFormat f, NSUInteger w, NSUInteger h, bool clear)
+{
+	id<MTLRenderPipelineState> p, r;
+	if (!wanted(name) || (p = pipe(@"side_v", @"none_f", MTLPixelFormatInvalid, f)) == nil ||
+	    (r = pipe(@"side_v", @"depth_f", MTLPixelFormatRGBA32Float, MTLPixelFormatInvalid)) == nil) {
+		return;
+	}
+	id<MTLTexture> z = tex(f, w, h, 1, MTLTextureType2D), t = tex(MTLPixelFormatRGBA32Float, w, h, 1, MTLTextureType2D);
+	MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
+	dd.depthCompareFunction = MTLCompareFunctionAlways;
+	dd.depthWriteEnabled = YES;
+	const float slope[12] = { -1, -1, 0, 1, 3, -1, 1, 1, -1, 3, 0, 1 }, flat[12] = { -1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1 };
+	id<MTLCommandBuffer> cb = [q commandBuffer];
+	id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(nil, z, 0.25)];
+	if (!clear) {
+		[e setRenderPipelineState:p];
+		[e setDepthStencilState:[dev newDepthStencilStateWithDescriptor:dd]];
+		[e setVertexBytes:slope length:sizeof(slope) atIndex:0];
+		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	}
+	[e endEncoding];
+	e = [cb renderCommandEncoderWithDescriptor:pass(t, nil, 0)];
+	[e setRenderPipelineState:r];
+	[e setVertexBytes:flat length:sizeof(flat) atIndex:0];
+	[e setFragmentTexture:z atIndex:0];
+	[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	[e endEncoding];
+	[cb commit];
+	NSData *got = bytes(t, 0, 16);
+	const float wf = (float)w;
+	void (^want)(NSUInteger, float *) = ^(NSUInteger i, float *v) {
+		v[0] = clear ? 0.25f : ((float)(i % w) + 0.5f) / wf / 2;
+		v[1] = v[2] = 0;
+		v[3] = 1;
+	};
+	NSString *first = nil;
+	char line[128];
+	unsigned wrong = compare(got.bytes, w * h, want, 0.0005f, &first);
+	snprintf(line, sizeof(line), "%s, read by a shader", name);
+	result(line, wrong, (unsigned)(w * h), first);
+	if (f != MTLPixelFormatDepth32Float) {
+		return;
+	}
+	NSData *copy = bytes(z, 0, 4);
+	const float *g = copy.bytes;
+	wrong = 0;
+	for (NSUInteger i = 0; i < w * h; i++) {
+		float v[4];
+		want(i, v);
+		if (fabsf(g[i] - v[0]) > 0.0005f && wrong++ == 0) {
+			first = [NSString stringWithFormat:@"pixel %lu has %g, not %g", (unsigned long)i, g[i], v[0]];
+		}
+	}
+	snprintf(line, sizeof(line), "%s, copied", name);
+	result(line, wrong, (unsigned)(w * h), first);
+}
+
+int
+main(int argc, char **argv)
+{
+	@autoreleasepool {
+		if (argc < 2) {
+			fprintf(stderr, "usage: lvtex LIBRARY.metallib [text]\n");
+			return 2;
+		}
+		only = argc > 2 ? argv[2] : NULL;
+		dev = MTLCreateSystemDefaultDevice();
+		q = [dev newCommandQueue];
+		NSError *err = nil;
+		lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@(argv[1])] error:&err];
+		if (dev == nil || lib == nil) {
+			fprintf(stderr, "lvtex: %s\n", dev == nil ? "no Metal device" : err.localizedDescription.UTF8String);
+			return 2;
+		}
+		many();
+		cube();
+		sides();
+		atlas("atlas RG8, a command buffer a round", MTLPixelFormatRG8Unorm, 2, false);
+		atlas("atlas RG8, many command buffers", MTLPixelFormatRG8Unorm, 2, true);
+		atlas("atlas R8, a command buffer a round", MTLPixelFormatR8Unorm, 1, false);
+		atlas("atlas RGBA8, a command buffer a round", MTLPixelFormatRGBA8Unorm, 4, false);
+		atlas("atlas RGBA16F, a command buffer a round", MTLPixelFormatRGBA16Float, 8, false);
+		mips("mip levels R8", MTLPixelFormatR8Unorm, 1);
+		mips("mip levels RG8", MTLPixelFormatRG8Unorm, 2);
+		mips("mip levels RGBA8", MTLPixelFormatRGBA8Unorm, 4);
+		depth("depth 32F 828x200 cleared", MTLPixelFormatDepth32Float, 828, 200, true);
+		depth("depth 32F 828x200 slope", MTLPixelFormatDepth32Float, 828, 200, false);
+		depth("depth 32F 1024x1024 slope", MTLPixelFormatDepth32Float, 1024, 1024, false);
+		depth("depth 32F_S8 828x200 slope", MTLPixelFormatDepth32Float_Stencil8, 828, 200, false);
+		depth("depth 16 512x300 slope", MTLPixelFormatDepth16Unorm, 512, 300, false);
+		printf("%d bad\n", bad);
+	}
+	return bad != 0;
+}

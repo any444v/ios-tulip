@@ -10,9 +10,20 @@
 
 #define LVMTL_MAX_COLOR 4
 #define LVMTL_MAX_BUF 16
-/* SSBO slots of a draw or dispatch (the shaders say num_ssbos = this: a5xx puts images at IBO num_ssbos + i, and
- * slot 17 was past what the hardware takes, run prdg) */
+/* SSBO slots of a draw or dispatch. The shaders say num_ssbos = 8: a5xx has the images in the same table, at num_ssbos + i,
+ * and slot 17 was past what the hardware takes (run prdg). The 8 slots of the images are for buffers too where no image
+ * is bound (Maps' buildings have 11 buffers in their two functions: the colour was among those left out). */
 #define LVMTL_SSBO_SLOTS 8
+#define LVMTL_ALL_SLOTS 16
+/* the slot of the next buffer after `n` slots, `nimg` images being bound; -1: none is left */
+static inline int
+lvmtl_next_slot(unsigned n, unsigned nimg)
+{
+	if (n >= LVMTL_SSBO_SLOTS && n < LVMTL_SSBO_SLOTS + nimg) {
+		n = LVMTL_SSBO_SLOTS + nimg;
+	}
+	return n < LVMTL_ALL_SLOTS ? (int)n : -1;
+}
 #define LVMTL_MAX_TEX 16
 #define LVMTL_MAX_ATTR 16
 #define LVMTL_MAX_VB 4
@@ -70,11 +81,11 @@ struct lvmtl_stage {
 
 struct lvmtl_draw {
 	struct lvmtl_stage vs, fs;
-	lvmtl_res *ssbo[LVMTL_MAX_BUF];         /* all buffers the draw reads, both stages (one SSBO space) */
+	lvmtl_res *ssbo[LVMTL_ALL_SLOTS];       /* all buffers the draw reads, both stages (one SSBO space); NULL: an image's */
 	unsigned nssbo;
 	void *blend, *depth;                    /* lvmtl_blend_create / lvmtl_depth_create */
 	uint8_t prim;                           /* MTLPrimitiveType */
-	uint8_t cull, front_ccw, fill_lines;    /* cull: MTLCullMode; front_ccw: set for the hardware (see lvmtl.c) */
+	uint8_t cull, front_ccw, fill_lines;    /* cull: MTLCullMode; front_ccw: MTLWindingCounterClockwise */
 	float viewport[6];                      /* x, y, w, h, znear, zfar (Metal: top-left origin) */
 	int scissor[4];                         /* x, y, w, h; w == 0: none */
 	float blend_color[4];
@@ -178,7 +189,7 @@ void *lvmtl_shader_spirv2(int stage, const uint32_t *words, size_t nwords, const
 /* a compute dispatch (Metal compute encoder): the kernel's stage as for draws, its buffers in one SSBO space */
 struct lvmtl_dispatch {
 	struct lvmtl_stage cs;
-	lvmtl_res *ssbo[LVMTL_MAX_BUF];
+	lvmtl_res *ssbo[LVMTL_ALL_SLOTS];
 	unsigned nssbo;
 	unsigned grid[3], block[3];             /* threadgroups, threads per threadgroup */
 	/* a YCbCr texture the kernel reads (no such format on a5xx): its two planes turned into `rgb` right before */

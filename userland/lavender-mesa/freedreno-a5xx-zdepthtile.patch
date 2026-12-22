@@ -1,0 +1,113 @@
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_blitter.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_blitter.c
+@@ -412,12 +412,64 @@
+    }
+ }
+ 
++/* tulip (freedreno-a5xx-zdepthtile.patch): depth and stencil, texel for texel, as the colours of their size. The 3D
++ * engine cannot fill a linear staging copy of them (it always draws them in tiles).
++ */
++static enum pipe_format
++zs_as_colour(enum pipe_format format)
++{
++   switch (format) {
++   case PIPE_FORMAT_Z32_FLOAT:
++   case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT:
++      return PIPE_FORMAT_R32_FLOAT;
++   case PIPE_FORMAT_Z16_UNORM:
++      return PIPE_FORMAT_R16_UNORM;
++   case PIPE_FORMAT_S8_UINT:
++      return PIPE_FORMAT_R8_UINT;
++   case PIPE_FORMAT_Z24X8_UNORM:
++   case PIPE_FORMAT_Z24_UNORM_S8_UINT:
++      return PIPE_FORMAT_R8G8B8A8_UINT;
++   default:
++      return PIPE_FORMAT_NONE;
++   }
++}
++
++static bool
++blit_zs(struct fd_context *ctx, const struct pipe_blit_info *info) assert_dt
++{
++   const enum pipe_format colour = zs_as_colour(info->src.format);
++   if (colour == PIPE_FORMAT_NONE || info->src.format != info->dst.format ||
++       info->src.resource->format != info->src.format || info->dst.resource->format != info->dst.format ||
++       info->mask != util_format_get_mask(info->src.format))
++      return false;
++   struct pipe_blit_info b = *info;
++   b.src.format = b.dst.format = colour;
++   b.mask = util_format_get_mask(colour);
++   if (!can_do_blit(&b))
++      return false;
++   struct fd_resource *ss = fd_resource(info->src.resource)->stencil, *ds = fd_resource(info->dst.resource)->stencil;
++   if (!fd5_blitter_blit(ctx, &b))
++      return false;
++   /* the stencil of its own of Z32_S8; a staging copy stands for one of the two only (u_transfer_helper maps them apart) */
++   if (ss && ds && info->src.resource->usage != PIPE_USAGE_STAGING && info->dst.resource->usage != PIPE_USAGE_STAGING) {
++      b.src.resource = &ss->b.b;
++      b.dst.resource = &ds->b.b;
++      b.src.format = b.dst.format = PIPE_FORMAT_R8_UINT;
++      b.mask = util_format_get_mask(b.src.format);
++      return fd5_blitter_blit(ctx, &b);
++   }
++   return true;
++}
++
+ bool
+ fd5_blitter_blit(struct fd_context *ctx,
+                  const struct pipe_blit_info *info) assert_dt
+ {
+    struct fd_batch *batch;
+ 
++   if (fd5_depth_tiled && util_format_is_depth_or_stencil(info->src.format))
++      return blit_zs(ctx, info);
++
+    if (!can_do_blit(info)) {
+       return false;
+    }
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_blitter.h
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_blitter.h
+@@ -16,5 +16,6 @@
+ bool fd5_blitter_blit(struct fd_context *ctx,
+                       const struct pipe_blit_info *info);
+ unsigned fd5_tile_mode(const struct pipe_resource *tmpl);
++extern bool fd5_depth_tiled;
+ 
+ #endif /* FD5_BLIT_H_ */
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_resource.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_resource.c
+@@ -44,6 +44,12 @@
+  */
+ static bool fd5_ubwc_swap; /* FD_A5XX_UBWC_SWAP (default 1): also BGRA8 & co. (see below) */
+ 
++/* tulip (freedreno-a5xx-zdepthtile.patch): FD_A5XX_DEPTH_TILE (default 1). The depth unit has no tile mode
++ * register: drawing straight to memory (BYPASS) it lays depth and stencil out in tiles of 4096 bytes, whatever we
++ * call them. Called linear, whatever read them as a texture or copied them got tiles for rows.
++ */
++bool fd5_depth_tiled;
++
+ /* the format class the captures show: RB5_R8G8B8A8_UNORM / TFMT5_8_8_8_8_UNORM
+  * (UNORM and sRGB, any component order) - also what a view of a UBWC resource
+  * must stay in (fd5_texture.c uncompresses otherwise)
+@@ -106,6 +112,10 @@
+ static unsigned
+ fd5_ubwc_tile_mode(const struct pipe_resource *tmpl)
+ {
++   if (fd5_depth_tiled && util_format_is_depth_or_stencil(tmpl->format) &&
++       tmpl->target != PIPE_TEXTURE_3D &&
++       !(tmpl->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT | PIPE_BIND_LINEAR)))
++      return TILE5_3;
+    return fd5_ubwc_ok(tmpl) ? TILE5_3 : TILE5_LINEAR;
+ }
+ 
+@@ -114,6 +124,10 @@
+ {
+    screen->a5xx_tpl1_ubwc = debug_get_bool_option("FD_A5XX_TPL1_UBWC", false);
+ 
++   fd5_depth_tiled = debug_get_bool_option("FD_A5XX_DEPTH_TILE", true);
++   if (fd5_depth_tiled && !screen->tile_mode)
++      screen->tile_mode = fd5_ubwc_tile_mode;
++
+    /* default on: runs ub3 (3 boots) home 24.4 -> 30.5 fps, fast home 35.3 -> 41.7,
+     * Settings 55 -> 60, late frames 1.6-2.2 % -> 0.2-0.4 %; FD_A5XX_UBWC=0: off
+     */

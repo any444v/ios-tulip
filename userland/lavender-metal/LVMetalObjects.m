@@ -1625,6 +1625,45 @@ lv_prof_add(NSString *name, void *shader, double seconds)
 	}
 }
 
+/* how many image slots a function's written textures take (map: its slots packed after specialization) */
+static unsigned
+lv_image_slots(const struct lvmc_rec *rec, const uint8_t *map)
+{
+	unsigned n = 0;
+	for (unsigned i = 0; i < rec->ntex && i < 64; i++) {
+		unsigned slot = rec->tex[i].slot;
+		if (slot & 0x80) {
+			slot = map != NULL ? map[256 + (slot & 0x7f)] : slot & 0x7f;
+			n = slot < 8 && slot + 1 > n ? slot + 1 : n;
+		}
+	}
+	return n;
+}
+
+/* the slot of buffer `b` in a draw's or dispatch's table (tab, n; ids: whose they are), -1: no room */
+static int
+lv_ssbo_slot(lvmtl_res **tab, unsigned *n, __unsafe_unretained id *ids, unsigned nimg, id b, lvmtl_res *r, NSMutableArray *keep)
+{
+	for (unsigned j = 0; j < *n; j++) {
+		if (ids[j] == b) {
+			return (int)j;
+		}
+	}
+	const int j = lvmtl_next_slot(*n, nimg);
+	if (j < 0) {
+		static int told;
+		if (told++ < 8) {
+			fprintf(stderr, "LVMetal: more than %u buffers (and %u images) at once: one is not bound\n", *n, nimg);
+		}
+		return -1;
+	}
+	ids[j] = b;
+	tab[j] = r;
+	*n = (unsigned)j + 1;
+	[keep addObject:b];
+	return j;
+}
+
 /* ---- the render encoder: state; draws recorded for commit (stage 3), else counted ---- */
 @implementation LVRenderEncoder
 - (instancetype)initWithDevice:(id<MTLDevice>)device
@@ -1818,7 +1857,13 @@ lv_prof_add(NSString *name, void *shader, double seconds)
 	}
 	struct lvmtl_draw d;
 	memset(&d, 0, sizeof(d));
-	__unsafe_unretained id ssbo[LVMTL_MAX_BUF];
+	__unsafe_unretained id ssbo[LVMTL_ALL_SLOTS] = { nil };
+	const uint8_t *maps[2];
+	unsigned nimg = 0;
+	for (int st = 0; st < 2; st++) {
+		maps[st] = _pipe->_map[st].length >= LVMTL_SLOTMAP_SIZE ? _pipe->_map[st].bytes : NULL;
+		nimg = MAX(nimg, lv_image_slots(_pipe->_rec[st], maps[st]));
+	}
 	for (int st = 0; st < 2; st++) {
 		const struct lvmc_rec *rec = _pipe->_rec[st];
 		struct lvmtl_stage *sg = st ? &d.fs : &d.vs;
@@ -1834,21 +1879,12 @@ lv_prof_add(NSString *name, void *shader, double seconds)
 				}
 				continue;
 			}
-			unsigned j = 0;
-			while (j < d.nssbo && ssbo[j] != b) {
-				j++;
+			const int j = lv_ssbo_slot(d.ssbo, &d.nssbo, ssbo, nimg, b, r, _keep);
+			if (j >= 0) {
+				sg->ptr[i] = ((uint64_t)j << 32) | (uint32_t)_off[st][m];
 			}
-			if (j == d.nssbo) {
-				if (d.nssbo == LVMTL_SSBO_SLOTS) {
-					continue;
-				}
-				ssbo[d.nssbo] = b;
-				d.ssbo[d.nssbo++] = r;
-				[_keep addObject:b];
-			}
-			sg->ptr[i] = ((uint64_t)j << 32) | (uint32_t)_off[st][m];
 		}
-		const uint8_t *map = _pipe->_map[st].length >= LVMTL_SLOTMAP_SIZE ? _pipe->_map[st].bytes : NULL;
+		const uint8_t *map = maps[st];
 		for (unsigned i = 0; i < rec->ntex && i < 64; i++) {
 			int mi = lv_tex_index(rec, i, _pipe->_fspecs[st]);
 			unsigned m = mi >= 0 ? (unsigned)mi : LV_KERNEL_TEXTURES, slot = rec->tex[i].slot;
@@ -1942,7 +1978,7 @@ lv_prof_add(NSString *name, void *shader, double seconds)
 	}
 	d.prim = (uint8_t)t;
 	d.cull = (uint8_t)_cull;
-	d.front_ccw = (_winding == MTLWindingClockwise) ^ ccwflip;
+	d.front_ccw = (_winding == MTLWindingCounterClockwise) ^ ccwflip;
 	d.fill_lines = _fill == MTLTriangleFillModeLines;
 	id<MTLTexture> rt = self.pass.colorAttachments[0].texture ?: self.pass.depthAttachment.texture;
 	if (_hasViewport) {
@@ -2636,7 +2672,10 @@ lv_tt_texture(LVComputePipeline *p, id<MTLTexture> t, NSUInteger i)
 	if (d.cs.shader == NULL) {
 		return;
 	}
-	__unsafe_unretained id ssbo[LVMTL_MAX_BUF];
+	NSData *mapData = air != nil ? nil : [_pipe lv_mapForBlock:block];
+	const uint8_t *map = mapData.length >= LVMTL_SLOTMAP_SIZE ? mapData.bytes : NULL;
+	const unsigned nimg = lv_image_slots(rec, map);
+	__unsafe_unretained id ssbo[LVMTL_ALL_SLOTS] = { nil };
 	d.cs.nbuf = MIN(rec->nbuf, LVMTL_MAX_BUF);
 	for (unsigned i = 0; i < d.cs.nbuf; i++) {
 		unsigned m = (uint8_t)rec->buf[i];
@@ -2648,22 +2687,11 @@ lv_tt_texture(LVComputePipeline *p, id<MTLTexture> t, NSUInteger i)
 			}
 			continue;
 		}
-		unsigned j = 0;
-		while (j < d.nssbo && ssbo[j] != b) {
-			j++;
+		const int j = lv_ssbo_slot(d.ssbo, &d.nssbo, ssbo, nimg, b, r, _keep);
+		if (j >= 0) {
+			d.cs.ptr[i] = ((uint64_t)j << 32) | (uint32_t)_off[m];
 		}
-		if (j == d.nssbo) {
-			if (d.nssbo == LVMTL_SSBO_SLOTS) {
-				continue;
-			}
-			ssbo[d.nssbo] = b;
-			d.ssbo[d.nssbo++] = r;
-			[_keep addObject:b];
-		}
-		d.cs.ptr[i] = ((uint64_t)j << 32) | (uint32_t)_off[m];
 	}
-	NSData *mapData = air != nil ? nil : [_pipe lv_mapForBlock:block];
-	const uint8_t *map = mapData.length >= LVMTL_SLOTMAP_SIZE ? mapData.bytes : NULL;
 	for (unsigned i = 0; i < rec->ntex && i < 64; i++) {
 		int mi = lv_tex_index(rec, i, _pipe->_specs);
 		unsigned m = mi >= 0 ? (unsigned)mi : LV_KERNEL_TEXTURES, slot = rec->tex[i].slot;
