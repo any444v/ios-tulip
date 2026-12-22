@@ -38,6 +38,8 @@ struct lvmtl_api {
 	void (*draw)(const struct lvmtl_draw *);
 	void (*pass_end)(void);
 	void (*flush)(int);
+	void *(*flush_fence)(void);
+	void (*wait)(void *);
 	void (*dispatch)(const struct lvmtl_dispatch *);
 	lvmtl_res *(*texture_view)(lvmtl_res *, unsigned, unsigned, unsigned, unsigned, unsigned);
 	void (*texture_download)(lvmtl_res *, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void *, size_t);

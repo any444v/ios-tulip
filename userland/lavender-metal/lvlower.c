@@ -526,6 +526,190 @@ mem:
    return s;
 }
 
+/*
+ * A kernel's parameters as constants. A Metal kernel reads its `constant` arguments through a pointer: here an SSBO load by every
+ * thread, about 6 ns a pixel each on the A512 (fitted over five of Portrait's kernels: the loads were most of their time, the
+ * textures and the image writes next to nothing). The pointers themselves come from UBO 1 and are pushed to the constant registers;
+ * a load whose address is such a pointer plus a constant below LV_PARAM_BYTES is taken from UBO 1 too, where the dispatch puts a
+ * copy of the buffer's first bytes behind the pointers (bind_stage).
+ * params: the pointers read so (need: how many bytes of each); writes: the pointers the kernel writes through (~0: not known).
+ */
+#define LV_PARAM_BYTES 128u
+#define LV_PARAM_AT(p) (128u + (p) * LV_PARAM_BYTES)
+
+struct lv_params {
+   uint16_t params, writes;
+   uint8_t need[16];
+};
+
+static bool
+lv_ptr64(nir_scalar s, unsigned *p, uint64_t *off)
+{
+   *off = 0;
+   for (int i = 0; i < 16; i++) {
+      s = nir_scalar_chase_movs(s);
+      if (nir_scalar_is_intrinsic(s)) {
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(s.def->parent_instr);
+         if (in->intrinsic != nir_intrinsic_load_ubo || s.def->bit_size != 64 || !nir_src_is_const(in->src[0]) ||
+             nir_src_as_uint(in->src[0]) != 1 || !nir_src_is_const(in->src[1]))
+            return false;
+         const unsigned at = nir_src_as_uint(in->src[1]) + s.comp * 8;
+         *p = at / 8;
+         return at % 8 == 0 && at < 128;
+      }
+      if (!nir_scalar_is_alu(s))
+         return false;
+      const nir_op op = nir_scalar_alu_op(s);
+      if (op == nir_op_iadd) {
+         nir_scalar a = nir_scalar_chase_alu_src(s, 0), b = nir_scalar_chase_alu_src(s, 1);
+         if (nir_scalar_is_const(b)) {
+            *off += nir_scalar_as_uint(b);
+            s = a;
+         } else if (nir_scalar_is_const(a)) {
+            *off += nir_scalar_as_uint(a);
+            s = b;
+         } else {
+            return false;
+         }
+         continue;
+      }
+      if (op == nir_op_pack_64_2x32_split || op == nir_op_pack_64_2x32) {
+         nir_scalar lo, hi;
+         if (op == nir_op_pack_64_2x32) {       /* (one source of two components) */
+            const nir_alu_src *v = &nir_instr_as_alu(s.def->parent_instr)->src[0];
+            lo = nir_get_scalar(v->src.ssa, v->swizzle[0]);
+            hi = nir_get_scalar(v->src.ssa, v->swizzle[1]);
+         } else {
+            lo = nir_scalar_chase_alu_src(s, 0);
+            hi = nir_scalar_chase_alu_src(s, 1);
+         }
+         lo = nir_scalar_chase_movs(lo);
+         hi = nir_scalar_chase_movs(hi);
+         if (!nir_scalar_is_intrinsic(lo) || !nir_scalar_is_intrinsic(hi) || lo.def != hi.def || hi.comp != lo.comp + 1)
+            return false;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(lo.def->parent_instr);
+         if (in->intrinsic != nir_intrinsic_load_ubo || lo.def->bit_size != 32 || !nir_src_is_const(in->src[0]) ||
+             nir_src_as_uint(in->src[0]) != 1 || !nir_src_is_const(in->src[1]))
+            return false;
+         const unsigned at = nir_src_as_uint(in->src[1]) + lo.comp * 4;
+         *p = at / 8;
+         return at % 8 == 0 && at < 128;
+      }
+      return false;
+   }
+   return false;
+}
+
+/* the address of an SSBO access (slot, offset: the halves of one pointer, constants added to either form) */
+static bool
+lv_ptr(nir_src *slot, nir_src *offset, unsigned *p, uint64_t *off)
+{
+   nir_scalar hi = nir_scalar_chase_movs(nir_get_scalar(slot->ssa, 0)), lo = nir_get_scalar(offset->ssa, 0);
+   uint64_t add = 0, a, b;
+   unsigned ph;
+   for (int i = 0; i < 8; i++) {
+      lo = nir_scalar_chase_movs(lo);
+      if (!nir_scalar_is_alu(lo) || nir_scalar_alu_op(lo) != nir_op_iadd)
+         break;
+      nir_scalar x = nir_scalar_chase_alu_src(lo, 0), y = nir_scalar_chase_alu_src(lo, 1);
+      if (nir_scalar_is_const(y)) {
+         add += nir_scalar_as_uint(y);
+         lo = x;
+      } else if (nir_scalar_is_const(x)) {
+         add += nir_scalar_as_uint(x);
+         lo = y;
+      } else {
+         return false;
+      }
+   }
+   if (!nir_scalar_is_alu(hi) || nir_scalar_alu_op(hi) != nir_op_unpack_64_2x32_split_y || !nir_scalar_is_alu(lo) ||
+       nir_scalar_alu_op(lo) != nir_op_unpack_64_2x32_split_x)
+      return false;
+   if (!lv_ptr64(nir_scalar_chase_alu_src(hi, 0), &ph, &a) || !lv_ptr64(nir_scalar_chase_alu_src(lo, 0), p, &b) || ph != *p)
+      return false;
+   *off = b + add;
+   return true;
+}
+
+/* the pointer an access goes through whatever is added to it; -1: not found */
+static int
+lv_ptr_of(nir_src *slot)
+{
+   nir_scalar s = nir_scalar_chase_movs(nir_get_scalar(slot->ssa, 0));
+   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_unpack_64_2x32_split_y)
+      return -1;
+   s = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+   for (int i = 0; i < 16; i++) {
+      unsigned p;
+      uint64_t off;
+      if (lv_ptr64(s, &p, &off))
+         return (int)p;
+      if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_iadd)
+         return -1;
+      nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0)), b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+      const bool pa = lv_ptr64(a, &p, &off), pb = lv_ptr64(b, &p, &off);
+      if (pa == pb)
+         return -1;             /* (two pointers, or a deeper sum: not worth finding) */
+      s = pa ? a : b;
+   }
+   return -1;
+}
+
+static bool
+lv_params_scan(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   struct lv_params *k = data;
+   (void)b;
+   const int src = in->intrinsic == nir_intrinsic_store_ssbo ? 1 :
+                   in->intrinsic == nir_intrinsic_ssbo_atomic || in->intrinsic == nir_intrinsic_ssbo_atomic_swap ? 0 : -1;
+   if (src >= 0) {
+      const int p = lv_ptr_of(&in->src[src]);
+      k->writes |= p >= 0 ? 1u << p : 0xffffu;
+   }
+   return false;
+}
+
+static bool
+lv_params_lower(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   struct lv_params *k = data;
+   unsigned p;
+   uint64_t off;
+   if (in->intrinsic != nir_intrinsic_load_ssbo || in->def.bit_size != 32 || !lv_ptr(&in->src[0], &in->src[1], &p, &off))
+      return false;
+   const unsigned size = in->def.num_components * 4;
+   if (off % 4 != 0 || off + size > LV_PARAM_BYTES || (k->writes & (1u << p)))
+      return false;
+   b->cursor = nir_before_instr(&in->instr);
+   const unsigned at = LV_PARAM_AT(p) + (unsigned)off;
+   nir_def *v = nir_load_ubo(b, in->def.num_components, 32, nir_imm_int(b, 1), nir_imm_int(b, at), .align_mul = 4,
+                             .align_offset = 0, .range_base = at, .range = size);
+   nir_def_replace(&in->def, v);
+   k->params |= 1u << p;
+   k->need[p] = MAX2(k->need[p], off + size);
+   return true;
+}
+
+/* true: some loads are constants now, k says which copies the dispatch has to bring */
+static bool
+lv_params_to_consts(nir_shader *s, struct lv_params *k)
+{
+   memset(k, 0, sizeof(*k));
+   bool progress;
+   int rounds = 0;
+   do {
+      progress = false;
+      NIR_PASS(progress, s, nir_copy_prop);
+      NIR_PASS(progress, s, nir_opt_constant_folding);
+      NIR_PASS(progress, s, nir_opt_dce);
+   } while (progress && ++rounds < 8);
+   nir_shader_intrinsics_pass(s, lv_params_scan, nir_metadata_all, k);
+   NIR_PASS_V(s, nir_shader_intrinsics_pass, lv_params_lower, nir_metadata_control_flow, k);
+   if (k->params)
+      NIR_PASS_V(s, nir_opt_dce);
+   return k->params != 0;
+}
+
 static nir_shader *
 lv_spirv_lower(const uint32_t *words, size_t nwords, gl_shader_stage stage, const char *entry,
                struct nir_spirv_specialization *spec, unsigned nspec, const nir_shader_compiler_options *nir_options)

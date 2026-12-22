@@ -62,6 +62,8 @@ struct lvmtl_res {
    struct pipe_sampler_view *view;
    struct lv_mem *mem;
    uint32_t off, end;                  /* its bytes of mem */
+   const uint8_t *cpu;                 /* a buffer's bytes (mapped for good) */
+   bool gpu_w;                         /* the GPU wrote it, or may have: its bytes here may be behind */
    /* a view of one level and slice on (lvmtl_texture_view): its first ones, and how many (levels 0: no view) */
    uint8_t level, levels;
    uint16_t slice, slices;
@@ -87,6 +89,39 @@ struct vs_inputs {
 };
 static struct vs_inputs *vs_in;
 static unsigned vs_in_n, vs_in_cap;
+
+/*
+ * What a shader does with its buffers (lv_params_to_consts): a kernel whose parameters are constants needs their copy, which the
+ * CPU makes; `slow` is the same kernel with its loads left, made at first need for buffers the GPU wrote.
+ */
+struct cso_info {
+   void *cso, *slow;
+   struct lv_params k;
+   void *nir;
+   size_t nir_size;
+};
+static struct cso_info *cso_infos;
+static unsigned cso_n, cso_cap;
+
+static struct cso_info *
+cso_find(const void *cso)
+{
+   for (unsigned i = 0; i < cso_n; i++) {
+      if (cso_infos[i].cso == cso)
+         return &cso_infos[i];
+   }
+   return NULL;
+}
+
+static void
+cso_note(const struct cso_info *in)
+{
+   if (cso_n == cso_cap) {
+      cso_cap = cso_cap ? cso_cap * 2 : 64;
+      cso_infos = realloc(cso_infos, cso_cap * sizeof(*cso_infos));
+   }
+   cso_infos[cso_n++] = *in;
+}
 
 /* vertex elements with the buffers they need (lvmtl_draw.vb) */
 struct lv_velems {
@@ -277,6 +312,24 @@ make_cso(int stage, nir_shader *nir)
       nudge = lower_arg("lv_tg4_nudge=");
    if (nudge)
       NIR_PASS_V(nir, nir_shader_instructions_pass, tg4_nudge, nir_metadata_control_flow, NULL);
+   static int params = -1;
+   if (params < 0)
+      params = lower_arg("lv_params=");        /* (0: every thread loads the parameters, as before) */
+   struct cso_info info = { 0 };
+   if (stage == 2 && params) {
+      struct blob b;
+      blob_init(&b);
+      nir_serialize(&b, nir, false);
+      if (!b.out_of_memory && lv_params_to_consts(nir, &info.k)) {
+         info.nir = malloc(b.size);
+         info.nir_size = b.size;
+         memcpy(info.nir, b.data, b.size);
+      }
+      blob_finish(&b);
+   } else {
+      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+      info.k.writes = nir->info.writes_memory ? 0xffff : 0;    /* (a draw's: not looked into) */
+   }
    char *err = screen->finalize_nir(screen, nir);
    if (err) {
       fprintf(stderr, "lvmtl: finalize: %s\n", err);
@@ -285,14 +338,26 @@ make_cso(int stage, nir_shader *nir)
    if (stage == 2) {
       struct pipe_compute_state cs = { .ir_type = PIPE_SHADER_IR_NIR, .prog = nir,
                                        .static_shared_mem = nir->info.shared_size };
-      return pctx->create_compute_state(pctx, &cs);
+      info.cso = pctx->create_compute_state(pctx, &cs);
+      if (info.cso)
+         cso_note(&info);
+      else
+         free(info.nir);
+      return info.cso;
    }
    struct pipe_shader_state s = { .type = PIPE_SHADER_IR_NIR, .ir.nir = nir };
-   if (stage == 1)
-      return pctx->create_fs_state(pctx, &s);
+   if (stage == 1) {
+      info.cso = pctx->create_fs_state(pctx, &s);
+      if (info.cso && info.k.writes)
+         cso_note(&info);
+      return info.cso;
+   }
    struct vs_inputs in;
    vs_scan(nir, &in);      /* (before the driver takes the NIR) */
    void *cso = pctx->create_vs_state(pctx, &s);
+   info.cso = cso;
+   if (cso && info.k.writes)
+      cso_note(&info);
    if (cso && in.n) {
       if (vs_in_n == vs_in_cap) {
          vs_in_cap = vs_in_cap ? vs_in_cap * 2 : 16;
@@ -434,6 +499,13 @@ LVMTL_EXPORT void
 lvmtl_shader_destroy(void *shader, int stage)
 {
    LOCK;
+   struct cso_info *ci = cso_find(shader);
+   if (ci) {
+      if (ci->slow)
+         pctx->delete_compute_state(pctx, ci->slow);
+      free(ci->nir);
+      *ci = cso_infos[--cso_n];
+   }
    if (stage == 2)
       pctx->delete_compute_state(pctx, shader);
    else if (stage == 1)
@@ -723,6 +795,7 @@ lvmtl_buffer_create(size_t size, void **map)
       lvmtl_res_destroy(r);
       return NULL;
    }
+   r->cpu = *map;
    return r;
 }
 
@@ -1300,10 +1373,50 @@ fb_copy_of(unsigned n)
    return c;
 }
 
-static void
-bind_stage(enum pipe_shader_type st, const struct lvmtl_stage *s)
+/* the first bytes of each parameter buffer, for the constants behind the pointers; false: one of them is not to be had here */
+static bool
+params_copy(const struct lv_params *k, const struct lvmtl_stage *s, lvmtl_res *const *ssbo, unsigned nssbo, uint8_t *to)
 {
-   if (s->nbuf) {
+   for (unsigned p = 0; p < 16; p++) {
+      if (!(k->params & (1u << p)))
+         continue;
+      if (p >= s->nbuf)
+         return false;
+      const unsigned slot = s->ptr[p] >> 32, off = (uint32_t)s->ptr[p];
+      const lvmtl_res *r = slot < nssbo ? ssbo[slot] : NULL;
+      if (!r || !r->cpu || r->gpu_w || r->mem || (uint64_t)off + k->need[p] > r->pr->width0)
+         return false;
+      memcpy(to + LV_PARAM_AT(p), r->cpu + off, k->need[p]);
+   }
+   return true;
+}
+
+/* the buffers a shader writes: what the CPU sees of them may be behind from now on */
+static void
+params_written(const void *cso, const struct lvmtl_stage *s, lvmtl_res *const *ssbo, unsigned nssbo)
+{
+   const struct cso_info *ci = cso_find(cso);
+   if (!ci || !ci->k.writes)
+      return;
+   for (unsigned p = 0; p < 16 && p < s->nbuf && ci->k.writes != 0xffff; p++) {
+      const unsigned slot = s->ptr[p] >> 32;
+      if ((ci->k.writes & (1u << p)) && slot < nssbo && ssbo[slot])
+         ssbo[slot]->gpu_w = true;
+   }
+   for (unsigned i = 0; i < nssbo && ci->k.writes == 0xffff; i++) {
+      if (ssbo[i])
+         ssbo[i]->gpu_w = true;
+   }
+}
+
+static void
+bind_stage(enum pipe_shader_type st, const struct lvmtl_stage *s, const uint8_t *params)
+{
+   if (params) {                       /* the pointers, then the copies (dispatch_locked) */
+      struct pipe_constant_buffer cb = { .buffer_size = LV_PARAM_AT(16) };
+      u_upload_data(pctx->const_uploader, 0, cb.buffer_size, 16, params, &cb.buffer_offset, &cb.buffer);
+      pctx->set_constant_buffer(pctx, st, 1, true, &cb);
+   } else if (s->nbuf) {
       struct pipe_constant_buffer cb = { 0 };
       u_upload_data(pctx->const_uploader, 0, s->nbuf * 8, 16, s->ptr, &cb.buffer_offset, &cb.buffer);
       cb.buffer_size = s->nbuf * 8;
@@ -1429,8 +1542,10 @@ lvmtl_draw(const struct lvmtl_draw *d)
    }
    pctx->set_shader_buffers(pctx, PIPE_SHADER_FRAGMENT, 0, d->nssbo, sb, 0);
    pctx->set_shader_buffers(pctx, PIPE_SHADER_VERTEX, 0, d->nssbo, sb, 0);
-   bind_stage(PIPE_SHADER_VERTEX, &d->vs);
-   bind_stage(PIPE_SHADER_FRAGMENT, &fs);
+   bind_stage(PIPE_SHADER_VERTEX, &d->vs, NULL);
+   bind_stage(PIPE_SHADER_FRAGMENT, &fs, NULL);
+   params_written(d->vs.shader, &d->vs, d->ssbo, d->nssbo);
+   params_written(d->fs.shader, &d->fs, d->ssbo, d->nssbo);
    u_upload_unmap(pctx->const_uploader);
 
    struct pipe_draw_info info = { 0 };
@@ -1490,7 +1605,7 @@ yuv_locked(const struct lvmtl_yuv *u)
    if (!cso[v]) {
       nir_builder b;
       cs_begin(&b, v ? "lv_yuv_video" : "lv_yuv_full");
-      b.shader->info.workgroup_size[0] = b.shader->info.workgroup_size[1] = 8;
+      b.shader->info.workgroup_size[0] = b.shader->info.workgroup_size[1] = 16;    /* (8x8 took up to twice as long) */
       nir_def *id = nir_load_global_invocation_id(&b, 32), *zero = nir_imm_int(&b, 0);
       nir_def *xy = nir_channels(&b, id, 3);
       nir_def *y = nir_channel(&b, yuv_fetch(&b, 0, xy), 0);
@@ -1519,11 +1634,147 @@ yuv_locked(const struct lvmtl_yuv *u)
    d.cs.ntex = 2;
    d.cs.img[0] = u->rgb;
    d.cs.nimg = 1;
-   d.block[0] = d.block[1] = 8;
+   d.block[0] = d.block[1] = 16;
    d.block[2] = d.grid[2] = 1;
-   d.grid[0] = DIV_ROUND_UP(u->rgb->pr->width0, 8);
-   d.grid[1] = DIV_ROUND_UP(u->rgb->pr->height0, 8);
+   d.grid[0] = DIV_ROUND_UP(u->rgb->pr->width0, 16);
+   d.grid[1] = DIV_ROUND_UP(u->rgb->pr->height0, 16);
    dispatch_locked(&d);
+}
+
+/*
+ * The 7x7 pyramid step in two: seven texels across into a picture of the output's width and the source's height, then seven down.
+ * The sums, the weights, the sampler (so the edges) are the kernel's. Its threads walk over 29 columns of seven texels each; on
+ * the large level that missed the texture cache all the time (Portrait: 32 ms, 18 with every read in the cache). Here a thread
+ * is a pixel: seven reads side by side and one write.
+ * false: not this time (the parameters are not to be had, no memory): the kernel itself runs.
+ */
+static bool
+pyr7_locked(const struct lvmtl_dispatch *d)
+{
+   static void *cso[2];
+   static int on = -1;
+   static lvmtl_res *tmp[8];
+   static unsigned turn;
+   if (on < 0)
+      on = lower_arg("lv_pyr7=");
+   struct lv_params k = { .params = 3 };
+   k.need[0] = 16;                     /* unused, the size, columns, log2 of the group */
+   k.need[1] = 56;                     /* the weights: across, down */
+   uint8_t pc[LV_PARAM_AT(16)];
+   if (!on || !params_copy(&k, &d->cs, d->ssbo, d->nssbo, pc))
+      return false;
+   lvmtl_res *src = NULL, *dst = NULL;
+   void *samp = NULL;
+   for (unsigned i = 0; i < d->cs.ntex && !src; i++)
+      src = d->cs.tex[i];
+   for (unsigned i = 0; i < d->cs.nimg && !dst; i++)
+      dst = d->cs.img[i];
+   for (unsigned i = 0; i < d->cs.nsamp && !samp; i++)
+      samp = d->cs.samp[i];
+   uint32_t size;
+   memcpy(&size, pc + LV_PARAM_AT(0) + 4, 4);
+   const unsigned w = size & 0xffff, h = size >> 16;
+   if (!src || !dst || !samp || !w || !h || src->pr->target != PIPE_TEXTURE_2D)
+      return false;
+   const unsigned sh = u_minify(src->pr->height0, src->levels ? src->level : 0);
+   for (unsigned v = 0; v < 2; v++) {
+      if (cso[v])
+         continue;
+      nir_builder b;
+      cs_begin(&b, v ? "lv_pyr7_down" : "lv_pyr7_across");
+      b.shader->info.workgroup_size[0] = b.shader->info.workgroup_size[1] = 16;
+      nir_def *id = nir_load_global_invocation_id(&b, 32), *zero = nir_imm_int(&b, 0);
+      nir_def *x = nir_channel(&b, id, 0), *y = nir_channel(&b, id, 1);
+      nir_def *lim = nir_load_ubo(&b, 2, 32, nir_imm_int(&b, 1), nir_imm_int(&b, 32), .align_mul = 16, .range_base = 32, .range = 8);
+      nir_push_if(&b, nir_iand(&b, nir_ult(&b, x, nir_channel(&b, lim, 0)), nir_ult(&b, y, nir_channel(&b, lim, 1))));
+      nir_def *at = nir_iadd_imm(&b, nir_ishl_imm(&b, v ? y : x, 1), -3), *sum = NULL;
+      for (unsigned i = 0; i < 7; i++) {
+         nir_def *along = nir_i2f32(&b, nir_iadd_imm(&b, at, i));
+         nir_tex_instr *tx = nir_tex_instr_create(b.shader, 2);
+         tx->op = nir_texop_txl;
+         tx->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         tx->coord_components = 2;
+         tx->dest_type = nir_type_float32;
+         tx->texture_index = tx->sampler_index = 0;
+         tx->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, v ? nir_vec2(&b, nir_u2f32(&b, x), along) : nir_vec2(&b, along, nir_u2f32(&b, y)));
+         tx->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+         nir_def_init(&tx->instr, &tx->def, 4, 32);
+         nir_builder_instr_insert(&b, &tx->instr);
+         nir_def *f = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 1), nir_imm_int(&b, i * 4), .align_mul = 4, .range_base = i * 4, .range = 4);
+         sum = sum ? nir_ffma(&b, &tx->def, f, sum) : nir_fmul(&b, &tx->def, f);
+      }
+      nir_image_store(&b, zero, nir_vec4(&b, x, y, zero, zero), nir_undef(&b, 1, 32), sum, zero,
+                      .image_dim = GLSL_SAMPLER_DIM_2D, .format = PIPE_FORMAT_NONE, .src_type = nir_type_float32);
+      nir_pop_if(&b, NULL);
+      cso[v] = cs_end(&b);
+      if (!cso[v])
+         return false;
+   }
+   lvmtl_res *t = NULL;
+   for (unsigned i = 0; i < ARRAY_SIZE(tmp) && !t; i++) {
+      if (tmp[i] && tmp[i]->pr->width0 == w && tmp[i]->pr->height0 == sh)
+         t = tmp[i];
+   }
+   if (!t) {
+      struct pipe_resource r = { .target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_R16G16B16A16_FLOAT, .width0 = w, .height0 = sh,
+                                 .depth0 = 1, .array_size = 1, .usage = PIPE_USAGE_DEFAULT,
+                                 .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHADER_IMAGE };
+      struct pipe_resource *pr = screen->resource_create(screen, &r);
+      if (!pr)
+         return false;
+      lvmtl_res **at = &tmp[turn++ % ARRAY_SIZE(tmp)];
+      if (*at) {                       /* (work in flight holds its own reference) */
+         pipe_sampler_view_reference(&(*at)->view, NULL);
+         pipe_resource_reference(&(*at)->pr, NULL);
+      } else {
+         *at = calloc(1, sizeof(**at));
+      }
+      t = *at;
+      t->pr = pr;
+   }
+   for (unsigned v = 0; v < 2; v++) {
+      struct lvmtl_dispatch p;
+      memset(&p, 0, sizeof(p));
+      const uint32_t lim[2] = { w, v ? h : sh };
+      p.cs.shader = cso[v];
+      memcpy(p.cs.ptr, pc + LV_PARAM_AT(1) + (v ? 28 : 0), 28);
+      memcpy(&p.cs.ptr[4], lim, 8);
+      p.cs.nbuf = 5;
+      p.cs.tex[0] = v ? t : src;
+      p.cs.ntex = 1;
+      p.cs.samp[0] = samp;
+      p.cs.nsamp = 1;
+      p.cs.img[0] = v ? dst : t;
+      p.cs.nimg = 1;
+      p.block[0] = p.block[1] = 16;
+      p.block[2] = p.grid[2] = 1;
+      p.grid[0] = DIV_ROUND_UP(w, 16);
+      p.grid[1] = DIV_ROUND_UP(lim[1], 16);
+      dispatch_locked(&p);
+   }
+   return true;
+}
+
+/* the kernel with its parameter loads left as they were */
+static void *
+kernel_slow(struct cso_info *ci)
+{
+   if (ci->slow || !ci->nir)
+      return ci->slow;
+   const nir_shader_compiler_options *o = screen->get_compiler_options(screen, PIPE_SHADER_IR_NIR, PIPE_SHADER_COMPUTE);
+   struct blob_reader r;
+   blob_reader_init(&r, ci->nir, ci->nir_size);
+   nir_shader *nir = nir_deserialize(NULL, o, &r);
+   char *err = screen->finalize_nir(screen, nir);
+   free(err);
+   struct pipe_compute_state cs = { .ir_type = PIPE_SHADER_IR_NIR, .prog = nir, .static_shared_mem = nir->info.shared_size };
+   ci->slow = pctx->create_compute_state(pctx, &cs);
+   free(ci->nir);
+   ci->nir = NULL;
+   static int told;
+   if (told++ < 8)
+      fprintf(stderr, "lvmtl: a kernel's parameters come from the GPU: loaded by its threads\n");
+   return ci->slow;
 }
 
 /* a kernel: its stage (pointer UBO, textures, samplers), all buffers as writable SSBOs, then launch_grid */
@@ -1532,6 +1783,8 @@ dispatch_locked(const struct lvmtl_dispatch *d)
 {
    for (unsigned i = 0; i < d->nyuv; i++)
       yuv_locked(&d->yuv[i]);
+   if (d->pyr7 && pyr7_locked(d))
+      return;
    mem_order(d->cs.tex, d->cs.ntex);
    mem_order(d->cs.img, MIN2(d->cs.nimg, 8));
    mem_order(d->ssbo, d->nssbo);
@@ -1539,7 +1792,21 @@ dispatch_locked(const struct lvmtl_dispatch *d)
       mem_written(d->cs.img[i]);
    for (unsigned i = 0; i < d->nssbo; i++)
       mem_written(d->ssbo[i]);          /* (which of them a kernel writes is not known here) */
-   pctx->bind_compute_state(pctx, d->cs.shader);
+   void *shader = d->cs.shader;
+   struct cso_info *ci = cso_find(shader);
+   uint8_t pc[LV_PARAM_AT(16)] = { 0 };
+   const uint8_t *params = NULL;
+   if (ci && ci->k.params) {
+      if (params_copy(&ci->k, &d->cs, d->ssbo, d->nssbo, pc)) {
+         memcpy(pc, d->cs.ptr, MIN2(d->cs.nbuf, 16) * 8);
+         params = pc;
+      } else {
+         shader = kernel_slow(ci);
+         if (!shader)
+            return;
+      }
+   }
+   pctx->bind_compute_state(pctx, shader);
    struct pipe_shader_buffer sb[LVMTL_MAX_BUF] = { 0 };
    for (unsigned i = 0; i < d->nssbo; i++) {
       if (!d->ssbo[i])
@@ -1551,7 +1818,8 @@ dispatch_locked(const struct lvmtl_dispatch *d)
    struct lvmtl_stage cs = d->cs;
    for (unsigned i = 0; i < cs.nsamp; i++)
       cs.samp[i] = cs_sampler(cs.samp[i]);
-   bind_stage(PIPE_SHADER_COMPUTE, &cs);
+   bind_stage(PIPE_SHADER_COMPUTE, &cs, params);
+   params_written(d->cs.shader, &d->cs, d->ssbo, d->nssbo);
    u_upload_unmap(pctx->const_uploader);
    struct pipe_grid_info g = { 0 };
    g.work_dim = 3;
@@ -2361,6 +2629,7 @@ lvmtl_buffer_copy(lvmtl_res *dst, size_t dst_off, lvmtl_res *src, size_t src_off
    u_box_1d(src_off, size, &box);
    LOCK;
    pctx->resource_copy_region(pctx, dst->pr, 0, dst_off, 0, 0, src->pr, 0, &box);
+   dst->gpu_w = true;
    UNLOCK;
 }
 
@@ -2375,4 +2644,25 @@ lvmtl_flush(int wait)
       screen->fence_reference(screen, &f, NULL);
    }
    UNLOCK;
+}
+
+/* flush and hand out what to wait for with lvmtl_wait: the caller goes on at once */
+LVMTL_EXPORT void *
+lvmtl_flush_fence(void)
+{
+   struct pipe_fence_handle *f = NULL;
+   LOCK;
+   pctx->flush(pctx, &f, 0);
+   UNLOCK;
+   return f;
+}
+
+LVMTL_EXPORT void
+lvmtl_wait(void *fence)
+{
+   struct pipe_fence_handle *f = fence;
+   if (f) {
+      screen->fence_finish(screen, NULL, f, OS_TIMEOUT_INFINITE);
+      screen->fence_reference(screen, &f, NULL);
+   }
 }

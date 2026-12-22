@@ -135,6 +135,7 @@ struct lvmtl_dispatch {
 		unsigned video;                 /* 0: full range */
 	} yuv[4];
 	unsigned nyuv;
+	uint8_t pyr7;                           /* ksepGP7x7 (kernels/): in two steps, see pyr7_locked */
 };
 void lvmtl_dispatch(const struct lvmtl_dispatch *d);
 void lvmtl_shader_destroy(void *shader, int stage);
@@ -180,4 +181,7 @@ void lvmtl_pass_end(void);
 void lvmtl_buffer_copy(lvmtl_res *dst, size_t dst_off, lvmtl_res *src, size_t src_off, size_t size);
 /* flush the GPU work; wait != 0: return when done */
 void lvmtl_flush(int wait);
+/* flush without waiting; lvmtl_wait(what it returned) returns when that work is done */
+void *lvmtl_flush_fence(void);
+void lvmtl_wait(void *fence);
 #endif

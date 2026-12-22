@@ -182,6 +182,11 @@ NSUInteger lv_texture_bytes(MTLTextureDescriptor *d);
 @interface LVCommandBuffer : LVObject <MTLCommandBuffer> {
 	NSMutableArray *_passes, *_completed, *_scheduled, *_drawables;
 	NSMutableDictionary *_userDictionary;
+	/* a commit that did not wait for the GPU (lv_metal_async=0: none): what its end still has to do */
+	void *_fence;
+	NSMutableArray *_staged, *_surfaceBuffers;
+	BOOL _pending;
+	dispatch_group_t _done;
 }
 @property (nonatomic, readonly, strong) id<MTLCommandQueue> commandQueue;
 @property (nonatomic, readonly) MTLCommandBufferStatus status;
