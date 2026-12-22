@@ -57,8 +57,24 @@ Wi-Fi, audio, and modem enabled.
 
 ### 1. Build kernel and userland (GitHub Actions)
 
-- **Kernel:** `.github/workflows/xnu-tulip-mixed.yml` → artifact `xnu-tulip-mixed-kernel` (`kernel.development.sweet`)
-- **Userland:** `.github/workflows/userland-lavender.yml` → artifact `topaz-userland`
+| What | Where | How | Result |
+|------|-------|-----|--------|
+| Kernel | GitHub Actions (macOS, needs Xcode) | `xnu-tulip-mixed.yml` with `runner=macos-15-intel` | artifact `xnu-tulip-mixed-kernel` (`kernel.development.sweet`) |
+| Userland: Mesa (`libOSMesa`), GL shim, `backboardd` loader and wrapper, LVMetal | GitHub Actions (macOS, needs the iPhoneOS SDK) | `userland-lavender.yml` | artifact `topaz-userland` |
+| Metal host tools (`spv2ir3`, `mtl2spv`) | GitHub Actions (Ubuntu), only when they change | `metal-tools.yml` | artifact with both programs |
+| Metal shader cache | locally: it is made from Apple's files | `tools/metal/mkmetalcache.sh` | `LVMetal.cache` in the userland folder |
+| ADT, payload, boot image | locally: they contain vendor firmware | `tools/mkboot-mixed-dualboot.sh` | `boot.img` for `fastboot boot` |
+
+`ios-root.yml` is needed once (step 2). The remaining workflows in `.github/workflows/` come from upstream
+and are not part of this build.
+
+Both macOS builds keep their slow parts in caches; an empty cache only costs time. Homebrew is
+avoided where possible: it has no bottles for the Intel runners any more and builds from source.
+
+- Kernel: host tools (`mig`, `ctf*`), staged headers (rebuilt when a patch touches more than `.c`/`.cpp`
+  files, `iokit/Kernel` or `conf/files`; see `tools/ci/headers-key.sh`) and ccache's objects.
+- Userland: the finished Mesa, and ccache's objects for when a Mesa patch or `lvmtl.c` changes.
+  `-f mesa_lto=thin` makes a quick test build; use the default (`full`) for the phone's image.
 
 ### 2. Prepare the iOS rootfs (once, or after changing `artwork-display-gamut`)
 
