@@ -232,6 +232,9 @@ struct bound {
 	unsigned nemb;
 };
 
+static int at_side;
+static unsigned lacks[2];              /* buffers of the shaders the side had no pointer for */
+
 static void
 stage(struct lvmtl_stage *s, const struct prog *p, struct bound *r, lvmtl_res **ssbo, unsigned *nssbo, void *smp, void *shader,
       uint8_t *fbtex)
@@ -247,6 +250,7 @@ stage(struct lvmtl_stage *s, const struct prog *p, struct bound *r, lvmtl_res **
 		}
 		if (b == NULL || j == LVMTL_SSBO_SLOTS) {
 			fprintf(stderr, "lvab: buffer %d of %s: %s\n", rec->buf[i], rec->name, b == NULL ? "not in the case" : "no slot");
+			lacks[at_side]++;
 			continue;
 		}
 		if (j == *nssbo) {
@@ -548,7 +552,6 @@ compare(const char *name)
 static char **args;
 static uint32_t at;
 static const char *at_name;
-static int at_side;
 
 static void
 stuck(int sig)
@@ -635,7 +638,7 @@ main(int argc, char **argv)
 		bd.rt[i].write_mask = 15;
 	}
 	void *smp = g.sampler_create(&sd), *blend = g.blend_create(&bd), *depth = g.depth_create(&dd);
-	unsigned same = 0, diff = 0, bad = 0;
+	unsigned same = 0, diff = 0, bad = 0, old = 0;
 	/* (LVAB_SIDE=a or b: that side alone, to see which of them hangs) */
 	const char *only = getenv("LVAB_SIDE");
 	const int first = only != NULL && *only == 'b', last = only != NULL && *only == 'a' ? 1 : 2;
@@ -692,6 +695,7 @@ main(int argc, char **argv)
 		/* (said before it runs: if the GPU or the phone goes, the last name is the one that did it) */
 		dprintf(real_err, "> %s\n", name);
 		out_n[0] = out_n[1] = 0;
+		lacks[0] = lacks[1] = 0;
 		nkinds = 0;
 		const char *why = NULL;
 		for (int side = first; side < last && why == NULL; side++) {
@@ -710,12 +714,19 @@ main(int argc, char **argv)
 		} else if (last - first < 2) {
 			printf("DONE %s: %zu written, %u ms\n", name, wrote[first], took[first]);
 		} else if (compare(name)) {
-			diff++;
+			/* (the old path knows no threadgroup buffers and binds the arguments a shader does not use as well:
+			 * past its 8 slots a pointer is 0, the first buffer. Nothing to compare with then.) */
+			if (lacks[0] != 0 && lacks[1] == 0) {
+				printf("     ... the old side had no pointer for %u of its buffers\n", lacks[0]);
+				old++;
+			} else {
+				diff++;
+			}
 		} else {
 			same++;
 		}
 		fflush(stdout);
 	}
-	printf("%u same, %u differ, %u not run\n", same, diff, bad);
+	printf("%u same, %u differ, %u not run, %u the old side cannot do\n", same, diff, bad, old);
 	return diff + bad != 0;
 }

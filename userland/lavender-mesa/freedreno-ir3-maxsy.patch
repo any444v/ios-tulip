@@ -1,38 +1,38 @@
---- a/src/freedreno/ir3/ir3.c
-+++ b/src/freedreno/ir3/ir3.c
-@@ -113,6 +113,10 @@
- {
-    const struct ir3_compiler *compiler = v->compiler;
- 
-+   /* tulip: FD_IR3_ONEWAVE=1: never the double one */
-+   if (getenv("FD_IR3_ONEWAVE") && v->type == MESA_SHADER_FRAGMENT)
-+      return false;
-+
-    /* If the user forced a particular wavesize respect that. */
-    if (v->shader_options.real_wavesize == IR3_SINGLE_ONLY)
-       return false;
 --- a/src/freedreno/ir3/ir3_legalize.c
 +++ b/src/freedreno/ir3/ir3_legalize.c
-@@ -38,6 +38,18 @@
+@@ -36,8 +36,31 @@
+    bool early_input_release;
+    bool has_inputs;
     bool has_tex_prefetch;
++   unsigned max_sy;             /* tulip: see lv_max_sy() */
  };
  
-+/* tulip: how many texture and memory reads may be on their way before a (sy), 0: no limit. FD_IR3_MAXSY. */
-+static int
-+lv_max_sy(void)
++/* tulip: how many texture and memory reads may be on their way before a (sy); 0: no limit.
++ *
++ * On the Adreno 509 sixteen of them in a fragment shader with the double threadsize are too many: whole waves get
++ * wrong values (NaN, 108.2 out of a texture that has 0.2 to 0.95), and now and then the GPU stops.  12 are fine, and
++ * so are 16 with the single threadsize.  Seen with QuartzCore's downsample_8, the blur behind iOS' panels.  The
++ * scheduler stops at 8 on its own unless it has nothing else to do, so this costs little.  FD_IR3_MAXSY overrides.
++ */
++static unsigned
++lv_max_sy(struct ir3_shader_variant *so)
 +{
-+   static int max = -1;
-+   if (max < 0) {
++   static int forced = -2;
++   if (forced == -2) {
 +      const char *e = getenv("FD_IR3_MAXSY");
-+      max = e ? atoi(e) : 0;
++      forced = e ? atoi(e) : -1;
 +   }
-+   return max;
++   if (forced >= 0)
++      return forced;
++   if (so->compiler->gen != 5)
++      return 0;
++   return ir3_should_double_threadsize(so, 0) ? 8 : 16;
 +}
 +
  struct ir3_nop_state {
     unsigned full_ready[GPR_REG_SIZE];
     unsigned half_ready[GPR_REG_SIZE];
-@@ -75,6 +87,8 @@
+@@ -75,6 +98,8 @@
     /* When p0.x-w, a0.x, and a1.x are ready. */
     unsigned pred_ready[4];
     unsigned addr_ready[2];
@@ -41,7 +41,7 @@
  };
  
  struct ir3_legalize_block_data {
-@@ -128,6 +142,7 @@
+@@ -128,6 +153,7 @@
     regmask_init(&state->needs_ss_or_sy_war, mergedregs);
     regmask_init(&state->needs_ss_or_sy_scalar_war, mergedregs);
     state->needs_sy_for_const = false;
@@ -49,7 +49,7 @@
  }
  
  static bool
-@@ -359,6 +374,7 @@
+@@ -359,6 +385,7 @@
        regmask_or(&state->needs_sy, &state->needs_sy, &pstate->needs_sy);
        state->needs_ss_for_const |= pstate->needs_ss_for_const;
        state->needs_sy_for_const |= pstate->needs_sy_for_const;
@@ -57,13 +57,12 @@
  
        /* Our nop state is the max of the predecessor blocks */
        for (unsigned i = 0; i < ARRAY_SIZE(state->pred_ready); i++)
-@@ -537,6 +553,13 @@
+@@ -537,6 +564,12 @@
           }
        }
  
-+      /* tulip: */
-+      if (lv_max_sy() > 0 && (is_tex(n) || (is_load(n) && !is_local_mem_load(n)))) {
-+         if (state->sy_out >= (unsigned)lv_max_sy())
++      if (ctx->max_sy && (is_tex(n) || (is_load(n) && !is_local_mem_load(n)))) {
++         if (state->sy_out >= ctx->max_sy)
 +            apply_sy(n, state, mergedregs);
 +         state->sy_out++;
 +      }
@@ -71,3 +70,11 @@
        /* I'm not exactly what this is for, but it seems we need this on every
         * mova1 in early preambles.
         */
+@@ -1736,6 +1769,7 @@
+    ctx->max_bary = -1;
+    ctx->compiler = ir->compiler;
+    ctx->type = ir->type;
++   ctx->max_sy = lv_max_sy(so);
+ 
+    /* allocate per-block data: */
+    foreach_block (block, &ir->block_list) {
