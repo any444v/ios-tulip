@@ -1,0 +1,31 @@
+#!/bin/bash
+# CI only: build Mesa in work/ with the base's mk-mesa-mac.sh (userland-lavender.yml). Part of the key of the
+# Mesa cache, like the patches: a change here rebuilds Mesa.
+set -euo pipefail
+# mk-mesa-mac.sh expects to sit next to mesa/ (its patches and redwood-drm)
+cp mesa/mk-mesa-mac.sh .
+# lavender: Mesa with link-time optimisation and tuned for the Gold cores (A73), where backboardd runs
+sed -i '' 's/--buildtype=release -Db_ndebug=true/--buildtype=release -Db_ndebug=true -Db_lto=true -Dc_args=-mcpu=cortex-a73 -Dcpp_args=-mcpu=cortex-a73/' mk-mesa-mac.sh
+grep -n "b_lto" mk-mesa-mac.sh
+sed -i '' 's/venv\/bin\/pip -q install mako pyyaml packaging/venv\/bin\/pip -q install mako pyyaml packaging meson ninja/' mk-mesa-mac.sh
+grep -n "pip -q install" mk-mesa-mac.sh
+# tulip: the compilers go through ccache, so that a changed patch rebuilds only what it touches
+sed -i '' "s/= \['\$CC/= ['ccache', '\$CC/" mk-mesa-mac.sh
+[ "$(grep -c "= \['ccache', '\$CC" mk-mesa-mac.sh)" = 3 ]
+mkdir -p build-mesa
+# the script puts /opt/homebrew's bison first; on Intel Homebrew lives in /usr/local
+export PATH="$(brew --prefix bison)/bin:$PATH"
+ccache -z >/dev/null
+bash -x mk-mesa-mac.sh || {
+	grep -n -E -B3 -A25 "error:|FAILED:" build-mesa/ninja.log 2>/dev/null | head -150
+	tail -20 build-mesa/meson-setup.log 2>/dev/null
+	exit 1
+}
+ccache -s
+echo "slowest build steps, seconds:"
+awk '!/^#/ { printf "%6.1f %s\n", ($2 - $1) / 1000, $4 }' build-mesa/build-*/.ninja_log | sort -rn | head -5
+ls -la build-mesa/out
+# lavender: the unstripped library, for the profiler's offsets (not installed on the phone)
+mkdir -p sym
+find build-mesa -name libOSMesa.8.dylib -not -path "*/out/*" -exec cp {} sym/ \;
+ls -la sym

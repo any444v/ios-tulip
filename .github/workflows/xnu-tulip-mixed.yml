@@ -16,6 +16,9 @@ on:
         description: runner image (macos-15-intel when arm64 runners are short)
         default: macos-15
 
+# What takes long and rarely changes is kept in caches: the host tools (mig, ctf*), the staged headers and
+# ccache's objects. Nothing here needs Homebrew: its bash and gum have no bottles for the Intel image any
+# more and were built from source for 15 minutes.
 env:
   DXB_REPO: https://github.com/blacktop/darwin-xnu-build
   DXB_SHA: 663906528d1cd5ea8fde7de6f16de73db9511549
@@ -40,7 +43,9 @@ jobs:
           git -C dxb fetch -q --depth 1 "$DXB_REPO" "$DXB_SHA"
           git -C dxb checkout -q FETCH_HEAD
 
-          git clone --depth 1 "$TOPAZ_REPO" topaz
+          git init -q topaz
+          git -C topaz fetch -q --depth 1 "$TOPAZ_REPO" "$TOPAZ_SHA"
+          git -C topaz checkout -q FETCH_HEAD
           cp topaz/xnu/patches/*.patch topaz/xnu/patches/*.sh dxb/patches/ || true
           # python3 tools/adapt_lavender_for_tulip.py  # keep committed 1455..1476 + 2004-tulip-camera.patch
           cp xnu/patches-tulip-adapted/*.patch dxb/patches/
@@ -57,15 +62,81 @@ jobs:
           PY
           sed -i '' 's/ARCHS="x86_64 arm64e" VALID_ARCHS="x86_64 arm64e"/ARCHS="arm64" VALID_ARCHS="arm64" OTHER_CFLAGS="-mkernel -nostdinc -Wno-packed -mcpu=cortex-a53"/' dxb/build.sh
           grep -c 'OTHER_CFLAGS="-mkernel -nostdinc -Wno-packed -mcpu=cortex-a53"' dxb/build.sh
+          python3 tools/ci/dxb_stages.py dxb/build.sh
 
-      - name: Dependencies
+      - name: Toolchain
         run: |
-          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 brew install jq gum bash cmake ninja
-          printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
-          sudo chmod +x /usr/local/bin/xcodes
+          # build.sh only looks for these: gum is its interactive menu, xcodes installs an Xcode
+          for t in gum xcodes; do
+            printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/$t >/dev/null
+            sudo chmod +x /usr/local/bin/$t
+          done
+          command -v jq cmake ninja
           XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1)
-          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
           sudo xcode-select -s "$XC"
+          XCODE_BUILD=$(plutil -extract ProductBuildVersion raw "$XC/Contents/version.plist")
+          echo "$XC $XCODE_BUILD"
+          # only the T6000/T8101/VMAPPLE kernels link a library of the KDK (makedefs/MakeInc.def): an empty
+          # directory saves its download and installation
+          mkdir -p "$RUNNER_TEMP/no-kdk"
+          {
+            echo "DEVELOPER_DIR=$XC/Contents/Developer"
+            echo "XCODE_BUILD=$XCODE_BUILD"
+            echo "KDKROOT=$RUNNER_TEMP/no-kdk"
+          } >> "$GITHUB_ENV"
+          tools/ci/get-ccache.sh "$GITHUB_WORKSPACE/ccache" 400M "$XCODE_BUILD"
+
+      - name: xnu sources and patches
+        id: src
+        working-directory: dxb
+        run: |
+          CI_STAGE=prepare bash build.sh
+          echo "headers=$(../tools/ci/headers-key.sh xnu build.sh)" >> "$GITHUB_OUTPUT"
+
+      - name: Staged headers from the cache
+        id: headers
+        uses: actions/cache/restore@v4
+        with:
+          path: dxb/fakeroot
+          key: xnu-headers-${{ runner.arch }}-${{ env.XCODE_BUILD }}-${{ steps.src.outputs.headers }}
+
+      - name: Host tools from the cache
+        id: tools
+        if: steps.headers.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: dxb/fakeroot
+          key: xnu-tools-${{ runner.arch }}-${{ env.XCODE_BUILD }}-${{ hashFiles('dxb/build.sh') }}
+
+      - name: Host tools
+        if: steps.headers.outputs.cache-hit != 'true' && steps.tools.outputs.cache-hit != 'true'
+        working-directory: dxb
+        run: CI_STAGE=tools bash build.sh
+
+      - uses: actions/cache/save@v4
+        if: steps.headers.outputs.cache-hit != 'true' && steps.tools.outputs.cache-hit != 'true'
+        with:
+          path: dxb/fakeroot
+          key: ${{ steps.tools.outputs.cache-primary-key }}
+
+      - name: Staged headers
+        if: steps.headers.outputs.cache-hit != 'true'
+        working-directory: dxb
+        run: CI_STAGE=headers bash build.sh
+
+      - uses: actions/cache/save@v4
+        if: steps.headers.outputs.cache-hit != 'true'
+        with:
+          path: dxb/fakeroot
+          key: ${{ steps.headers.outputs.cache-primary-key }}
+
+      - name: Compiled objects from the cache
+        id: objects
+        uses: actions/cache/restore@v4
+        with:
+          path: ccache
+          key: xnu-ccache-${{ runner.arch }}-${{ env.XCODE_BUILD }}-${{ env.KERNEL_CONFIG }}-${{ env.TOPAZ_MIXED }}-${{ hashFiles('xnu/patches-tulip-adapted/**', 'tools/tulip_diag_inject.py', 'dxb/build.sh') }}
+          restore-keys: xnu-ccache-${{ runner.arch }}-${{ env.XCODE_BUILD }}-${{ env.KERNEL_CONFIG }}-${{ env.TOPAZ_MIXED }}-
 
       - name: Build 16K+4K Mixed XNU Kernel
         working-directory: dxb
@@ -73,7 +144,18 @@ jobs:
           MAKEFLAGS: ${{ inputs.keep_going == 'true' && '-k' || '' }}
           TOPAZ_MIXED: ${{ env.TOPAZ_MIXED }}
         run: |
+          # xnu's makefiles take the compiler cache from $CCACHE
+          export CCACHE=$CCACHE_BIN
+          $CCACHE -z >/dev/null
           bash build.sh
+          $CCACHE -s
+
+      # also after a failed build: the next one starts from the objects that did compile
+      - uses: actions/cache/save@v4
+        if: always() && steps.objects.outputs.cache-primary-key != '' && steps.objects.outputs.cache-hit != 'true'
+        with:
+          path: ccache
+          key: ${{ steps.objects.outputs.cache-primary-key }}
 
       - name: Collect kernel
         run: |

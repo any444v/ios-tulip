@@ -103,18 +103,15 @@ jobs:
           grep -n "/usr/lib/\|/usr/sbin/" work/gpu/*.c work/mesa/mk-mesa-mac.sh | head -20
           ls -R work | head -40
 
-      - name: Deps
+      - name: Toolchain
         run: |
-          # meson/ninja come from pip in the Mesa script's venv: Homebrew's meson pulls a Python that the Intel
-          # (Tier 3) image builds from source for 40 min and then fails to link (run 48799637938)
-          # no Homebrew self-update / dependent upgrades: on 2026-12-11 they built Python 3.15 from source for 40 min
-          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
-          brew install bison
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
+          echo "XCODE_BUILD=$(xcodebuild -version | awk '/^Build version/ { print $3 }')" >> "$GITHUB_ENV"
 
-      # lavender: Mesa takes ~5.5 of the ~6 minutes; its output is kept while its inputs (the patches incl. the
-      # generated lvmtl one, mk-mesa-mac.sh, redwood-drm, this file) stay the same: LVMetal-only changes build in ~1 min
+      # lavender: Mesa takes nearly all of the time; its output is kept while its inputs (the patches incl. the
+      # generated lvmtl one, mk-mesa-mac.sh, redwood-drm, ci-build.sh, Xcode) stay the same: LVMetal-only changes
+      # build in ~1 min. tulip: when they do change, ccache's objects leave only the changed files and the link.
       - name: Mesa from the cache
         id: mesacache
         uses: actions/cache@v4
@@ -122,26 +119,37 @@ jobs:
           path: |
             work/build-mesa/out
             work/sym
-          key: mesa-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('work/mesa/**', '.github/workflows/userland-lavender.yml') }}
+          key: mesa-${{ runner.os }}-${{ runner.arch }}-${{ env.XCODE_BUILD }}-${{ hashFiles('work/mesa/**', 'userland/lavender-mesa/ci-build.sh') }}
+
+      - name: Mesa's compiled objects from the cache
+        id: objects
+        if: steps.mesacache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ccache
+          key: mesa-ccache-${{ runner.arch }}-${{ env.XCODE_BUILD }}-${{ hashFiles('work/mesa/**', 'userland/lavender-mesa/ci-build.sh') }}
+          restore-keys: mesa-ccache-${{ runner.arch }}-${{ env.XCODE_BUILD }}-
+
+      - name: Mesa's build tools
+        if: steps.mesacache.outputs.cache-hit != 'true'
+        run: |
+          # meson/ninja come from pip in the Mesa script's venv: Homebrew's meson pulls a Python that the Intel
+          # (Tier 3) image builds from source for 40 min and then fails to link (run 48799637938)
+          # no Homebrew self-update / dependent upgrades: on 2026-12-11 they built Python 3.15 from source for 40 min
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          brew install bison
+          tools/ci/get-ccache.sh "$GITHUB_WORKSPACE/ccache" 400M "$XCODE_BUILD"
 
       - name: Mesa (freedreno + softpipe, OSMesa)
         if: steps.mesacache.outputs.cache-hit != 'true'
         working-directory: work
-        run: |
-          # mk-mesa-mac.sh expects to sit next to mesa/ (its patches and redwood-drm)
-          cp mesa/mk-mesa-mac.sh .
-          # lavender: Mesa with link-time optimisation and tuned for the Gold cores (A73), where backboardd runs
-          sed -i '' 's/--buildtype=release -Db_ndebug=true/--buildtype=release -Db_ndebug=true -Db_lto=true -Dc_args=-mcpu=cortex-a73 -Dcpp_args=-mcpu=cortex-a73/' mk-mesa-mac.sh
-          grep -n "b_lto" mk-mesa-mac.sh
-          sed -i '' 's/venv\/bin\/pip -q install mako pyyaml packaging/venv\/bin\/pip -q install mako pyyaml packaging meson ninja/' mk-mesa-mac.sh
-          grep -n "pip -q install" mk-mesa-mac.sh
-          mkdir -p build-mesa
-          # the script puts /opt/homebrew's bison first; on Intel Homebrew lives in /usr/local
-          export PATH="$(brew --prefix bison)/bin:$PATH"
-          bash -x mk-mesa-mac.sh || { grep -n -E -B3 -A25 "error:|FAILED:" build-mesa/ninja.log 2>/dev/null | head -150; tail -20 build-mesa/meson-setup.log 2>/dev/null; exit 1; }
-          ls -la build-mesa/out
-          # lavender: the unstripped library, for the profiler's offsets (not installed on the phone)
-          mkdir -p sym && find build-mesa -name libOSMesa.8.dylib -not -path "*/out/*" -exec cp {} sym/ \; && ls -la sym
+        run: ../userland/lavender-mesa/ci-build.sh
+
+      - uses: actions/cache/save@v4
+        if: always() && steps.objects.outputs.cache-primary-key != '' && steps.objects.outputs.cache-hit != 'true'
+        with:
+          path: ccache
+          key: ${{ steps.objects.outputs.cache-primary-key }}
 
       - name: EAGL library, loader, backboardd wrapper
         working-directory: work
