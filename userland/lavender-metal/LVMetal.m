@@ -3,9 +3,9 @@
  *
  * The kernel names it on the IOAcceleratorES service (xnu 1226: boot-args lv_metal_plugin=LVMetal,
  * lv_metal_class=LVMetalDevice). Metal then loads this bundle and makes an LVMetalDevice. A device is given only
- * to the processes in boot-arg lv_metal_procs (comma list, default AegirPoster,SpringBoard,mediaserverd,nebulad -
- * mediaserverd for the camera, nebulad for time-lapse movies: without a device the stabiliser fails, -11801, and
- * AVOfflineVideoStabilizer's error path frees its processor twice); everywhere else the init answers nil and the process stays on its GL path as before.
+ * to the processes in boot-arg lv_metal_procs (comma list). tulip: * is the default, every process but backboardd (it was
+ * AegirPoster,SpringBoard,mediaserverd,nebulad: Maps, the widgets, Photos and WebGL had none). A process that gets none
+ * sees a nil init and stays on its GL path.
  *
  * Stage 1a (this file): find out what Metal and its users ask of a device. Every message the class does not
  * implement is written to stderr ("LVMetal: -selector") and answered with nil/0, so a process walks on
@@ -18,6 +18,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import "LVMetalObjects.h"
 #import "LVMetalGPU.h"
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -42,7 +43,7 @@ lv_metal_allowed(void)
 	}
 	char args[1024] = "";
 	size_t len = sizeof(args) - 1;
-	strlcpy(lv_procs, "AegirPoster,SpringBoard,mediaserverd,nebulad", sizeof(lv_procs));
+	strlcpy(lv_procs, "*", sizeof(lv_procs));
 	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0) {
 		args[len] = 0;
 		const char *p = strstr(args, "lv_metal_procs=");
@@ -935,7 +936,11 @@ lv_pbdiag_install(void)
 	    di.dli_fname != NULL && strstr(di.dli_fname, "/RenderBox") != NULL) {
 		r = NO;
 	}
-	fprintf(stderr, "LVMetal: -supportsFamily:%ld -> %d\n", (long)family, r);
+	static _Atomic uint64_t said;   /* (WebKit's WebGL asks at every draw: each family is told once) */
+	const uint64_t bit = 1ull << ((family / 1000 * 16 + family % 1000) & 63);
+	if ((atomic_fetch_or(&said, bit) & bit) == 0) {
+		fprintf(stderr, "LVMetal: -supportsFamily:%ld -> %d\n", (long)family, r);
+	}
 	return r;
 }
 
@@ -1088,6 +1093,11 @@ lv_pbdiag_install(void)
 	LVTexture *t = [[LVTexture alloc] initWithDevice:(id<MTLDevice>)self descriptor:d iosurface:surface plane:plane];
 	lv_ca_log_install();
 	lv_callers("texture on an IOSurface");
+	static _Atomic unsigned made;   /* (an animation takes a new one for each frame: not all are told) */
+	const unsigned nr = atomic_fetch_add(&made, 1);
+	if (nr >= 100 && nr % 100 != 0) {
+		return t;
+	}
 	fprintf(stderr, "LVMetal: texture %p on IOSurface %u plane %lu of %zu (%lux%lu fmt %lu usage %lu; surface %08x, %zu bytes a row)\n",
 	    (__bridge void *)t, IOSurfaceGetID(surface), (unsigned long)plane, IOSurfaceGetPlaneCount(surface),
 	    (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.pixelFormat, (unsigned long)d.usage,

@@ -249,6 +249,12 @@ mtl_format(unsigned f)
 extern int fd_lv_pitch64;   /* (userland/mesa/freedreno-lvpitch64.patch) */
 extern int ir3_lv_pack_nir; /* (userland/mesa/freedreno-a5xx-packnir.patch) */
 
+LVMTL_EXPORT unsigned
+lvmtl_abi(void)
+{
+   return LVMTL_ABI;
+}
+
 LVMTL_EXPORT int
 lvmtl_init(void)
 {

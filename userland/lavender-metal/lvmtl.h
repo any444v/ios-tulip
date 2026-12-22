@@ -26,7 +26,7 @@ lvmtl_next_slot(unsigned n, unsigned nimg)
 }
 #define LVMTL_MAX_TEX 16
 #define LVMTL_MAX_ATTR 16
-#define LVMTL_MAX_VB 4
+#define LVMTL_MAX_VB 16             /* (WebGL gives each attribute its own buffer: 4 lost most of a scene) */
 
 typedef struct lvmtl_res lvmtl_res;
 
@@ -162,6 +162,10 @@ void *lvmtl_shader_create_fs(const void *nir, size_t size, const uint32_t *vs_va
 
 /* 0: no GPU (software screen, or the device cannot be opened in this process) */
 int lvmtl_init(void);
+/* the structures both sides must agree on: libOSMesa is on the iOS root, LVMetal comes with the boot image */
+#define LVMTL_ABI ((unsigned)(((sizeof(struct lvmtl_draw) * 31 + sizeof(struct lvmtl_dispatch)) * 31 + sizeof(struct lvmtl_pass)) * 31 + \
+    sizeof(struct lvmtl_air_info)))
+unsigned lvmtl_abi(void);
 /* ir3's debug flags (IR3_DBG_*: 32 shows the compute shaders' code, 16 fragment, 1 vertex; errors always) */
 void lvmtl_set_debug(unsigned ir3_flags);
 void lvmtl_set_atomic(int n);         /* 0: 16-bit stores without atomics; N: atomics, source order N - 1 */

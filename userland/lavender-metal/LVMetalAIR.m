@@ -4,7 +4,8 @@
  * The shader cache (shaders.lvmc) has the functions somebody translated on a PC. For all others the function's bitcode
  * is taken from its metallib and goes through lvair.c (in libOSMesa: AIR -> NIR, no LLVM). The metallibs are seen when
  * they are handed to the device (lv_library_note); a function is found in them by the hash of its bitcode, which Metal
- * keeps on the MTLFunction. The NIR is kept in the process's temporary directory, by bitcode, constants and Mesa build.
+ * keeps on the MTLFunction. A library compiled from source here (WebGL's shaders) has no metallib of ours to look in:
+ * those functions are asked for their bitcode. The NIR is kept in the process's temporary directory, by bitcode, constants and Mesa build.
  *
  * Boot-arg lv_metal_air=0: off (only the cache, as before); 2: also instead of what the cache has (to compare them).
  */
@@ -16,6 +17,7 @@
 
 @interface NSObject (LVMetalAIRPrivate)
 - (const void *)bitCodeHash;    /* _MTLFunctionInternal: 32 bytes */
+- (NSData *)bitcodeData;        /* _MTLFunction: a copy of it */
 @end
 
 @implementation LVAirShader
@@ -168,12 +170,9 @@ lv_air_base(id made, id base)
 }
 
 /* the function's bitcode; *owner keeps it */
-static const struct lv_air_fn *
-lv_air_find(id f, LVAirLibrary *__strong *lib)
+static const uint8_t *
+lv_air_find(id f, size_t *size, id __strong *owner)
 {
-	if (libs == nil) {
-		return NULL;
-	}
 	id base = f;
 	for (id b; (b = objc_getAssociatedObject(base, &kBase)) != nil;) {
 		base = b;
@@ -183,6 +182,7 @@ lv_air_find(id f, LVAirLibrary *__strong *lib)
 	const size_t n = strlen(name);
 	const NSUInteger type = [(id<MTLFunction>)base functionType] - 1;       /* MTLFunctionTypeVertex is 1 */
 	const struct lv_air_fn *named = NULL, *found = NULL;
+	LVAirLibrary *lib = nil;
 	[lib_lock lock];
 	for (LVAirLibrary *l in lib_order.reverseObjectEnumerator) {
 		if (!l->_read) {
@@ -192,10 +192,10 @@ lv_air_find(id f, LVAirLibrary *__strong *lib)
 			const struct lv_air_fn *x = &l->_fn[i];
 			if (hash != NULL && memcmp(x->hash, hash, 32) == 0) {
 				found = x;
-				*lib = l;
+				lib = l;
 			} else if (named == NULL && x->type == type && x->name_len == n && memcmp(x->name, name, n) == 0) {
 				named = x;
-				*lib = l;
+				lib = l;
 			}
 		}
 		if (found != NULL) {
@@ -203,7 +203,21 @@ lv_air_find(id f, LVAirLibrary *__strong *lib)
 		}
 	}
 	[lib_lock unlock];
-	return found ?: named;
+	if (found == NULL && [base respondsToSelector:@selector(bitcodeData)]) {
+		NSData *d = [base bitcodeData];
+		if (d.length != 0) {
+			*owner = d;
+			*size = d.length;
+			return d.bytes;
+		}
+	}
+	found = found ?: named;
+	if (found == NULL) {
+		return NULL;
+	}
+	*owner = lib;
+	*size = found->size;
+	return lib->_d + found->off;
 }
 
 /*
@@ -247,17 +261,18 @@ lv_air_shader(id<MTLFunction> f, NSData *specs)
 		made = [NSMutableDictionary dictionary];
 		lock = [NSLock new];
 	});
-	LVAirLibrary *lib = nil;
-	const struct lv_air_fn *fn = lv_air_find(f, &lib);
+	id owner __attribute__((objc_precise_lifetime)) = nil;
+	size_t size = 0;
+	const uint8_t *code = lv_air_find(f, &size, &owner);
 	const char *name = f.name.UTF8String ?: "?";
-	if (fn == NULL) {
+	if (code == NULL) {
 		static int said;
 		if (said++ < 24) {
 			fprintf(stderr, "LVMetal: %s: its bitcode is in none of %lu libraries\n", name, (unsigned long)lib_order.count);
 		}
 		return nil;
 	}
-	uint64_t key = lv_sum64(lib->_d + fn->off, fn->size) ^ lv_mesa_id() * 31;
+	uint64_t key = lv_sum64(code, size) ^ lv_mesa_id() * 31;
 	if (specs.length != 0) {
 		key = key * 1099511628211ull ^ lv_sum64(specs.bytes, specs.length);
 	}
@@ -274,7 +289,7 @@ lv_air_shader(id<MTLFunction> f, NSData *specs)
 	const bool kept = lv_air_kept(s, file);
 	if (!kept) {
 		size_t n = 0;
-		void *nir = g->air_nir(lib->_d + fn->off, fn->size, specs.bytes, (unsigned)(specs.length / sizeof(struct lvmtl_spec)),
+		void *nir = g->air_nir(code, size, specs.bytes, (unsigned)(specs.length / sizeof(struct lvmtl_spec)),
 		    &s->_info, &n);
 		NSMutableData *out = [NSMutableData dataWithBytes:&s->_info length:sizeof(s->_info)];
 		out.length = LV_AIR_AT;

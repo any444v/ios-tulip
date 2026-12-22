@@ -239,6 +239,11 @@ lv_gpu(void)
 			fprintf(stderr, "LVMetal: libOSMesa has no lvmtl entry points\n");
 			return;
 		}
+		unsigned (*abi)(void) = dlsym(h, "lvmtl_abi");
+		if (abi == NULL || abi() != LVMTL_ABI) {
+			fprintf(stderr, "LVMetal: libOSMesa is of another build (%x, wanted %x): no GPU path\n", abi != NULL ? abi() : 0, LVMTL_ABI);
+			return;
+		}
 		if (!lv_bootarg("glhwastc", 1)) {
 			setenv("FD_A5XX_ASTC", "0", 1);         /* as eagl (userland/gpu/patch_hwastc.py): no ASTC from the GPU */
 		}

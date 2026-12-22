@@ -381,6 +381,65 @@ sides(void)
 	result(name, wrong, of, first);
 }
 
+/* a buffer for each of 12 attributes, as WebGL has them, by functions compiled from their source here (also as WebGL's):
+ * rocks and fish of webglsamples.org/aquarium were missing with 4 buffers at most, everything without the source's bitcode */
+static void
+attributes(void)
+{
+	const char *name = "12 attributes, a buffer for each";
+	if (!wanted(name)) {
+		return;
+	}
+	enum { N = 12 };
+	NSMutableString *src = [NSMutableString stringWithString:@"#include <metal_stdlib>\nusing namespace metal;\nstruct I { float4 p [[attribute(0)]];"];
+	NSMutableString *sum = [NSMutableString string];
+	MTLVertexDescriptor *vd = [MTLVertexDescriptor new];
+	for (int i = 0; i < N; i++) {
+		if (i > 0) {
+			[src appendFormat:@" float a%d [[attribute(%d)]];", i, i];
+			[sum appendFormat:@" + i.a%d * %d", i, 1 << i];
+		}
+		vd.attributes[i].format = i == 0 ? MTLVertexFormatFloat4 : MTLVertexFormatFloat;
+		vd.attributes[i].bufferIndex = i;
+		vd.layouts[i].stride = i == 0 ? 16 : 4;
+	}
+	[src appendFormat:@" };\nstruct O { float4 p [[position]]; float s; };\nvertex O attr_v(I i [[stage_in]]) { return { i.p, 0.0%@ }; }\n"
+	    "fragment float4 attr_f(O i [[stage_in]]) { return i.s; }\n", sum];
+	NSError *err = nil;
+	id<MTLLibrary> l = [dev newLibraryWithSource:src options:nil error:&err];
+	MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+	d.vertexFunction = [l newFunctionWithName:@"attr_v"];
+	d.fragmentFunction = [l newFunctionWithName:@"attr_f"];
+	d.vertexDescriptor = vd;
+	d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Float;
+	id<MTLRenderPipelineState> p = l != nil ? [dev newRenderPipelineStateWithDescriptor:d error:&err] : nil;
+	if (p == nil) {
+		result(name, 1, 1, err.localizedDescription ?: @"no pipeline");
+		return;
+	}
+	id<MTLTexture> t = tex(MTLPixelFormatRGBA32Float, 8, 8, 1, MTLTextureType2D);
+	id<MTLCommandBuffer> cb = [q commandBuffer];
+	id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(t, nil, 0)];
+	[e setRenderPipelineState:p];
+	const float at[12] = { -1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1 };
+	float want = 0;
+	for (int i = 0; i < N; i++) {
+		const float v = i % 3 + 1, one[3] = { v, v, v };
+		[e setVertexBytes:i == 0 ? at : one length:i == 0 ? sizeof(at) : sizeof(one) atIndex:i];
+		want += i == 0 ? 0 : v * (1 << i);
+	}
+	[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	[e endEncoding];
+	[cb commit];
+	NSData *got = bytes(t, 0, 16);
+	const float *g = got.bytes;
+	unsigned wrong = 0;
+	for (int i = 0; i < 64; i++) {
+		wrong += g[i * 4] != want;
+	}
+	result(name, wrong, 64, [NSString stringWithFormat:@"%g, not %g", g[0], want]);
+}
+
 /* a slope of depth over the whole picture on a cleared one, then read back both ways: by a shader and by a copy */
 static void
 depth(const char *name, MTLPixelFormat f, NSUInteger w, NSUInteger h, int how)    /* 0 cleared, 1 by x, 2 by y */
@@ -460,6 +519,7 @@ main(int argc, char **argv)
 		many();
 		cube();
 		sides();
+		attributes();
 		step("copies: 16x16 from one buffer", 0, 208, 16);
 		step("copies: 64x64 from one buffer", 0, 256, 64);
 		step("copies: 16x16, a buffer for each", 1, 208, 16);

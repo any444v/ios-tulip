@@ -201,6 +201,10 @@ typedef struct {
 	return self;
 }
 
+/* SPI WebKit calls for every buffer, texture and command buffer: whom the memory is charged to, protected content */
+- (int)setOwnerWithIdentity:(mach_port_t)identity { (void)identity; return KERN_SUCCESS; }
+- (void)setProtectionOptions:(uint64_t)o { (void)o; }
+
 - (NSMethodSignature *)methodSignatureForSelector:(SEL)sel
 {
 	NSMethodSignature *s = [super methodSignatureForSelector:sel];
