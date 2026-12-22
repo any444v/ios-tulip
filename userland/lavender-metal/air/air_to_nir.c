@@ -7040,6 +7040,38 @@ store_pointer_phi_places(struct air_ctx *c, const struct ptr_phi *pp, const stru
                        "none of them");
 }
 
+/* (lavender) Is this pointer null on every path that exists? Through the phis it comes from (over live edges only), what is
+ * added to it and casts. MPS' cnnConvArray keeps four weight pointers going round its loops, one for each way the weights
+ * may be stored, null but for the one its constants pick: at the loop's head such a phi has null and itself. */
+static bool
+null_everywhere(const struct air_value *v, const bool *live, const int *taken_succ, struct set *seen)
+{
+   if (!v)
+      return false;
+   if (v->kind == AIR_VALUE_CONSTANT)
+      return undef_operand(v) || ((const struct air_constant *)v)->ckind == AIR_CONST_NULL;
+   if (v->kind != AIR_VALUE_INSTRUCTION)
+      return false;
+   const struct air_inst *in = (const struct air_inst *)v;
+   if (_mesa_set_search(seen, in))
+      return true;
+   if (in->op == AIR_OP_GEP || (in->op == AIR_OP_CAST && in->sub == AIR_CAST_BITCAST))
+      return null_everywhere(in->operands[0], live, taken_succ, seen);
+   if (in->op != AIR_OP_PHI)
+      return false;
+   _mesa_set_add(seen, in);
+   for (unsigned k = 0; k < in->num_operands; k++) {
+      if (!in->targets[k] || !live[in->targets[k]->index])
+         continue;
+      const int taken = taken_succ[in->targets[k]->index];
+      if (taken >= 0 && taken != (int)in->parent->index)
+         continue;
+      if (!null_everywhere(in->operands[k], live, taken_succ, seen))
+         return false;
+   }
+   return true;
+}
+
 static bool
 resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *live,
                     const int *taken_succ, unsigned my_block)
@@ -7047,6 +7079,14 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *li
    struct air_val *first = NULL;
    bool carried = false;   /* an operand over a loop edge, or offsets same_ptr cannot equate */
    bool nullable = false;  /* an operand that is `null` */
+   struct set *seen = _mesa_pointer_set_create(NULL);
+   const bool null = null_everywhere(&in->base, live, taken_succ, seen);
+   _mesa_set_destroy(seen, NULL);
+   if (null) {
+      struct air_ptr np = { .class = AIR_PTR_NONE, .pointee = in->base.type->elem };
+      air_set(c, &in->base, air_val_ptr(c, np));
+      return true;
+   }
    for (unsigned k = 0; k < in->num_operands; k++) {
       if (!in->targets[k] || !live[in->targets[k]->index])
          continue;
@@ -7077,11 +7117,13 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *li
          continue;
       }
       struct hash_entry *e = _mesa_hash_table_search(c->values, in->operands[k]);
-      if (!e) {
+      if (!e && !nk) {
          carried = true;   /* over a loop edge: stored, and checked, when the edge is */
          continue;
       }
-      struct air_val *v = e->data;
+      /* (lavender: a constant -- one of the module's samplers, MetalFilter's colorCubeFragment2D -- is no value until it is
+       * asked for, and looked like an operand over a loop edge) */
+      struct air_val *v = e ? e->data : air_get(c, in->operands[k]);
       if (!v || v->kind != AIR_VAL_PTR)
          return air_error(c, "instruction: a phi of pointers one of whose operands is "
                              "%s", v && v->kind == AIR_VAL_PTR_SELECT
