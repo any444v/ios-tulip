@@ -101,6 +101,44 @@ struct lvmtl_spec {
 	uint64_t bits;
 };
 
+/* what a function binds: a record of the shader cache (tools/metalcache.py, format LVMC0003), or made by lvmtl_air_nir */
+struct lvmc_emb {
+	uint8_t s, t, r, mag, min, mip, norm, compare, aniso, border, p0, p1;   /* (MTL enum values) */
+	float lod_min, lod_max;
+} __attribute__((packed));
+
+struct lvmc_rec {
+	char name[64];
+	uint32_t stage, nir_off, nir_size;
+	uint8_t nbuf, ntex, nsamp, nemb;
+	int8_t buf[16];
+	struct { int16_t metal; uint8_t slot, pad; } __attribute__((packed)) tex[64];   /* metal <= -2000: function constant
+	                                                            * -(metal + 2000); -(4000 + n): colour attachment n, read */
+	struct { int16_t metal; uint8_t slot, emb; } __attribute__((packed)) samp[64];
+	struct lvmc_emb emb[32];
+	uint32_t lib;
+} __attribute__((packed));
+
+/* pseudo constants of a kernel for lvmtl_air_nir (ids 0-2: its threadgroup size, 3 + n: function constant n):
+ * the length of [[threadgroup(n)]] */
+#define LVMTL_SPEC_TGMEM 0x7f000000u
+
+/*
+ * AIR -> NIR on the phone (lvair.c): a function's bitcode as it is in its metallib, with its constants. The NIR is
+ * serialized (for lvmtl_shader_create, and to keep on disk); info: what it binds and the link names of its varyings.
+ */
+struct lvmtl_air_info {
+	struct lvmc_rec rec;                    /* (nir_off, nir_size, lib: not used; the slots are final: no slot map) */
+	uint32_t vary[32];                      /* of user varying n: its name's hash, 0: none */
+	uint8_t tgargs;                         /* how many [[threadgroup(n)]] arguments: their lengths are needed */
+	char error[163];                        /* why there is no NIR */
+};
+/* malloc'd, *size bytes; NULL: see info->error */
+void *lvmtl_air_nir(const void *bitcode, size_t bitcode_size, const struct lvmtl_spec *spec, unsigned nspec,
+                    struct lvmtl_air_info *info, size_t *size);
+/* a fragment function's NIR of lvmtl_air_nir, joined to the vertex function it is used with (their info.vary) */
+void *lvmtl_shader_create_fs(const void *nir, size_t size, const uint32_t *vs_vary, const uint32_t *fs_vary);
+
 /* 0: no GPU (software screen, or the device cannot be opened in this process) */
 int lvmtl_init(void);
 /* ir3's debug flags (IR3_DBG_*: 32 shows the compute shaders' code, 16 fragment, 1 vertex; errors always) */

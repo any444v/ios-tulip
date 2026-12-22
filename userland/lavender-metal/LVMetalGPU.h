@@ -3,19 +3,6 @@
 #import <Metal/Metal.h>
 #include "lvmtl.h"
 
-/* the cache record (tools/metalcache.py, format LVMC0002) */
-struct lvmc_rec {
-	char name[64];
-	uint32_t stage, nir_off, nir_size;
-	uint8_t nbuf, ntex, nsamp, nemb;
-	int8_t buf[16];
-	struct { int16_t metal; uint8_t slot, pad; } tex[64];      /* metal <= -2000: function constant -(metal + 2000);
-	                                                            * -(4000 + n): colour attachment n, read */
-	struct { int16_t metal; uint8_t slot, emb; } samp[64];
-	struct { uint8_t s, t, r, mag, min, mip, norm, compare, aniso, border, p0, p1; float lod_min, lod_max; } emb[32];
-	uint32_t lib;
-} __attribute__((packed));
-
 struct lvmtl_api {
 	int (*init)(void);
 	void *(*shader_create)(int, const void *, size_t);

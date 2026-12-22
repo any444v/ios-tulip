@@ -1,0 +1,547 @@
+/* tulip GPU stage, step 1: a Metal function's AIR (the LLVM bitcode of a metallib) -> NIR as lvmtl.c takes it, on the
+ * phone and without LLVM. The front end is hakios' (air/, MIT); this file turns its model of the bindings into LVMetal's:
+ *  - it reads and writes "constant buffer n" / "SSBO n" with n Metal's own buffer index: here each buffer the function
+ *    still uses gets a pointer slot of the stage's argument UBO (constbuf 1), as in the shaders made on the host;
+ *  - textures, samplers and images are packed from slot 0; the record (struct lvmc_rec) says which Metal index a slot is;
+ *  - a [[color(n)]] input is a texel fetch of a copy of the attachment (no framebuffer fetch on a5xx: lvmtl_draw.fbtex);
+ *  - a null texture reads as zeros.
+ * The rest of the lowering is lvlower.c's (lv_lower_tail). #included by lvmtl.c and by the host tool air2rec.
+ */
+#include "air/nir_air.h"
+
+struct lv_air {
+   const struct air_shader_info *info;
+   int8_t slot_of[32];                 /* Metal buffer index -> pointer slot, -1: none yet */
+   uint8_t nbuf;
+   int8_t buf[16];
+   unsigned fb_base;                   /* texture slots fb_base + n: colour attachment n (before packing) */
+   uint8_t fb_used;
+   int null_tex;                       /* the texture slot that stands for Metal's null texture, -1: none */
+   const struct lvmtl_spec *spec;
+   unsigned nspec;
+   char err[128];
+};
+
+static void
+lv_air_fail(struct lv_air *a, const char *what, unsigned n)
+{
+   if (!a->err[0])
+      snprintf(a->err, sizeof(a->err), "%s %u", what, n);
+}
+
+/* the value of a pseudo constant LVMetal passes (LVMTL_SPEC_*), def without one */
+static uint64_t
+lv_air_spec(const struct lv_air *a, uint32_t id, uint64_t def)
+{
+   for (unsigned i = 0; i < a->nspec; i++) {
+      if (a->spec[i].id == id)
+         return a->spec[i].bits;
+   }
+   return def;
+}
+
+/* the pointer (SSBO slot << 32 | offset) of Metal's buffer n, as its two halves */
+static bool
+lv_air_ptr(nir_builder *b, struct lv_air *a, nir_src *index, nir_def **slot, nir_def **off)
+{
+   if (!nir_src_is_const(*index)) {
+      lv_air_fail(a, "a computed buffer index in block", index->ssa->index);
+      return false;
+   }
+   const unsigned n = nir_src_as_uint(*index);
+   for (unsigned i = 0; i < a->info->num_resources; i++) {
+      const struct air_resource *r = &a->info->resources[i];
+      if ((r->kind == AIR_RESOURCE_CONSTANT_BUFFER || r->kind == AIR_RESOURCE_DEVICE_BUFFER) && r->index == n &&
+          r->argbuf_set != ~0u) {
+         lv_air_fail(a, "an argument buffer's member, buffer", r->argbuf_set);
+         return false;
+      }
+   }
+   if (n >= 31) {
+      lv_air_fail(a, "a buffer index past Metal's:", n);
+      return false;
+   }
+   if (a->slot_of[n] < 0) {
+      if (a->nbuf == 16) {
+         lv_air_fail(a, "more than 16 buffers, index", n);
+         return false;
+      }
+      a->buf[a->nbuf] = (int8_t)n;
+      a->slot_of[n] = (int8_t)a->nbuf++;
+   }
+   const unsigned at = 8u * a->slot_of[n];
+   nir_def *p = nir_load_ubo(b, 1, 64, nir_imm_int(b, 1), nir_imm_int(b, at), .align_mul = 8, .align_offset = 0,
+                             .range_base = at, .range = 8);
+   *slot = nir_unpack_64_2x32_split_y(b, p);
+   *off = nir_unpack_64_2x32_split_x(b, p);
+   return true;
+}
+
+static nir_def *
+lv_air_fbread(nir_builder *b, unsigned slot)
+{
+   nir_def *xy = nir_f2i32(b, nir_trim_vector(b, nir_load_frag_coord(b), 2));
+   nir_tex_instr *t = nir_tex_instr_create(b->shader, 2);
+   t->op = nir_texop_txf;
+   t->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   t->dest_type = nir_type_float32;
+   t->coord_components = 2;
+   t->texture_index = slot;
+   t->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, xy);
+   t->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(b, 0));
+   nir_def_init(&t->instr, &t->def, 4, 32);
+   nir_builder_instr_insert(b, &t->instr);
+   return &t->def;
+}
+
+static bool
+lv_air_intrin(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   struct lv_air *a = data;
+   nir_def *slot, *off, *v;
+   b->cursor = nir_before_instr(&in->instr);
+   switch (in->intrinsic) {
+   case nir_intrinsic_load_ubo:
+      if (a->info->threadgroup_bases_ubo && nir_src_is_const(in->src[0]) &&
+          nir_src_as_uint(in->src[0]) == a->info->threadgroup_bases_ubo - 1) {
+         /* where [[threadgroup(1)]] and on begin: known, since a kernel is made for its threadgroup memory lengths */
+         if (!nir_src_is_const(in->src[1]) || in->def.num_components != 1 || nir_src_as_uint(in->src[1]) / 4 >= 7) {
+            lv_air_fail(a, "a runtime constant, block", in->def.index);
+            return false;
+         }
+         const unsigned arg = nir_src_as_uint(in->src[1]) / 4 + 1;
+         uint32_t at = a->info->threadgroup_arg_base;
+         for (unsigned i = 0; i < arg; i++)
+            at += ALIGN_POT((uint32_t)lv_air_spec(a, LVMTL_SPEC_TGMEM + i, 16), 16);
+         nir_def_replace(&in->def, nir_imm_int(b, (int)at));
+         return true;
+      }
+      FALLTHROUGH;
+   case nir_intrinsic_load_ssbo:
+      if (!lv_air_ptr(b, a, &in->src[0], &slot, &off))
+         return false;
+      v = nir_load_ssbo(b, in->def.num_components, in->def.bit_size, slot, nir_iadd(b, off, in->src[1].ssa),
+                        .align_mul = nir_intrinsic_align_mul(in), .align_offset = nir_intrinsic_align_offset(in),
+                        .access = nir_intrinsic_access(in));
+      nir_def_replace(&in->def, v);
+      return true;
+   case nir_intrinsic_store_ssbo:
+      if (!lv_air_ptr(b, a, &in->src[1], &slot, &off))
+         return false;
+      nir_store_ssbo(b, in->src[0].ssa, slot, nir_iadd(b, off, in->src[2].ssa),
+                     .write_mask = nir_intrinsic_write_mask(in), .align_mul = nir_intrinsic_align_mul(in),
+                     .align_offset = nir_intrinsic_align_offset(in), .access = nir_intrinsic_access(in));
+      nir_instr_remove(&in->instr);
+      return true;
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap: {
+      /* (as a device pointer's atomic: lvlower.c's global_atomic makes one per slot of it) */
+      if (!lv_air_ptr(b, a, &in->src[0], &slot, &off))
+         return false;
+      nir_def *at = nir_pack_64_2x32_split(b, nir_iadd(b, off, in->src[1].ssa), slot);
+      v = in->intrinsic == nir_intrinsic_ssbo_atomic
+         ? nir_global_atomic(b, in->def.bit_size, at, in->src[2].ssa, .atomic_op = nir_intrinsic_atomic_op(in))
+         : nir_global_atomic_swap(b, in->def.bit_size, at, in->src[2].ssa, in->src[3].ssa,
+                                  .atomic_op = nir_intrinsic_atomic_op(in));
+      nir_def_rewrite_uses(&in->def, v);
+      nir_instr_remove(&in->instr);
+      return true;
+   }
+   case nir_intrinsic_get_ssbo_size:
+      /* (asked only to compare a buffer with nullptr: LVMetal gives an unbound one the pointer ~0) */
+      if (!lv_air_ptr(b, a, &in->src[0], &slot, &off))
+         return false;
+      nir_def_replace(&in->def, nir_bcsel(b, nir_ieq_imm(b, slot, 0xffffffffu), nir_imm_int(b, 0), nir_imm_int(b, 0x7ffffff0)));
+      return true;
+   case nir_intrinsic_load_output: {
+      const nir_io_semantics sem = nir_intrinsic_io_semantics(in);
+      if (!sem.fb_fetch_output)
+         return false;
+      const unsigned n = sem.location - FRAG_RESULT_DATA0;
+      if (n >= LVMTL_MAX_COLOR) {
+         lv_air_fail(a, "reads colour attachment", n);
+         return false;
+      }
+      a->fb_used |= 1u << n;
+      v = lv_air_fbread(b, a->fb_base + n);
+      nir_def_replace(&in->def, nir_channels(b, v, nir_component_mask(in->def.num_components)));
+      return true;
+   }
+   case nir_intrinsic_load_point_coord: {
+      nir_variable *pc = nir_find_variable_with_location(b->shader, nir_var_shader_in, VARYING_SLOT_PNTC);
+      if (!pc)
+         pc = nir_create_variable_with_location(b->shader, nir_var_shader_in, VARYING_SLOT_PNTC, glsl_vec_type(2));
+      nir_def_replace(&in->def, nir_load_var(b, pc));
+      return true;
+   }
+   case nir_intrinsic_ddx: case nir_intrinsic_ddx_fine: case nir_intrinsic_ddx_coarse:
+   case nir_intrinsic_ddy: case nir_intrinsic_ddy_fine: case nir_intrinsic_ddy_coarse: {
+      /* (hakios: a half's x derivative came out as its y derivative on an A635) */
+      if (in->def.bit_size != 16)
+         return false;
+      nir_intrinsic_instr *d = nir_intrinsic_instr_create(b->shader, in->intrinsic);
+      d->num_components = in->num_components;
+      d->src[0] = nir_src_for_ssa(nir_f2f32(b, in->src[0].ssa));
+      nir_def_init(&d->instr, &d->def, in->num_components, 32);
+      nir_builder_instr_insert(b, &d->instr);
+      nir_def_replace(&in->def, nir_f2f16(b, &d->def));
+      return true;
+   }
+   case nir_intrinsic_image_load:
+      nir_intrinsic_set_access(in, nir_intrinsic_access(in) | ACCESS_CAN_REORDER);      /* (see lower_image) */
+      if (in->def.bit_size == 16) {
+         const nir_alu_type t = nir_alu_type_get_base_type(nir_intrinsic_dest_type(in));
+         in->def.bit_size = 32;
+         nir_intrinsic_set_dest_type(in, t | 32);
+         b->cursor = nir_after_instr(&in->instr);
+         v = t == nir_type_float ? nir_f2f16(b, &in->def) : nir_u2u16(b, &in->def);
+         nir_def_rewrite_uses_after(&in->def, v, v->parent_instr);
+      }
+      return true;
+   case nir_intrinsic_image_store:
+      /* (stib takes full registers only) */
+      if (in->src[3].ssa->bit_size == 16) {
+         const nir_alu_type t = nir_alu_type_get_base_type(nir_intrinsic_src_type(in));
+         v = in->src[3].ssa;
+         v = t == nir_type_float ? nir_f2f32(b, v) : t == nir_type_int ? nir_i2i32(b, v) : nir_u2u32(b, v);
+         nir_src_rewrite(&in->src[3], v);
+         nir_intrinsic_set_src_type(in, t | 32);
+         return true;
+      }
+      return false;
+   default:
+      return false;
+   }
+}
+
+/* what ir3 has no code for, and the null texture */
+static bool
+lv_air_instr(nir_builder *b, nir_instr *instr, void *data)
+{
+   struct lv_air *a = data;
+   if (instr->type == nir_instr_type_tex) {
+      nir_tex_instr *t = nir_instr_as_tex(instr);
+      if (a->null_tex < 0 || t->texture_index != (unsigned)a->null_tex)
+         return false;
+      b->cursor = nir_before_instr(instr);
+      nir_def_replace(&t->def, nir_imm_zero(b, t->def.num_components, t->def.bit_size));
+      return true;
+   }
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (alu->op != nir_op_uclz)
+      return false;
+   b->cursor = nir_before_instr(instr);
+   nir_def *x = nir_ssa_for_alu_src(b, alu, 0), *r;
+   if (x->bit_size == 64) {
+      nir_def *hi = nir_unpack_64_2x32_split_y(b, x), *lo = nir_unpack_64_2x32_split_x(b, x);
+      r = nir_bcsel(b, nir_ieq_imm(b, hi, 0), nir_isub_imm(b, 63, nir_ufind_msb(b, lo)),
+                    nir_isub_imm(b, 31, nir_ufind_msb(b, hi)));
+   } else {
+      r = nir_isub_imm(b, (int)x->bit_size - 1, nir_ufind_msb(b, nir_u2u32(b, x)));
+   }
+   nir_def_replace(&alu->def, r);
+   return true;
+}
+
+/* allocas come as scratch memory: a small one becomes an array of words, which the usual passes turn into registers */
+static void
+lv_air_scratch(nir_shader *s)
+{
+   if (s->scratch_size == 0 || s->scratch_size > 1024)
+      return;
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   for (int look = 1; look >= 0; look--) {
+      nir_variable *var = look ? NULL : nir_local_variable_create(impl,
+         glsl_array_type(glsl_uint_type(), DIV_ROUND_UP(s->scratch_size, 4), 0), "scratch");
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            const bool load = in->intrinsic == nir_intrinsic_load_scratch;
+            if (!load && in->intrinsic != nir_intrinsic_store_scratch)
+               continue;
+            const unsigned bits = load ? in->def.bit_size : in->src[0].ssa->bit_size;
+            const unsigned comps = load ? in->def.num_components : in->src[0].ssa->num_components;
+            if (look) {
+               /* each value in words of its own, or a part of one word */
+               if (bits >= 32 ? nir_intrinsic_align(in) < 4 : nir_intrinsic_align(in) < bits / 8)
+                  return;
+               continue;
+            }
+            b.cursor = nir_before_instr(instr);
+            nir_def *at = nir_u2u32(&b, in->src[load ? 0 : 1].ssa), *got[NIR_MAX_VEC_COMPONENTS];
+            for (unsigned c = 0; c < comps; c++) {
+               if (!load && !(nir_intrinsic_write_mask(in) & (1u << c)))
+                  continue;
+               nir_def *byte = nir_iadd_imm(&b, at, c * bits / 8), *word = nir_ushr_imm(&b, byte, 2);
+               nir_deref_instr *d = nir_build_deref_array(&b, nir_build_deref_var(&b, var), word);
+               if (bits == 64) {
+                  nir_deref_instr *d2 = nir_build_deref_array(&b, nir_build_deref_var(&b, var), nir_iadd_imm(&b, word, 1));
+                  if (load) {
+                     got[c] = nir_pack_64_2x32_split(&b, nir_load_deref(&b, d), nir_load_deref(&b, d2));
+                  } else {
+                     nir_def *v = nir_channel(&b, in->src[0].ssa, c);
+                     nir_store_deref(&b, d, nir_unpack_64_2x32_split_x(&b, v), 1);
+                     nir_store_deref(&b, d2, nir_unpack_64_2x32_split_y(&b, v), 1);
+                  }
+               } else if (bits == 32) {
+                  if (load)
+                     got[c] = nir_load_deref(&b, d);
+                  else
+                     nir_store_deref(&b, d, nir_channel(&b, in->src[0].ssa, c), 1);
+               } else {
+                  nir_def *sh = nir_ishl_imm(&b, nir_iand_imm(&b, byte, 3), 3), *w = nir_load_deref(&b, d);
+                  if (load) {
+                     got[c] = nir_u2uN(&b, nir_ushr(&b, w, sh), bits);
+                  } else {
+                     nir_def *m = nir_ishl(&b, nir_imm_int(&b, (1 << bits) - 1), sh);
+                     nir_def *v = nir_ishl(&b, nir_u2u32(&b, nir_channel(&b, in->src[0].ssa, c)), sh);
+                     nir_store_deref(&b, d, nir_ior(&b, nir_iand(&b, w, nir_inot(&b, m)), v), 1);
+                  }
+               }
+            }
+            if (load)
+               nir_def_rewrite_uses(&in->def, nir_vec(&b, got, comps));
+            nir_instr_remove(instr);
+         }
+      }
+   }
+   nir_metadata_preserve(impl, nir_metadata_control_flow);
+   s->scratch_size = 0;
+}
+
+/* the link name of a varying ("user(x)", "generated(...)") as a number: the two stages are made apart and joined by it */
+static uint32_t
+lv_air_name(const char *n)
+{
+   uint32_t h = 2166136261u;
+   for (; n && *n; n++)
+      h = (h ^ (uint8_t)*n) * 16777619u;
+   return h ? h : 1;
+}
+
+static void
+lv_air_sampler(const struct air_sampler_state *a, struct lvmc_emb *e)
+{
+   /* MTLSamplerAddressMode of AIR's clamp_to_zero, clamp_to_edge, repeat, mirrored_repeat, clamp_to_border */
+   static const uint8_t addr[8] = { 4, 0, 2, 3, 5 };
+   /* MTLCompareFunction of AIR's none, less, less_equal, greater, greater_equal, equal, not_equal, always, never */
+   static const uint8_t cmp[16] = { 0, 1, 3, 4, 6, 2, 5, 7, 0 };
+   e->s = addr[a->address[0] & 7];
+   e->t = addr[a->address[1] & 7];
+   e->r = addr[a->address[2] & 7];
+   e->mag = a->mag_filter != AIR_SAMPLER_NEAREST;
+   e->min = a->min_filter != AIR_SAMPLER_NEAREST;
+   e->mip = (uint8_t)a->mip_filter;
+   e->norm = !a->pixel_coord;
+   e->compare = cmp[a->compare_func & 15];
+   e->aniso = (uint8_t)a->max_anisotropy;
+   e->border = (uint8_t)a->border_color;
+   e->lod_min = _mesa_half_to_float(a->lod_min);
+   e->lod_max = _mesa_half_to_float(a->lod_max);
+}
+
+/* the record of what the function binds, from the front end's list and the packed slots; false: more than it can say */
+static bool
+lv_air_record(struct lv_air *a, const struct lv_slotmap *map, struct lvmtl_air_info *out)
+{
+   struct lvmc_rec *r = &out->rec;
+   r->nbuf = a->nbuf;
+   memcpy(r->buf, a->buf, sizeof(r->buf));
+   for (unsigned i = 0; i < a->info->num_resources; i++) {
+      const struct air_resource *s = &a->info->resources[i];
+      const bool image = s->kind == AIR_RESOURCE_IMAGE;
+      if (s->kind != AIR_RESOURCE_TEXTURE && !image && s->kind != AIR_RESOURCE_SAMPLER)
+         continue;
+      const unsigned n = s->kind != AIR_RESOURCE_SAMPLER && s->size > 1 ? s->size : 1;
+      for (unsigned k = 0; k < n && s->index + k < 128; k++) {
+         const unsigned at = s->index + k;
+         const uint8_t to = image ? map->img[at] : s->kind == AIR_RESOURCE_TEXTURE ? map->tex[at] : map->samp[at];
+         if (to == 0xff || s->null_texture)
+            continue;
+         if (s->argbuf_set != ~0u) {
+            lv_air_fail(a, "an argument buffer's texture or sampler, buffer", s->argbuf_set);
+            return false;
+         }
+         if (s->level_of_plus1) {
+            lv_air_fail(a, "an image level picked at run time, texture", s->level_of_plus1 - 1);
+            return false;
+         }
+         if (to >= (image ? 8 : LVMTL_MAX_TEX)) {
+            lv_air_fail(a, image ? "more than 8 images, texture" : "more than 16 textures or samplers, index", at);
+            return false;
+         }
+         if (s->kind == AIR_RESOURCE_SAMPLER) {
+            if (s->inline_sampler && r->nemb == 32) {
+               lv_air_fail(a, "more than 32 samplers of its own:", r->nemb);
+               return false;
+            }
+            r->samp[r->nsamp].metal = s->inline_sampler ? -1 : (int16_t)at;
+            r->samp[r->nsamp].slot = to;
+            if (s->inline_sampler) {
+               r->samp[r->nsamp].emb = r->nemb;
+               lv_air_sampler(&s->sampler, &r->emb[r->nemb++]);
+            }
+            r->nsamp++;
+         } else {
+            r->tex[r->ntex].metal = (int16_t)at;
+            r->tex[r->ntex++].slot = to | (image ? 0x80 : 0);
+         }
+      }
+   }
+   for (unsigned n = 0; n < LVMTL_MAX_COLOR; n++) {
+      if (!(a->fb_used & (1u << n)) || map->tex[a->fb_base + n] == 0xff)
+         continue;
+      if (map->tex[a->fb_base + n] >= LVMTL_MAX_TEX) {
+         lv_air_fail(a, "no texture slot for reading colour attachment", n);
+         return false;
+      }
+      r->tex[r->ntex].metal = (int16_t)-(4000 + (int)n);
+      r->tex[r->ntex++].slot = map->tex[a->fb_base + n];
+   }
+   for (unsigned i = 0; i < a->info->num_varyings; i++) {
+      const unsigned v = a->info->varyings[i].slot - VARYING_SLOT_VAR0;
+      if (v < 32)
+         out->vary[v] = lv_air_name(a->info->varyings[i].name);
+   }
+   return true;
+}
+
+/*
+ * bitcode: one function's module, as it is in the metallib. spec: its constants (LVMetal's ids: 3 + index, vectors'
+ * components 0x40000 + 4 * index + n), for a kernel also its threadgroup size (0-2) and memory lengths (LVMTL_SPEC_TGMEM).
+ * NULL and out->error: this function is not for this path.
+ */
+static nir_shader *
+lv_air_lower(const void *bitcode, size_t size, const struct lvmtl_spec *spec, unsigned nspec,
+             const nir_shader_compiler_options *nir_options, struct lvmtl_air_info *out)
+{
+   memset(out, 0, sizeof(*out));
+   void *mem = ralloc_context(NULL);
+   struct lv_air a = { .fb_base = 120, .null_tex = -1, .spec = spec, .nspec = nspec };
+   memset(a.slot_of, -1, sizeof(a.slot_of));
+
+   struct air_constant_value *fc = NULL;
+   const unsigned nfc = air_module_function_constants(mem, bitcode, size, &fc);
+   for (unsigned i = 0; i < nfc; i++) {
+      for (unsigned k = 0; k < nspec; k++) {
+         if (spec[k].id == 3 + fc[i].index) {
+            fc[i].bits = spec[k].bits;
+            fc[i].supplied = true;
+         } else if (spec[k].id >= 0x40000 && spec[k].id < LVMTL_SPEC_TGMEM && (spec[k].id - 0x40000) / 4 == fc[i].index) {
+            const unsigned c = (spec[k].id - 0x40000) % 4;      /* (32-bit components) */
+            uint64_t *w = c < 2 ? &fc[i].bits : &fc[i].more[0];
+            *w = c & 1 ? (*w & 0xffffffffull) | spec[k].bits << 32 : (*w & ~0xffffffffull) | (uint32_t)spec[k].bits;
+            fc[i].supplied = true;
+         }
+      }
+   }
+   struct air_shader_info info;
+   const char *err = NULL;
+   const struct air_to_nir_options o = { .constants = fc, .num_constants = nfc };
+   nir_shader *s = air_to_nir(mem, bitcode, size, NULL, &o, nir_options, &info, &err);
+   if (!s) {
+      snprintf(out->error, sizeof(out->error), "%s", err ? err : "?");
+      ralloc_free(mem);
+      return NULL;
+   }
+   a.info = &info;
+   const gl_shader_stage stage = s->info.stage;
+   out->rec.stage = stage == MESA_SHADER_VERTEX ? 0 : stage == MESA_SHADER_FRAGMENT ? 1 : 2;
+   snprintf(out->rec.name, sizeof(out->rec.name), "%s", info.entry_point ? info.entry_point : "");
+   if (stage != MESA_SHADER_VERTEX && stage != MESA_SHADER_FRAGMENT && stage != MESA_SHADER_COMPUTE) {
+      lv_air_fail(&a, "a stage a5xx or LVMetal has not got:", stage);
+      goto fail;
+   }
+   for (unsigned i = 0; i < info.num_resources; i++) {
+      if (info.resources[i].null_texture)
+         a.null_tex = (int)info.resources[i].index;
+   }
+   if (info.num_runtime_addresses) {
+      lv_air_fail(&a, "buffers compared as addresses:", info.num_runtime_addresses);
+      goto fail;
+   }
+   if (stage == MESA_SHADER_COMPUTE) {
+      for (unsigned i = 0; i < 3; i++)
+         s->info.workgroup_size[i] = (uint16_t)MAX2(lv_air_spec(&a, i, i < 2 ? 8 : 1), 1);
+      s->info.workgroup_size_variable = false;
+      if (info.has_threadgroup_arg) {
+         uint32_t end = info.threadgroup_arg_base;
+         for (unsigned i = 0; i < MAX2(info.num_threadgroup_args, 1); i++)
+            end += ALIGN_POT((uint32_t)lv_air_spec(&a, LVMTL_SPEC_TGMEM + i, 16), 16);
+         s->info.shared_size = end;
+         out->tgargs = (uint8_t)MAX2(info.num_threadgroup_args, 1);
+      }
+      s->info.shared_memory_explicit_layout = true;      /* (offsets already: load_shared) */
+   }
+   s->info.num_ubos = s->info.num_ssbos = 0;
+   NIR_PASS_V(s, nir_lower_reg_intrinsics_to_ssa);
+   lv_air_scratch(s);
+   NIR_PASS_V(s, nir_split_var_copies);
+   NIR_PASS_V(s, nir_lower_var_copies);
+   NIR_PASS_V(s, nir_lower_vars_to_ssa);
+   bool progress;
+   int rounds = 0;
+   do {                       /* (the function constants' dead branches go first: what they bind is not bound then) */
+      progress = false;
+      NIR_PASS(progress, s, nir_copy_prop);
+      NIR_PASS(progress, s, nir_opt_constant_folding);
+      NIR_PASS(progress, s, nir_opt_dead_cf);
+      NIR_PASS(progress, s, nir_opt_dce);
+   } while (progress && ++rounds < 16);
+   NIR_PASS_V(s, nir_shader_intrinsics_pass, lv_air_intrin, nir_metadata_control_flow, &a);
+   NIR_PASS_V(s, nir_shader_instructions_pass, lv_air_instr, nir_metadata_control_flow, &a);
+   if (a.err[0])
+      goto fail;
+   struct lv_slotmap map;
+   lv_lower_tail(s, stage, &map, true);
+   if (!lv_air_record(&a, &map, out))
+      goto fail;
+   ralloc_steal(NULL, s);
+   ralloc_free(mem);
+   return s;
+
+fail:
+   snprintf(out->error, sizeof(out->error), "%s", a.err);
+   ralloc_free(mem);
+   return NULL;
+}
+
+struct lv_air_link {
+   const uint32_t *vs, *fs;
+};
+
+static bool
+lv_air_link_in(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   const struct lv_air_link *l = data;
+   if (in->intrinsic != nir_intrinsic_load_input && in->intrinsic != nir_intrinsic_load_interpolated_input)
+      return false;
+   nir_io_semantics sem = nir_intrinsic_io_semantics(in);
+   const unsigned v = sem.location - VARYING_SLOT_VAR0;
+   if (sem.location < VARYING_SLOT_VAR0 || v >= 32)
+      return false;
+   for (unsigned i = 0; i < 32 && l->fs[v]; i++) {
+      if (l->vs[i] == l->fs[v]) {
+         sem.location = VARYING_SLOT_VAR0 + i;
+         nir_intrinsic_set_io_semantics(in, sem);
+         return i != v;
+      }
+   }
+   b->cursor = nir_before_instr(&in->instr);       /* (the vertex function does not write it: undefined in Metal) */
+   nir_def_replace(&in->def, nir_imm_zero(b, in->def.num_components, in->def.bit_size));
+   return true;
+}
+
+/* a fragment function's inputs at the slots where the vertex function it is used with writes them, by their link names */
+static void
+lv_air_link_stages(nir_shader *fs, const uint32_t *vs_vary, const uint32_t *fs_vary)
+{
+   const struct lv_air_link l = { vs_vary, fs_vary };
+   NIR_PASS_V(fs, nir_shader_intrinsics_pass, lv_air_link_in, nir_metadata_control_flow, (void *)&l);
+   nir_shader_gather_info(fs, nir_shader_get_entrypoint(fs));
+}

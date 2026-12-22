@@ -1,0 +1,32 @@
+--- a/src/freedreno/ir3/ir3_nir_lower_io_offsets.c
++++ b/src/freedreno/ir3/ir3_nir_lower_io_offsets.c
+@@ -137,17 +137,21 @@
+    if (offset->parent_instr->type == nir_instr_type_alu) {
+       nir_alu_instr *offset_instr = nir_instr_as_alu(offset->parent_instr);
+ 
+-      if (offset_instr->op == nir_op_iadd &&
+-          nir_src_is_const(offset_instr->src[0].src)) {
+-         nir_def *new_shift = ir3_nir_try_propagate_bit_shift(
+-            b, offset_instr->src[1].src.ssa, -shift);
++      /* tulip: the constant of the component used, and only one that survives the shift: a negative one is a
++       * subtraction that borrows from the bits above (found by hakios), and one that is not a whole number of
++       * elements loses its low bits. */
++      const nir_const_value *cv = offset_instr->op == nir_op_iadd ? nir_src_as_const_value(offset_instr->src[0].src) : NULL;
++      const uint32_t c = cv ? cv[offset_instr->src[0].swizzle[0]].u32 : 0;
++      if (cv && (c & BITFIELD_MASK(shift)) == 0 && c < (1u << 31)) {
++         /* tulip: the other operand through its swizzle: an offset from a vector (LVMetal's buffer pointers are pushed
++          * as vec4s) was taken from the vector's first component, whichever it was */
++         nir_def *other = nir_mov_alu(b, offset_instr->src[1], 1);
++         nir_def *new_shift = ir3_nir_try_propagate_bit_shift(b, other, -shift);
+ 
+          if (!new_shift)
+-            new_shift = nir_ushr_imm(b, offset_instr->src[1].src.ssa, shift);
++            new_shift = nir_ushr_imm(b, other, shift);
+ 
+-         return nir_iadd_imm(
+-            b, new_shift,
+-            nir_src_as_const_value(offset_instr->src[0].src)->u32 >> shift);
++         return nir_iadd_imm(b, new_shift, c >> shift);
+       }
+    }
+ 

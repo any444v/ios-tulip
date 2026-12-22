@@ -344,10 +344,10 @@ struct lv_slotmap {
 };
 
 static void
-lv_pack_slots(nir_shader *s, struct lv_slotmap *m)
+lv_pack_slots(nir_shader *s, struct lv_slotmap *m, bool all)
 {
    bool used_t[128] = { 0 }, used_s[128] = { 0 }, used_i[128] = { 0 };
-   bool over = s->info.stage == MESA_SHADER_COMPUTE;
+   bool over = all || s->info.stage == MESA_SHADER_COMPUTE;
    nir_foreach_function_impl (impl, s) {
       nir_foreach_block (block, impl) {
          nir_foreach_instr (instr, block) {
@@ -406,7 +406,8 @@ lv_pack_slots(nir_shader *s, struct lv_slotmap *m)
       }
       nir_metadata_preserve(impl, nir_metadata_control_flow);
    }
-   fprintf(stderr, "lvlower: %u textures, %u samplers, %u images left of the slots (packed)\n", nt, ns, ni);
+   if (!all)
+      fprintf(stderr, "lvlower: %u textures, %u samplers, %u images left of the slots (packed)\n", nt, ns, ni);
 }
 
 static int
@@ -415,44 +416,11 @@ tsize(const struct glsl_type *t, bool bindless)
    return glsl_count_attribute_slots(t, false);
 }
 
-static nir_shader *
-lv_spirv_lower_map(const uint32_t *words, size_t nwords, gl_shader_stage stage, const char *entry,
-                   struct nir_spirv_specialization *spec, unsigned nspec, const nir_shader_compiler_options *nir_options,
-                   struct lv_slotmap *map)
+/* what follows the front end, for SPIR-V (lv_spirv_lower_map) and AIR (lvair.c) alike: a5xx's I/O, memory and images,
+ * the slots packed when there is a map. all: the slots packed whatever their numbers are */
+static void
+lv_lower_tail(nir_shader *s, gl_shader_stage stage, struct lv_slotmap *map, bool all)
 {
-   const struct spirv_to_nir_options so = {
-      .mediump_16bit_alu = true,
-      .ubo_addr_format = nir_address_format_32bit_index_offset,
-      .ssbo_addr_format = nir_address_format_32bit_index_offset,
-      .phys_ssbo_addr_format = nir_address_format_64bit_global,
-      .push_const_addr_format = nir_address_format_logical,
-      .shared_addr_format = nir_address_format_32bit_offset,
-      .global_addr_format = nir_address_format_64bit_global,
-   };
-   nir_shader *s = spirv_to_nir(words, nwords, spec, nspec, stage, entry, &so, nir_options);
-   if (!s)
-      return NULL;
-   s->info.num_ubos = 0;
-   s->info.num_ssbos = 0;
-
-   NIR_PASS_V(s, nir_lower_variable_initializers, nir_var_function_temp);
-   NIR_PASS_V(s, nir_lower_returns);
-   NIR_PASS_V(s, nir_inline_functions);
-   NIR_PASS_V(s, nir_copy_prop);
-   NIR_PASS_V(s, nir_opt_deref);
-   nir_remove_non_entrypoints(s);
-   if (map) {
-      /* the constants first: VideoToolbox's kernel is mostly variants its constants rule out (3.5 MB of SPIR-V) */
-      bool progress;
-      int rounds = 0;
-      do {
-         progress = false;
-         NIR_PASS(progress, s, nir_copy_prop);
-         NIR_PASS(progress, s, nir_opt_constant_folding);
-         NIR_PASS(progress, s, nir_opt_dead_cf);
-         NIR_PASS(progress, s, nir_opt_dce);
-      } while (progress && ++rounds < 16);
-   }
    NIR_PASS_V(s, nir_lower_variable_initializers, ~0);
    NIR_PASS_V(s, nir_split_var_copies);
    NIR_PASS_V(s, nir_split_per_member_structs);
@@ -518,11 +486,52 @@ mem:
          NIR_PASS(progress, s, nir_opt_dead_cf);
          NIR_PASS(progress, s, nir_opt_dce);
       } while (progress && ++rounds < 16);
-      lv_pack_slots(s, map);
+      lv_pack_slots(s, map, all);
    }
    s->info.num_ubos = 16;
    s->info.num_ssbos = LVMTL_SSBO_SLOTS;
    nir_shader_gather_info(s, nir_shader_get_entrypoint(s));
+}
+
+static nir_shader *
+lv_spirv_lower_map(const uint32_t *words, size_t nwords, gl_shader_stage stage, const char *entry,
+                   struct nir_spirv_specialization *spec, unsigned nspec, const nir_shader_compiler_options *nir_options,
+                   struct lv_slotmap *map)
+{
+   const struct spirv_to_nir_options so = {
+      .mediump_16bit_alu = true,
+      .ubo_addr_format = nir_address_format_32bit_index_offset,
+      .ssbo_addr_format = nir_address_format_32bit_index_offset,
+      .phys_ssbo_addr_format = nir_address_format_64bit_global,
+      .push_const_addr_format = nir_address_format_logical,
+      .shared_addr_format = nir_address_format_32bit_offset,
+      .global_addr_format = nir_address_format_64bit_global,
+   };
+   nir_shader *s = spirv_to_nir(words, nwords, spec, nspec, stage, entry, &so, nir_options);
+   if (!s)
+      return NULL;
+   s->info.num_ubos = 0;
+   s->info.num_ssbos = 0;
+
+   NIR_PASS_V(s, nir_lower_variable_initializers, nir_var_function_temp);
+   NIR_PASS_V(s, nir_lower_returns);
+   NIR_PASS_V(s, nir_inline_functions);
+   NIR_PASS_V(s, nir_copy_prop);
+   NIR_PASS_V(s, nir_opt_deref);
+   nir_remove_non_entrypoints(s);
+   if (map) {
+      /* the constants first: VideoToolbox's kernel is mostly variants its constants rule out (3.5 MB of SPIR-V) */
+      bool progress;
+      int rounds = 0;
+      do {
+         progress = false;
+         NIR_PASS(progress, s, nir_copy_prop);
+         NIR_PASS(progress, s, nir_opt_constant_folding);
+         NIR_PASS(progress, s, nir_opt_dead_cf);
+         NIR_PASS(progress, s, nir_opt_dce);
+      } while (progress && ++rounds < 16);
+   }
+   lv_lower_tail(s, stage, map, false);
    return s;
 }
 

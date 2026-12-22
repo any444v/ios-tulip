@@ -33,6 +33,7 @@
 
 #include "lvmtl.h"
 #include "lvlower.c"
+#include "lvair.c"
 
 #define LVMTL_EXPORT __attribute__((visibility("default")))
 
@@ -493,6 +494,49 @@ lvmtl_shader_spirv(int stage, const uint32_t *words, size_t nwords, const char *
                    const struct lvmtl_spec *spec, unsigned nspec)
 {
    return lvmtl_shader_spirv2(stage, words, nwords, entry, spec, nspec, NULL);
+}
+
+/* AIR -> NIR (lvair.c): needs no context and holds no lock */
+LVMTL_EXPORT void *
+lvmtl_air_nir(const void *bitcode, size_t bitcode_size, const struct lvmtl_spec *spec, unsigned nspec,
+              struct lvmtl_air_info *info, size_t *size)
+{
+   *size = 0;
+   const nir_shader_compiler_options *o = screen->get_compiler_options(screen, PIPE_SHADER_IR_NIR, PIPE_SHADER_COMPUTE);
+   nir_shader *nir = lv_air_lower(bitcode, bitcode_size, spec, nspec, o, info);
+   if (!nir)
+      return NULL;
+   struct blob b;
+   blob_init(&b);
+   nir_serialize(&b, nir, true);
+   ralloc_free(nir);
+   void *out = b.out_of_memory ? NULL : malloc(b.size);
+   if (out) {
+      memcpy(out, b.data, b.size);
+      *size = b.size;
+   }
+   blob_finish(&b);
+   return out;
+}
+
+LVMTL_EXPORT void *
+lvmtl_shader_create_fs(const void *data, size_t size, const uint32_t *vs_vary, const uint32_t *fs_vary)
+{
+   const nir_shader_compiler_options *o = screen->get_compiler_options(screen, PIPE_SHADER_IR_NIR, PIPE_SHADER_FRAGMENT);
+   struct blob_reader r;
+   blob_reader_init(&r, data, size);
+   nir_shader *nir = nir_deserialize(NULL, o, &r);
+   if (nir && (r.overrun || nir->info.stage != MESA_SHADER_FRAGMENT)) {
+      ralloc_free(nir);
+      nir = NULL;
+   }
+   if (!nir)
+      return NULL;
+   lv_air_link_stages(nir, vs_vary, fs_vary);
+   LOCK;
+   void *cso = make_cso(1, nir);
+   UNLOCK;
+   return cso;
 }
 
 LVMTL_EXPORT void

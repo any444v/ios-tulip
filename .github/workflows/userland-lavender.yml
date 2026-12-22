@@ -177,6 +177,8 @@ jobs:
           $CC -fobjc-arc -bundle -framework Foundation -framework Metal -framework IOSurface -framework IOKit -o out/LVMetal ../userland/lavender-metal/LVMetal.m ../userland/lavender-metal/LVMetalObjects.m ../userland/lavender-metal/LVMetalGPU.m
           cp ../userland/lavender-metal/Info.plist out/LVMetal.plist
           cp $M/libOSMesa.8.dylib out/
+          # tulip: the shader comparison (tools/metal/ab), run over SSH; not part of the image
+          mkdir -p sym && $CC -o sym/lvab ../tools/metal/ab/lvab.c && codesign -s - -f sym/lvab
           for f in out/*.dylib out/backboardd out/LVMetal; do codesign -s - -f "$f"; done
           ls -la out
           otool -L out/libtopaz-gl.dylib
