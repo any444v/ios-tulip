@@ -71,10 +71,12 @@ and are not part of this build.
 Both macOS builds keep their slow parts in caches; an empty cache only costs time. Homebrew is
 avoided where possible: it has no bottles for the Intel runners any more and builds from source.
 
-- Kernel: host tools (`mig`, `ctf*`), staged headers (rebuilt when a patch touches more than `.c`/`.cpp`
-  files, `iokit/Kernel` or `conf/files`; see `tools/ci/headers-key.sh`) and ccache's objects.
-- Userland: the finished Mesa, and ccache's objects for when a Mesa patch or `lvmtl.c` changes.
-  `-f mesa_lto=thin` makes a quick test build; use the default (`full`) for the phone's image.
+- Kernel, about 5 minutes (10-15 with empty caches): host tools (`mig`, `ctf*`), staged headers (rebuilt when
+  a patch touches more than `.c`/`.cpp` files, `iokit/Kernel` or `conf/files`; see `tools/ci/headers-key.sh`)
+  and ccache's objects.
+- Userland, about 1 minute when only LVMetal, the GL shim or the loader changed: the finished Mesa is kept.
+  When a Mesa patch or `lvmtl.c` changed, use `-f mesa_lto=thin` for a quick test build (2-3 minutes) and
+  the default (`full`, 6-8 minutes, nearly all of it the link on one core) for the phone's image.
 
 ### 2. Prepare the iOS rootfs (once, or after changing `artwork-display-gamut`)
 
