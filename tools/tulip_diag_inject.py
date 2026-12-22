@@ -132,4 +132,9 @@ assert "lv_upscale_on()))) {" in fbsrc and "lv_last_w = scaled" in fbsrc, "2027 
 assert "s->width >= SWEET_SCREEN_W && s->height >= SWEET_SCREEN_H && s->allocSize" in Path("iokit/Kernel/arm/SweetSurface.cpp").read_text(), "2027 canvas frames in the GPU pool missing!"
 assert "lv_cx_idle_set(true);" in Path("iokit/Kernel/arm/TopazRpm.cpp").read_text(), "2027 CX idle missing!"
 assert "lavender_ddr_load(!touch" in Path("iokit/Kernel/arm/LavenderMetrics.cpp").read_text(), "2027 DRAM idle clock missing!"
-print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2027 (dual boot)")
+modem = Path("iokit/Kernel/arm/TopazModem.cpp").read_text()
+assert '#include "TopazSae.h"' in modem and "sae_pwe_hunt" in Path("iokit/Kernel/arm/TopazSae.h").read_text(), "2028 WPA3 missing!"
+assert "w_down_poll();" in modem, "2028 clean network change missing!"
+assert "uim_swap_slots(f + 6, len, false);" in modem, "2028 SIM in slot 2 missing!"
+assert "REDWOOD_STA_WPA3_SAE" in Path("bsd/dev/redwood_apple80211.c").read_text(), "2028 WPA3 for iOS missing!"
+print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2028 (dual boot)")

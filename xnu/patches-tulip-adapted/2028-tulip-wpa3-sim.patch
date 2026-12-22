@@ -1,0 +1,2233 @@
+tulip 2028: Wi-Fi - WPA3 and protected management frames, a clean way from one network to another; the SIM in slot 2
+
+- TopazSae.h: SAE (WPA3-Personal) with group 19, both ways to the password element (hunting and pecking,
+  hash-to-element), SHA-256, HMAC, KDF, AES-CMAC
+- the station: SAE authentication with anti-clogging tokens, AKMs 8 (SAE), 6 (PSK-SHA256) and 2 (PSK) taken from what
+  the access point offers, protected management frames (IGTK/BIP, SA Query, unproven deauthentications ignored), an
+  association that is asked to come back, group keys renewed while joined (before, the access point's request was not
+  answered). iOS is told of WPA3 (capabilities 75 and 52) and then hands the password over instead of the WPA2 key.
+  lv_wlan_sae=0: as before, 2: no hash-to-element
+- leaving: deauthentication, VDEV_STOP, its answer, then the peer; a join waits until that is over. Before, the way
+  down deleted the peer of the network asked for instead of the old one's, and the firmware restarted
+- SIM: the card is asked for until the modem has found it (once at 0.5 s was too early); a card in the second slot
+  with none in the first is shown to iOS as the first (lv_sim_swap=0: as it is)
+- tests on a PC against hostapd: tools/test_sae.sh
+
+diff --git a/bsd/dev/redwood_apple80211.c b/bsd/dev/redwood_apple80211.c
+index ef0ed4f..6cdaad4 100644
+--- a/bsd/dev/redwood_apple80211.c
++++ b/bsd/dev/redwood_apple80211.c
+@@ -166,6 +166,9 @@ struct apple80211_assoc {
+ 	uint8_t rest[0x250 - 0x88];
+ };
+ 
++#define AUTH_WPA2_PSK           0x8
++#define AUTH_SHA256_PSK         0x400
++#define AUTH_WPA3_SAE           0x1000          /* (patch 2028: this and the capabilities 52 and 75 from _performAssociation) */
+ #define CIPHER_PMK              6
+ #define CIPHER_PASSPHRASE       10
+ 
+@@ -205,6 +208,7 @@ static LCK_MTX_DECLARE(apple80211_lock, &apple80211_lock_group);
+ static unsigned result_next;                    /* which of what the last scan heard a SCAN_RESULT request gets next */
+ static char country[3];                         /* what wifid set as the country (mk_wlancc.py) */
+ extern int lv_wlan_joined_ht;                   /* (TopazModem.cpp, mk_wlancc.py) */
++extern int lv_wlan_joined_akm;                  /* 2 WPA2, 6 with SHA-256, 8 WPA3; 0 open (patch 2028) */
+ extern int lv_wlan_joined_40;                   /* 40 MHz, the other half above (1) / below (-1) (mk_wlanht40.py) */
+ static void post(uint32_t code, const void *data, uint32_t length);
+ 
+@@ -389,9 +393,12 @@ get(struct apple80211req *request)
+ 		 * for a WPA2 network ("Unable to join").
+ 		 */
+ 		uint8_t bits[13] = { 0 };
+-		static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
++		/* (patch 2028) then protected management frames and WPA3: without them the password stays in iOS */
++		static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19, 52, 75 };
++		uint32_t sae = 1;
++		(void)PE_parse_boot_argn("lv_wlan_sae", &sae, sizeof(sae));
+ 
+-		for (unsigned i = 0; i < sizeof(has); i++) {
++		for (unsigned i = 0; i < sizeof(has) - (sae != 0 ? 0 : 2); i++) {
+ 			bits[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));
+ 		}
+ 		return give(request, bits, sizeof(bits));
+@@ -597,7 +604,8 @@ get(struct apple80211req *request)
+ 	case 2: {                               /* how it was joined: open system, then WPA2 with a passphrase */
+ 		struct {
+ 			uint32_t version, lower, upper, extended;
+-		} answer = { .version = 1, .lower = 1, .upper = 8 };
++		} answer = { .version = 1, .lower = 1, .upper = lv_wlan_joined_akm == 8 ? AUTH_WPA3_SAE :
++			                 lv_wlan_joined_akm == 6 ? AUTH_SHA256_PSK : AUTH_WPA2_PSK };
+ 
+ 		error = state->phase != REDWOOD_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
+ 		break;
+@@ -698,6 +706,10 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
+ 	memcpy(what->bssid, asked->bssid, sizeof(what->bssid));
+ 	if (asked->key_length == 0) {
+ 		what->security = REDWOOD_STA_OPEN;
++	} else if ((asked->auth_upper & AUTH_WPA3_SAE) && asked->key_cipher == CIPHER_PASSPHRASE && asked->key_length <= 63) {
++		what->security = REDWOOD_STA_WPA3_SAE;
++		what->passphrase_length = (uint8_t)asked->key_length;
++		memcpy(what->passphrase, asked->key, asked->key_length);
+ 	} else if (asked->key_cipher == CIPHER_PASSPHRASE && asked->key_length >= 8 && asked->key_length <= 63) {
+ 		what->security = REDWOOD_STA_WPA2_PSK;
+ 		what->passphrase_length = (uint8_t)asked->key_length;
+diff --git a/bsd/dev/topaz_sta.c b/bsd/dev/topaz_sta.c
+index b9a7a1e..2ee4c14 100644
+--- a/bsd/dev/topaz_sta.c
++++ b/bsd/dev/topaz_sta.c
+@@ -30,7 +30,7 @@ extern bool topaz_wlan_ready(void);
+ extern int topaz_wlan_scan(void);
+ extern bool topaz_wlan_heard(unsigned index, struct topaz_wlan_bss *bss);
+ extern void topaz_wlan_address(uint8_t address[6]);
+-extern int topaz_wlan_join(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, const uint8_t *pass, unsigned pass_len);
++extern int topaz_wlan_join(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, const uint8_t *pass, unsigned pass_len, bool sae);
+ extern int topaz_wlan_join_pmk(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, const uint8_t pmk[32]);
+ extern int topaz_wlan_leave(void);
+ extern bool topaz_wlan_joined(void);
+@@ -109,11 +109,13 @@ sta_join(const struct redwood_sta_join *what)
+ 	for (int i = 0; i < 6; i++) {
+ 		any |= what->bssid[i] != 0;
+ 	}
+-	if (what->security == REDWOOD_STA_WPA2_PSK && what->passphrase_length == 0) {
++	if (what->security == REDWOOD_STA_WPA3_SAE) {   /* (patch 2028) */
++		error = topaz_wlan_join(what->ssid, what->ssid_length, any ? what->bssid : NULL, what->passphrase, what->passphrase_length, true);
++	} else if (what->security == REDWOOD_STA_WPA2_PSK && what->passphrase_length == 0) {
+ 		error = topaz_wlan_join_pmk(what->ssid, what->ssid_length, any ? what->bssid : NULL, what->pmk);
+ 	} else error = topaz_wlan_join(what->ssid, what->ssid_length, any ? what->bssid : NULL,
+ 	    what->security == REDWOOD_STA_WPA2_PSK ? what->passphrase : NULL,
+-	    what->security == REDWOOD_STA_WPA2_PSK ? what->passphrase_length : 0);
++	    what->security == REDWOOD_STA_WPA2_PSK ? what->passphrase_length : 0, false);
+ 	sta_last_error = error;
+ 	bzero(&sta_joined_bss, sizeof(sta_joined_bss));
+ 	if (error == 0) {
+diff --git a/bsd/sys/redwood_sta.h b/bsd/sys/redwood_sta.h
+index c5ed067..2613780 100644
+--- a/bsd/sys/redwood_sta.h
++++ b/bsd/sys/redwood_sta.h
+@@ -42,7 +42,7 @@ struct redwood_sta_scan {
+ 	uint16_t dwell_ms;                      /* on each channel; 0: the radio's own */
+ };
+ 
+-enum { REDWOOD_STA_OPEN, REDWOOD_STA_WPA2_PSK };
++enum { REDWOOD_STA_OPEN, REDWOOD_STA_WPA2_PSK, REDWOOD_STA_WPA3_SAE /* the passphrase itself (patch 2028) */ };
+ 
+ struct redwood_sta_join {
+ 	uint8_t ssid[32], ssid_length;
+diff --git a/iokit/Kernel/arm/TopazModem.cpp b/iokit/Kernel/arm/TopazModem.cpp
+index a710524..89af5be 100644
+--- a/iokit/Kernel/arm/TopazModem.cpp
++++ b/iokit/Kernel/arm/TopazModem.cpp
+@@ -1078,7 +1078,9 @@ nv_mac_rx(const uint8_t *p, uint32_t len)
+ 	nv_mac_done = true;
+ 	return true;
+ }
+-static bool uim_prov_asked;
++static bool uim_prov_asked, uim_prov_done;
++static uint32_t uim_ask_ms, uim_asks, uim_tries;
++static void uim_ask(void);
+ static uint32_t uim_node, uim_port;
+ static uint32_t diag_msgs[3], diag_bytes[3];
+ static bool dms_mode_sent;
+@@ -1154,10 +1156,12 @@ qrtr_rx(const uint8_t *p, uint32_t len)
+ 			uim_prov_asked = true;
+ 			(void)PE_parse_boot_argn("modem_prov", &prov, sizeof(prov));
+ 			if (prov != 0) {
+-				uint8_t get[11] = { 0, 3, 0, 0x2f, 0, 4, 0, 0x10, 1, 0, 0 };
++				/* (patch 2028: this is before the modem has looked for a card: told when it has, and asked again) */
++				uint8_t events[14] = { 0, 2, 0, 0x2e, 0, 7, 0, 0x01, 4, 0, 1, 0, 0, 0 };
+ 				uim_node = c->c;
+ 				uim_port = c->d;
+-				qrtr_send(QRTR_TYPE_DATA, PORT_UIMC, c->c, c->d, get, sizeof(get));
++				qrtr_send(QRTR_TYPE_DATA, PORT_UIMC, c->c, c->d, events, sizeof(events));
++				uim_ask();
+ 			}
+ 		}
+ 		if (c->a == QMI_SVC_WLFW) {
+@@ -1383,6 +1387,7 @@ glink_start(struct smem_part_hdr *part)
+ 
+ static void qmux_pump(void);
+ static void loc_poll(void);
++static void uim_poll(void);
+ 
+ /* one pass, every millisecond from the watch loop */
+ static void
+@@ -1403,6 +1408,7 @@ glink_poll(struct smem_part_hdr *part, unsigned ms)
+ 	if (chan_up()) {
+ 		qmux_pump();
+ 		loc_poll();
++		uim_poll();
+ 	}
+ 	if (chan_up() && !g_intents_sent) {
+ 		advertise_intents(OUR_INTENTS, OUR_INTENT_SIZE);
+@@ -4573,6 +4579,10 @@ aes_unwrap(const uint8_t kek[16], const uint8_t *in, size_t len, uint8_t *out)
+ 	return true;
+ }
+ 
++/* WPA3 (patch 2028): SAE, SHA-256, AES-CMAC */
++#define SAE_RANDOM(buffer, length) read_random(buffer, length)
++#include "TopazSae.h"
++
+ static bool
+ w_crypto_selftest(void)
+ {
+@@ -4585,8 +4595,16 @@ w_crypto_selftest(void)
+ 	bool a = aes_unwrap(kek, ct, 24, out) && memcmp(out, pt, 16) == 0;
+ 	w_pbkdf2_pmk((const uint8_t *)"password", 8, (const uint8_t *)"IEEE", 4, pmk);
+ 	bool b = memcmp(pmk, pmk_ref, 4) == 0;
+-	LOG("wpa: crypto self-test: key unwrap %s, pbkdf2 %s", a ? "ok" : "FAILED", b ? "ok" : "FAILED");
+-	return a && b;
++	/* SAE (patch 2028): the password element of IEEE 802.11-2020 J.10, by hash-to-element */
++	static const uint8_t pwe_ref[4] = { 0xc9, 0x30, 0x49, 0xb9 };
++	static const uint8_t aa[6] = { 0x00, 0x09, 0x5b, 0x66, 0xec, 0x1e }, sa[6] = { 0x00, 0x0b, 0x6b, 0xd9, 0x02, 0x46 };
++	static p256_point elem, pwe;
++	uint8_t x[32], y[32];
++	sae_pt(&elem, (const uint8_t *)"byteme", 6, (const uint8_t *)"mekmitasdigoat", 14, (const uint8_t *)"psk4internet", 12);
++	sae_pwe_hash(&pwe, &elem, aa, sa);
++	bool c = p256_to(x, y, &pwe) && memcmp(x, pwe_ref, 4) == 0;
++	LOG("wpa: crypto self-test: key unwrap %s, pbkdf2 %s, sae %s", a ? "ok" : "FAILED", b ? "ok" : "FAILED", c ? "ok" : "FAILED");
++	return a && b && c;
+ }
+ 
+ /* ---------------- station: HTT data TX, association, WPA2-PSK, Ethernet bridge */
+@@ -4632,7 +4650,14 @@ w_crypto_selftest(void)
+ #define FC_AUTH                 0xB0
+ #define FC_DEAUTH               0xC0
+ 
+-enum sta_state { S_IDLE, S_START, S_AUTH, S_ASSOC, S_4WAY, S_UP };
++/* (patch 2028: the way down is walked step by step too - told the AP, stopping, down) */
++enum sta_state { S_IDLE, S_LEAVING, S_STOPPING, S_DOWN, S_START, S_AUTH, S_ASSOC, S_4WAY, S_UP };
++#define AKM_PSK         2                       /* 00-0F-AC:2, WPA2 with a passphrase */
++#define AKM_PSK_SHA256  6                       /* ... with SHA-256 */
++#define AKM_SAE         8                       /* WPA3 with a password */
++#define PEER_FLAG_PMF   0x08000000
++#define FC_ACTION       0xD0
++#define FC1_PROTECTED   0x40
+ static volatile enum sta_state s_state;
+ static volatile int s_result;                   /* of the last join: 0 joined, else an errno (EAUTH: passphrase) */
+ static volatile bool s_join_asked, s_leave_asked;
+@@ -4644,9 +4669,31 @@ static bool s_rsn, s_start_resp, s_ptk_set;
+ static int32_t s_start_status;
+ static uint8_t s_assoc_req[512];
+ static uint32_t s_assoc_req_len;
+-static uint8_t s_rsn_ie[22];
++static uint8_t s_rsn_ie[40];
++static uint32_t s_rsn_ie_len;                   /* (patch 2028: with the RSN extension element after it, if one is sent) */
+ static uint8_t s_ptk[48], s_anonce[32], s_snonce[32], s_group_cipher;
+ static uint64_t s_replay;
++/* WPA3 and protected management frames (patch 2028) */
++static struct w_sae s_sae;
++static uint8_t s_pass[64], s_pass_len, s_akm, s_group_mgmt;
++static bool s_have_pmk, s_want_sae, s_mfp, s_sae_confirming;
++static uint32_t s_sae_tokens, s_comebacks;
++static uint8_t s_gtk[32], s_gtk_len, s_gtk_idx, s_igtk[16], s_ipn[6];
++static bool s_igtk_set;
++static uint16_t s_igtk_idx, s_saq_id;
++static uint32_t s_saq_tries, s_saq_ms;
++static uint64_t s_mgmt_pn;
++static bool s_stopped, s_td_peer, s_td_up;
++extern "C" { int lv_wlan_joined_akm; }          /* how the network was joined (for Apple80211 AUTH_TYPE) */
++/*
++ * What is asked for waits here until the station is idle: written over the station's own, the address
++ * of the AP asked for took the place of the one still joined, and the way down then deleted a peer the
++ * firmware did not have, which restarted it at every change from one network to another (patch 2028).
++ */
++static struct {
++	uint8_t ssid[32], ssid_len, bssid[6], pmk[32], pass[64], pass_len;
++	bool have_pmk, sae;
++} s_ask;
+ static uint8_t *s_mgmt_va;
+ static uint64_t s_mgmt_pa;
+ 
+@@ -4936,21 +4983,22 @@ w_mgmt_tx(const uint8_t *f, uint32_t len)
+ 	if (s_mgmt_va == NULL) {
+ 		s_mgmt_va = (uint8_t *)pool_alloc(0x1000, &s_mgmt_pa);
+ 	}
+-	if (s_mgmt_va == NULL || len > 0x1000 - 8) {
++	if (s_mgmt_va == NULL || len > 0x400 - 8) {
+ 		return false;
+ 	}
+-	bzero(s_mgmt_va, ((len + 3) & ~3u) + 4);
+-	memcpy(s_mgmt_va, f, len);
++	uint32_t at = (++s_desc % 4) * 0x400;       /* (patch 2028: the one before may still be on its way) */
++	bzero(s_mgmt_va + at, ((len + 3) & ~3u) + 4);
++	memcpy(s_mgmt_va + at, f, len);
+ 	mb();
+ 	p = wmi_put_tlv(m, TAG_MGMT_TX, 28);
+ 	p = w_p32(p, 0);
+-	p = w_p32(p, ++s_desc);
++	p = w_p32(p, s_desc);
+ 	p = w_p32(p, 0);
+-	p = put64(p, s_mgmt_pa);
++	p = put64(p, s_mgmt_pa + at);
+ 	p = w_p32(p, len);
+ 	p = w_p32(p, buf);
+ 	p = wmi_put_tlv(p, TAG_ARRAY_BYTE, buf);
+-	memcpy(p, s_mgmt_va, buf);
++	memcpy(p, s_mgmt_va + at, buf);
+ 	return wmi_send(CMD_MGMT_TX_SEND, m, 4 + 28 + 4 + buf);
+ }
+ 
+@@ -4962,7 +5010,9 @@ w_ap_rates(uint8_t *out)
+ 	for (int k = 0; k < 2; k++) {
+ 		const uint8_t *ie = w_find_ie(s_body, s_body_len, ids[k]);
+ 		for (uint32_t i = 0; ie != NULL && i < ie[1] && n < 16; i++) {
+-			out[n++] = ie[2 + i];
++			if ((ie[2 + i] & 0x7F) <= 108) {        /* (above: not a rate but a demand, as "SAE by hash-to-element only") */
++				out[n++] = ie[2 + i];
++			}
+ 		}
+ 	}
+ 	return n;
+@@ -5003,7 +5053,7 @@ w_peer_assoc(uint32_t caps)
+ 	p = w_p32(p, 0);
+ 	p = w_p32(p, 1);                            /* new assoc */
+ 	p = w_p32(p, s_aid);
+-	p = w_p32(p, PEER_FLAG_AUTH | (s_rsn ? PEER_FLAG_NEED_PTK_4WAY : 0) | flags);
++	p = w_p32(p, PEER_FLAG_AUTH | (s_rsn ? PEER_FLAG_NEED_PTK_4WAY : 0) | (s_mfp ? PEER_FLAG_PMF : 0) | flags);
+ 	p = w_p32(p, caps);
+ 	p = w_p32(p, 1);                            /* listen interval */
+ 	p = w_p32(p, htcaps);
+@@ -5081,10 +5131,58 @@ w_mgmt_hdr(uint8_t *f, uint8_t fc)
+ static bool
+ w_send_auth(void)
+ {
+-	uint8_t f[30], *b = w_mgmt_hdr(f, FC_AUTH);
++	static uint8_t f[30 + 98 + 3 + sizeof(s_sae.token)];
++	uint8_t *b = w_mgmt_hdr(f, FC_AUTH);
++	uint32_t n = 0;
+ 	bzero(b, 6);
+ 	b[2] = 1;                                   /* open system, transaction 1 */
+-	return w_mgmt_tx(f, sizeof(f));
++	if (s_akm == AKM_SAE) {                     /* (patch 2028) */
++		b[0] = 3;
++		if (s_sae_confirming) {
++			b[2] = 2;
++			sae_write_confirm(&s_sae, b + 6);
++			n = 34;
++		} else {
++			b[4] = s_sae.hash_to_element ? 126 : 0;
++			n = sae_write_commit(&s_sae, b + 6);
++		}
++	}
++	return w_mgmt_tx(f, 30 + n);
++}
++
++/* how long an answer to that may take: the access point has as much to reckon as we have, on a smaller processor */
++static uint32_t w_auth_wait(void) { return s_akm == AKM_SAE ? 1000 : 400; }
++
++/* a management frame after the keys are in: with protection, its header and the firmware's check value around it */
++static bool
++w_mgmt_tx_body(uint8_t fc, const uint8_t *body, uint32_t len)
++{
++	uint8_t f[24 + 8 + 16 + 8] = {}, *p = w_mgmt_hdr(f, fc);
++	if (len > 16) {
++		return false;
++	}
++	if (s_mfp) {
++		uint64_t pn = ++s_mgmt_pn;
++		f[1] |= FC1_PROTECTED;
++		p[0] = (uint8_t)pn;
++		p[1] = (uint8_t)(pn >> 8);
++		p[3] = 0x20;                            /* extended IV, key 0 */
++		p[4] = (uint8_t)(pn >> 16);
++		p[5] = (uint8_t)(pn >> 24);
++		p[6] = (uint8_t)(pn >> 32);
++		p[7] = (uint8_t)(pn >> 40);
++		p += 8;
++	}
++	memcpy(p, body, len);
++	return w_mgmt_tx(f, (uint32_t)(p - f) + len + (s_mfp ? 8 : 0));
++}
++
++/* SA Query (802.11 11.13): "is this link still there", asked (0) or answered (1) */
++static bool
++w_sa_query(uint8_t action, uint16_t id)
++{
++	const uint8_t b[4] = { 8, action, (uint8_t)id, (uint8_t)(id >> 8) };
++	return w_mgmt_tx_body(FC_ACTION, b, sizeof(b));
+ }
+ 
+ static void
+@@ -5116,8 +5214,8 @@ w_build_assoc_req(void)
+ 		}
+ 	}
+ 	if (s_rsn) {
+-		memcpy(p, s_rsn_ie, sizeof(s_rsn_ie));
+-		p += sizeof(s_rsn_ie);
++		memcpy(p, s_rsn_ie, s_rsn_ie_len);
++		p += s_rsn_ie_len;
+ 	}
+ 	if (w_ht_check()) {                         /* lavender (mk_wlanht.py) */
+ 		static const uint8_t htcap[28] = {
+@@ -5179,10 +5277,30 @@ w_tx_ether(const uint8_t *e, size_t len, bool clear)
+ /* ---- WPA2 4-way handshake (EAPOL-Key, descriptor version 2: HMAC-SHA1-128 MIC, AES key wrap) */
+ static void w_join_end(int result);
+ 
++/* (patch 2028) the version in the key information, and the MIC that goes with the AKM */
++static uint16_t w_key_version(void) { return s_akm == AKM_SAE ? 0 : s_akm == AKM_PSK_SHA256 ? 3 : 2; }
++
+ static void
+-w_eapol_send(uint16_t info, const uint8_t *nonce, const uint8_t *data, uint16_t dlen)
++w_eapol_mic(const uint8_t *eapol, size_t len, uint8_t mic[16])
+ {
+-	uint8_t e[14 + 4 + 95 + 64] = {}, *k = e + 14 + 4, mic[20];
++	uint8_t h[20];
++	if (s_akm == AKM_PSK) {
++		w_hmac_sha1(s_ptk, 16, eapol, len, NULL, 0, NULL, 0, h);
++		memcpy(mic, h, 16);
++	} else {
++		const struct w_piece v[1] = { { eapol, len } };
++		w_aes_cmac(s_ptk, v, 1, mic);
++	}
++}
++
++static void
++w_eapol_send(uint16_t info, const uint8_t *nonce, const uint8_t *data, uint16_t dlen, bool clear)
++{
++	uint8_t e[14 + 4 + 95 + 64] = {}, *k = e + 14 + 4, mic[16];
++	if (dlen > 64) {
++		return;
++	}
++	info |= w_key_version();
+ 	memcpy(e, s_bssid, 6);
+ 	memcpy(e + 6, our_mac, 6);
+ 	e[12] = 0x88;
+@@ -5208,23 +5326,73 @@ w_eapol_send(uint16_t info, const uint8_t *nonce, const uint8_t *data, uint16_t
+ 	if (dlen) {
+ 		memcpy(k + 95, data, dlen);
+ 	}
+-	w_hmac_sha1(s_ptk, 16, e + 14, 4 + body, NULL, 0, NULL, 0, mic);
++	w_eapol_mic(e + 14, 4 + body, mic);
+ 	memcpy(k + 77, mic, 16);
+-	(void)w_tx_ether(e, 14 + 4 + body, true);
++	(void)w_tx_ether(e, 14 + 4 + body, clear);
+ }
+ 
+ static bool
+ w_eapol_mic_ok(uint8_t *eapol, size_t len)
+ {
+-	uint8_t want[16], got[20];
++	uint8_t want[16], got[16];
+ 	if (len < 4 + 95) {
+ 		return false;
+ 	}
+ 	memcpy(want, eapol + 4 + 77, 16);
+ 	bzero(eapol + 4 + 77, 16);
+-	w_hmac_sha1(s_ptk, 16, eapol, len, NULL, 0, NULL, 0, got);
++	w_eapol_mic(eapol, len, got);
+ 	memcpy(eapol + 4 + 77, want, 16);
+-	return memcmp(want, got, 16) == 0;
++	return w_same(want, got, 16);
++}
++
++/*
++ * The key data of message 3 or of a group message (patch 2028): the group keys go in, unless they are
++ * the ones in use. False: it does not open, or it speaks of another network than the beacon did.
++ */
++static bool
++w_group_keys(const uint8_t *k, uint16_t info, uint16_t dlen, bool message_3)
++{
++	uint8_t plain[384];
++	uint32_t n = (uint32_t)dlen - 8;
++	const uint8_t *rsn = w_find_ie(s_body, s_body_len, 48), *gtk = NULL, *igtk = NULL, *own = NULL;
++	uint8_t gtk_len = 0, gtk_idx = 1;
++	if (!(info & 0x1000) || dlen < 24 || dlen > sizeof(plain) + 8 || !aes_unwrap(s_ptk + 16, k + 95, dlen, plain)) {
++		return false;
++	}
++	for (uint32_t o = 0; o + 2 <= n && o + 2 + plain[o + 1] <= n; o += 2 + plain[o + 1]) {
++		const uint8_t *q = plain + o;
++		if (q[0] == 48 && own == NULL) {
++			own = q;
++		}
++		if (q[0] != 0xDD || q[1] < 6 || q[2] != 0x00 || q[3] != 0x0F || q[4] != 0xAC) {
++			continue;
++		}
++		if (q[5] == 0x01) {
++			gtk_idx = q[6] & 3;
++			gtk_len = (uint8_t)MIN((uint32_t)q[1] - 6, 32u);
++			gtk = q + 8;
++		} else if (q[5] == 0x09 && q[1] >= 4 + 2 + 6 + 16) {
++			igtk = q + 6;
++		}
++	}
++	if (message_3 && (rsn == NULL || own == NULL || own[1] != rsn[1] || memcmp(own, rsn, 2 + (size_t)rsn[1]) != 0)) {
++		LOG("t=%u ms: wpa: message 3 speaks of another protection than the beacon", g_ms);
++		return false;
++	}
++	if (gtk != NULL && gtk_len != 0 && (gtk_len != s_gtk_len || gtk_idx != s_gtk_idx || !w_same(gtk, s_gtk, gtk_len))) {
++		memcpy(s_gtk, gtk, gtk_len);
++		s_gtk_len = gtk_len;
++		s_gtk_idx = gtk_idx;
++		w_install_key(true, gtk_idx, s_group_cipher == 2 ? WMI_CIPHER_TKIP : WMI_CIPHER_CCMP, s_gtk, gtk_len);
++	}
++	if (igtk != NULL && s_mfp && s_group_mgmt == 6 && !(s_igtk_set && w_same(igtk + 8, s_igtk, 16))) {
++		s_igtk_idx = (uint16_t)(igtk[0] | igtk[1] << 8);
++		memcpy(s_ipn, igtk + 2, 6);
++		memcpy(s_igtk, igtk + 8, 16);           /* (group management frames are checked here, not by the firmware) */
++		s_igtk_set = true;
++	}
++	bzero(plain, sizeof(plain));
++	return true;
+ }
+ 
+ static void
+@@ -5232,7 +5400,7 @@ w_eapol_rx(const uint8_t *e, size_t elen)
+ {
+ 	uint8_t frame[512];
+ 	const uint8_t *src = e + 6;
+-	if (s_state != S_4WAY || elen < 14 + 4 + 95 || elen - 14 > sizeof(frame) || memcmp(src, s_bssid, 6) != 0) {
++	if ((s_state != S_4WAY && s_state != S_UP) || elen < 14 + 4 + 95 || elen - 14 > sizeof(frame) || memcmp(src, s_bssid, 6) != 0) {
+ 		return;
+ 	}
+ 	size_t len = elen - 14;
+@@ -5250,11 +5418,30 @@ w_eapol_rx(const uint8_t *e, size_t elen)
+ 		return;
+ 	}
+ 	bool pairwise = info & 0x0008, ack = info & 0x0080, has_mic = info & 0x0100, install = info & 0x0040;
++	if (s_state == S_UP) {
++		/* (patch 2028) the group keys change every now and then; unanswered, the AP shows us the door */
++		if (!ack || !has_mic || replay <= s_replay || !w_eapol_mic_ok(frame, len)) {
++			return;
++		}
++		s_replay = replay;
++		if (pairwise) {
++			if (install) {                      /* message 3 once more: 4 was lost. The keys stay as they are. */
++				w_eapol_send(0x0308, NULL, NULL, 0, true);
++			}
++			return;
++		}
++		bool ok = w_group_keys(k, info, dlen, false);
++		LOG("t=%u ms: wpa: new group keys %s", g_ms, ok ? "in" : "do NOT open");
++		if (ok) {
++			w_eapol_send(0x0300, NULL, NULL, 0, false);
++		}
++		return;
++	}
+ 	if (pairwise && ack && !has_mic) {
+ 		/* message 1: ANonce -> PTK, answer with message 2 */
+ 		if (++s_msg1s > 3) {
+-			LOG("t=%u ms: wpa: the AP keeps sending message 1: wrong passphrase", g_ms);
+-			w_join_end(EAUTH);
++			LOG("t=%u ms: wpa: the AP keeps sending message 1%s", g_ms, s_akm == AKM_SAE ? "" : ": wrong passphrase");
++			w_join_end(s_akm == AKM_SAE ? ETIMEDOUT : EAUTH);
+ 			return;
+ 		}
+ 		s_replay = replay;
+@@ -5267,67 +5454,100 @@ w_eapol_rx(const uint8_t *e, size_t elen)
+ 		memcpy(data + 6, amin ? spa : aa, 6);
+ 		memcpy(data + 12, nmin ? s_anonce : s_snonce, 32);
+ 		memcpy(data + 44, nmin ? s_snonce : s_anonce, 32);
+-		w_prf(s_pmk, 32, "Pairwise key expansion", data, sizeof(data), s_ptk, 48);
+-		w_eapol_send(0x010A, s_snonce, s_rsn_ie, sizeof(s_rsn_ie));
++		if (s_akm == AKM_PSK) {
++			w_prf(s_pmk, 32, "Pairwise key expansion", data, sizeof(data), s_ptk, 48);
++		} else {
++			w_kdf_sha256(s_pmk, 32, "Pairwise key expansion", data, sizeof(data), s_ptk, 48);
++		}
++		w_eapol_send(0x0108, s_snonce, s_rsn_ie, (uint16_t)s_rsn_ie_len, true);
+ 		LOG("t=%u ms: wpa: message 1 -> message 2 sent", g_ms);
+ 		return;
+ 	}
+ 	if (pairwise && ack && has_mic && install) {
+ 		/* message 3: check, unwrap the GTK, answer with message 4, install the keys */
+ 		if (!w_eapol_mic_ok(frame, len)) {
+-			LOG("t=%u ms: wpa: message 3 MIC wrong: wrong passphrase", g_ms);
+-			w_join_end(EAUTH);
++			LOG("t=%u ms: wpa: message 3 MIC wrong%s", g_ms, s_akm == AKM_SAE ? "" : ": wrong passphrase");
++			w_join_end(s_akm == AKM_SAE ? EIO : EAUTH);
+ 			return;
+ 		}
+ 		s_replay = replay;
+-		uint8_t plain[256];
+-		uint8_t gtk[32], gtk_len = 0, gtk_idx = 1;
+-		if ((info & 0x1000) && dlen >= 24 && dlen <= sizeof(plain) + 8 && aes_unwrap(s_ptk + 16, k + 95, dlen, plain)) {
+-			for (uint32_t o = 0; o + 2 <= (uint32_t)dlen - 8 && o + 2 + plain[o + 1] <= (uint32_t)dlen - 8; o += 2 + plain[o + 1]) {
+-				if (plain[o] == 0xDD && plain[o + 1] >= 6 && plain[o + 2] == 0x00 && plain[o + 3] == 0x0F &&
+-				    plain[o + 4] == 0xAC && plain[o + 5] == 0x01) {
+-					gtk_idx = plain[o + 6] & 3;
+-					gtk_len = (uint8_t)MIN((uint32_t)plain[o + 1] - 6, 32u);
+-					memcpy(gtk, plain + o + 8, gtk_len);
+-				}
+-			}
+-		}
+-		w_eapol_send(0x030A, NULL, NULL, 0);
++		w_eapol_send(0x0308, NULL, NULL, 0, true);
+ 		IOSleep(5);                             /* message 4 out in the clear before the keys go in */
+ 		w_install_key(false, 0, WMI_CIPHER_CCMP, s_ptk + 32, 16);
+-		if (gtk_len != 0) {
+-			w_install_key(true, gtk_idx, s_group_cipher == 2 ? WMI_CIPHER_TKIP : WMI_CIPHER_CCMP, gtk, gtk_len);
++		if (!w_group_keys(k, info, dlen, true)) {
++			LOG("t=%u ms: wpa: message 3 does not open", g_ms);
++			w_join_end(EIO);
++			return;
+ 		}
+ 		w_peer_param(PEER_PARAM_AUTHORIZE, 1);
+ 		s_ptk_set = true;
+ 		w_ps_on();                              /* lavender: mk_wlanps.py */
+ 		w_keepalive();                          /* lavender: mk_wlankeep.py */
+-		bzero(gtk, sizeof(gtk));
+-		LOG("t=%u ms: *** WPA2 keys installed (group key %s, idx %u) ***", g_ms, gtk_len ? "yes" : "NO", gtk_idx);
++		LOG("t=%u ms: *** %s keys installed (group key %s, idx %u; management frames %s) ***", g_ms,
++		    s_akm == AKM_SAE ? "WPA3" : "WPA2", s_gtk_len ? "yes" : "NO", s_gtk_idx, !s_mfp ? "not protected" :
++		    s_igtk_set ? "protected" : "protected, those for all without a key");
+ 		w_join_end(0);
+ 		return;
+ 	}
+ }
+ 
+ /* ---- the join, step by step from the modem thread */
++/*
++ * Down again (patch 2028): the AP is told, if we are the ones who go; the firmware stops and says so;
++ * then the peer goes and the interface is down. lavender (mk_wlanteardown.py): stop first; VDEV_DOWN
++ * first restarted the firmware. A join waits until all of it is over.
++ */
++static void
++w_teardown(bool say)
++{
++	if (s_state < S_START) {
++		return;                                 /* down, or on the way */
++	}
++	bool was_up = s_state == S_UP;
++	s_td_peer = s_state >= S_AUTH;
++	s_td_up = s_state >= S_4WAY;
++	s_state = S_LEAVING;
++	s_deadline = g_ms;
++	if (was_up && say) {
++		const uint8_t reason[2] = { 3, 0 };     /* leaving */
++		(void)w_mgmt_tx_body(FC_DEAUTH, reason, sizeof(reason));
++		s_deadline = g_ms + 40;
++	}
++	s_ptk_set = false;
++	s_saq_tries = 0;
++	s_igtk_set = false;
++	s_gtk_len = 0;
++	bzero(s_gtk, sizeof(s_gtk));
++	bzero(s_igtk, sizeof(s_igtk));
++	bzero(s_ptk, sizeof(s_ptk));
++	if (was_up) {
++		w_link(false);
++	}
++}
++
+ static void
+-w_teardown(void)
++w_down_poll(void)
+ {
+-	if (s_state >= S_START) {
+-		/* lavender (mk_wlanteardown.py): stop first; VDEV_DOWN first restarted the firmware */
++	if (s_state == S_LEAVING && g_ms >= s_deadline) {
++		s_stopped = false;
+ 		w_vdev_simple(CMD_VDEV_STOP, TAG_VDEV_STOP);
+-		if (s_state >= S_AUTH) {
++		s_state = S_STOPPING;
++		s_deadline = g_ms + 500;
++	} else if (s_state == S_STOPPING && (s_stopped || g_ms >= s_deadline)) {
++		if (!s_stopped) {
++			LOG("t=%u ms: join: the firmware does not say that it stopped", g_ms);
++		}
++		if (s_td_peer) {
+ 			w_peer(CMD_PEER_DELETE, TAG_PEER_DELETE, false);
+ 		}
+-		if (s_state >= S_4WAY) {
++		if (s_td_up) {
+ 			w_vdev_simple(CMD_VDEV_DOWN, TAG_VDEV_DOWN);
+ 		}
++		s_state = S_DOWN;
++		s_deadline = g_ms + 30;
++	} else if (s_state == S_DOWN && g_ms >= s_deadline) {
++		s_state = S_IDLE;
+ 	}
+-	if (s_state == S_UP) {
+-		w_link(false);
+-	}
+-	s_state = S_IDLE;
+-	s_ptk_set = false;
+ }
+ 
+ static void
+@@ -5335,17 +5555,104 @@ w_join_end(int result)
+ {
+ 	if (result != 0) {
+ 		LOG("t=%u ms: join: failed (%d) in state %u", g_ms, result, s_state);
+-		w_teardown();
++		w_teardown(false);
+ 	} else {
+ 		s_state = S_UP;
++		lv_wlan_joined_akm = s_rsn ? s_akm : 0;
+ 		LOG("t=%u ms: *** joined %.*s ***", g_ms, (int)s_ssid_len, s_ssid);
+ 		w_link(true);
+ 	}
+ 	bzero(s_pmk, sizeof(s_pmk));
++	bzero(s_pass, sizeof(s_pass));
++	bzero(&s_sae, sizeof(s_sae));
+ 	s_result = result;
+ 	s_join_done++;
+ }
+ 
++/* what an access point's RSN element offers (patch 2028) */
++struct w_rsn { uint8_t group, group_mgmt; uint32_t akms; uint16_t caps; };
++
++static bool
++w_rsn_read(const uint8_t *ie, struct w_rsn *r)
++{
++	static const uint8_t oui[3] = { 0x00, 0x0F, 0xAC };
++	const uint8_t *p = ie + 2, *end = p + ie[1];
++	bzero(r, sizeof(*r));
++	r->group = 4;
++	r->group_mgmt = 6;
++	if (end - p < 6) {
++		return false;
++	}
++	r->group = p[5];
++	p += 6;
++	for (int list = 0; list < 2; list++) {      /* the pairwise ciphers, then the AKMs */
++		if (end - p < 2) {
++			return list == 1;
++		}
++		uint32_t n = (uint32_t)(p[0] | p[1] << 8);
++		p += 2;
++		for (; n > 0 && end - p >= 4; n--, p += 4) {
++			if (list == 1 && memcmp(p, oui, 3) == 0 && p[3] < 32) {
++				r->akms |= 1u << p[3];
++			}
++		}
++		if (n != 0) {
++			return false;
++		}
++	}
++	if (end - p >= 2) {
++		r->caps = (uint16_t)(p[0] | p[1] << 8);
++		p += 2;
++	}
++	if (end - p >= 2) {
++		p += 2 + 16 * (p[0] | p[1] << 8);       /* the PMKIDs */
++		if (end - p >= 4 && memcmp(p, oui, 3) == 0) {
++			r->group_mgmt = p[3];
++		}
++	}
++	return true;
++}
++
++/* ours: one cipher, one AKM, what we make of protected management frames; then the extension element */
++static void
++w_rsn_build(uint16_t caps, bool extension)
++{
++	static const uint8_t oui[3] = { 0x00, 0x0F, 0xAC };
++	uint8_t *q = s_rsn_ie;
++	*q++ = 48;
++	*q++ = (caps & 0x80) ? 26 : 20;
++	*q++ = 1; *q++ = 0;
++	memcpy(q, oui, 3); q[3] = s_group_cipher; q += 4;
++	*q++ = 1; *q++ = 0;
++	memcpy(q, oui, 3); q[3] = 4; q += 4;        /* pairwise CCMP */
++	*q++ = 1; *q++ = 0;
++	memcpy(q, oui, 3); q[3] = s_akm; q += 4;
++	*q++ = (uint8_t)caps; *q++ = (uint8_t)(caps >> 8);
++	if (caps & 0x80) {
++		*q++ = 0; *q++ = 0;                     /* no PMKID */
++		memcpy(q, oui, 3); q[3] = s_group_mgmt; q += 4;
++	}
++	if (extension) {
++		*q++ = 244; *q++ = 1; *q++ = 0x20;      /* RSNXE: SAE by hash-to-element */
++	}
++	s_rsn_ie_len = (uint32_t)(q - s_rsn_ie);
++}
++
++static bool
++w_sae_begin(void)
++{
++	static p256_point pt;
++	bool ok = true;
++	if (s_sae.hash_to_element) {
++		sae_pt(&pt, s_ssid, s_ssid_len, s_pass, s_pass_len, NULL, 0);
++		sae_pwe_hash(&s_sae.pwe, &pt, our_mac, s_bssid);
++		bzero(&pt, sizeof(pt));
++	} else {
++		ok = sae_pwe_hunt(&s_sae.pwe, s_pass, s_pass_len, our_mac, s_bssid);
++	}
++	return ok && sae_commit(&s_sae);
++}
++
+ static void
+ w_join_begin(void)
+ {
+@@ -5377,16 +5684,44 @@ w_join_begin(void)
+ 	s_freq = bss[best].freq;
+ 	s_body_len = bss[best].ie_len;
+ 	memcpy(s_body, bss[best].ie, s_body_len);
+-	const uint8_t *rsn = w_find_ie(s_body, s_body_len, 48);
++	/* which way in (patch 2028): SAE when that is asked for, else the passphrase's key, else SAE if there is only that */
++	const uint8_t *rsn = w_find_ie(s_body, s_body_len, 48), *rsnx = w_find_ie(s_body, s_body_len, 244);
++	struct w_rsn r = {};
++	static uint32_t sae_mode = ~0u;             /* lv_wlan_sae=0: WPA2 only, 2: no hash-to-element */
++	if (sae_mode == ~0u) {
++		sae_mode = 1;
++		(void)PE_parse_boot_argn("lv_wlan_sae", &sae_mode, sizeof(sae_mode));
++	}
+ 	s_rsn = rsn != NULL;
+-	s_group_cipher = (rsn != NULL && rsn[1] >= 8) ? rsn[2 + 2 + 3] : 4;
+-	static const uint8_t hdr[4] = { 48, 20, 1, 0 };
+-	memcpy(s_rsn_ie, hdr, 4);
+-	uint8_t *q = s_rsn_ie + 4;
+-	*q++ = 0x00; *q++ = 0x0F; *q++ = 0xAC; *q++ = s_group_cipher;
+-	*q++ = 1; *q++ = 0; *q++ = 0x00; *q++ = 0x0F; *q++ = 0xAC; *q++ = 4;   /* pairwise CCMP */
+-	*q++ = 1; *q++ = 0; *q++ = 0x00; *q++ = 0x0F; *q++ = 0xAC; *q++ = 2;   /* AKM PSK */
+-	*q++ = 0; *q++ = 0;
++	s_akm = 0;
++	s_mfp = s_sae_confirming = s_igtk_set = false;
++	s_sae_tokens = s_comebacks = s_saq_tries = 0;
++	s_gtk_len = 0;
++	s_replay = s_mgmt_pn = 0;
++	bzero(&s_sae, sizeof(s_sae));
++	if (s_rsn) {
++		bool sae = w_rsn_read(rsn, &r) && (r.akms & (1u << AKM_SAE)) && s_pass_len != 0 && sae_mode != 0;
++		if (sae && s_want_sae) {
++			s_akm = AKM_SAE;
++		} else if (s_have_pmk && !s_want_sae && (r.akms & (1u << AKM_PSK))) {
++			s_akm = AKM_PSK;
++		} else if (s_have_pmk && !s_want_sae && (r.akms & (1u << AKM_PSK_SHA256))) {
++			s_akm = AKM_PSK_SHA256;
++		} else if (sae) {
++			s_akm = AKM_SAE;
++		}
++		if (s_akm == 0) {
++			LOG("t=%u ms: join: no way in: the AP offers AKMs %#x, we have %s%s%s", g_ms, r.akms, s_pass_len != 0 ? "a password" :
++			    "no password", s_have_pmk ? ", a WPA2 key" : "", s_want_sae ? "; WPA3 is asked for" : "");
++			w_join_end(ECONNREFUSED);
++			return;
++		}
++		s_group_cipher = r.group;
++		s_group_mgmt = r.group_mgmt;
++		s_mfp = (r.caps & 0x80) && (s_akm != AKM_PSK || (r.caps & 0x40));
++		s_sae.hash_to_element = s_akm == AKM_SAE && sae_mode != 2 && rsnx != NULL && rsnx[1] >= 1 && (rsnx[2] & 0x20);
++		w_rsn_build((s_mfp || s_akm == AKM_SAE ? 0x80 : 0) | (s_mfp && (r.caps & 0x40) ? 0x40 : 0), s_sae.hash_to_element);
++	}
+ 	uint32_t bcn = bss[best].bintval ? bss[best].bintval : 100, dtim = 1;
+ 	const uint8_t *tim = w_find_ie(s_body, s_body_len, 5);
+ 	if (tim != NULL && tim[1] >= 2 && tim[3] != 0) {
+@@ -5395,7 +5730,10 @@ w_join_begin(void)
+ 	s_msg1s = 0;
+ 	s_start_resp = false;
+ 	LOG("t=%u ms: join: %.*s %02x:%02x:%02x:**:**:** %u MHz %s", g_ms, (int)s_ssid_len, s_ssid, s_bssid[0], s_bssid[1],
+-	    s_bssid[2], s_freq, s_rsn ? "WPA2" : "open");
++	    s_bssid[2], s_freq, !s_rsn ? "open" : s_akm != AKM_SAE ? "WPA2" : s_sae.hash_to_element ? "WPA3 (hash to element)" : "WPA3");
++	if (s_rsn) {
++		LOG("join: the AP offers AKMs %#x, capabilities %#x; management frames %s", r.akms, r.caps, s_mfp ? "protected" : "not protected");
++	}
+ 	w_ps_off();
+ 	if (!w_vdev_start(s_freq, bcn, dtim)) {
+ 		w_join_end(EIO);
+@@ -5439,30 +5777,162 @@ w_deauth_test(const uint8_t *f, uint32_t len)
+ 	}
+ }
+ 
++/* ---- WPA3 (patch 2028) */
++static void
++w_associate(void)
++{
++	s_state = S_ASSOC;
++	s_tries = 1;
++	w_build_assoc_req();
++	w_mgmt_tx(s_assoc_req, s_assoc_req_len);
++	s_deadline = g_ms + 400;
++}
++
++static void
++w_sae_rx(const uint8_t *b, uint32_t len)
++{
++	uint16_t algorithm = (uint16_t)(b[0] | b[1] << 8), step = (uint16_t)(b[2] | b[3] << 8), status = (uint16_t)(b[4] | b[5] << 8);
++	b += 6;
++	len -= 6;
++	if (algorithm != 3) {
++		return;
++	}
++	if (step == 1 && !s_sae_confirming) {
++		if (status == 76) {                     /* the AP is busy: the same again with what it gives us */
++			if (s_sae_tokens++ < 3 && sae_take_token(&s_sae, b, len)) {
++				LOG("t=%u ms: sae: the AP wants a token back", g_ms);
++				w_send_auth();
++				s_deadline = g_ms + w_auth_wait();
++				return;
++			}
++		} else if (status == (s_sae.hash_to_element ? 126 : 0)) {
++			if (!sae_read_commit(&s_sae, b, len)) {
++				LOG("t=%u ms: sae: a commit of %u bytes that makes no sense", g_ms, len);
++				return;                         /* (anybody can send one: the deadline decides) */
++			}
++			s_sae_confirming = true;
++			s_tries = 1;
++			w_send_auth();
++			s_deadline = g_ms + w_auth_wait();
++			LOG("t=%u ms: sae: commit in, confirm sent", g_ms);
++			return;
++		}
++		LOG("t=%u ms: sae: the AP refuses the commit, status %u", g_ms, status);
++		w_join_end(ECONNREFUSED);
++	} else if (step == 2 && s_sae_confirming) {
++		if (status != 0 || !sae_check_confirm(&s_sae, b, len)) {
++			LOG("t=%u ms: sae: confirm status %u: wrong password", g_ms, status);
++			w_join_end(EAUTH);
++			return;
++		}
++		LOG("t=%u ms: sae: the AP knows the password too", g_ms);
++		memcpy(s_pmk, s_sae.pmk, 32);
++		w_associate();
++	}
++}
++
++/* a management frame to all, by its check value (BIP, AES-128-CMAC) */
++static bool
++w_bip_ok(const uint8_t *f, uint32_t len)
++{
++	const uint8_t *mm = f + len - 18;
++	uint8_t aad[20], tail[18], mic[16];
++	if (!s_igtk_set || len < 24 + 18 || mm[0] != 76 || mm[1] != 16 || (uint16_t)(mm[2] | mm[3] << 8) != s_igtk_idx) {
++		return false;
++	}
++	aad[0] = f[0];
++	aad[1] = f[1] & 0xC7;
++	memcpy(aad + 2, f + 4, 18);
++	memcpy(tail, mm, 18);
++	bzero(tail + 10, 8);
++	const struct w_piece v[3] = { { aad, 20 }, { f + 24, len - 24 - 18 }, { tail, 18 } };
++	w_aes_cmac(s_igtk, v, 3, mic);
++	if (!w_same(mic, mm + 10, 8)) {
++		return false;
++	}
++	for (int i = 5; i >= 0; i--) {              /* newer than the last one */
++		if (mm[4 + i] != s_ipn[i]) {
++			if (mm[4 + i] < s_ipn[i]) {
++				return false;
++			}
++			memcpy(s_ipn, mm + 4, 6);
++			return true;
++		}
++	}
++	return false;
++}
++
++/* joined with protected management frames: is this one the AP's? The body begins at *body. */
++static bool
++w_mgmt_protected(const uint8_t *f, uint32_t len, const uint8_t **body)
++{
++	*body = f + 24;
++	if (f[4] & 1) {
++		return w_bip_ok(f, len);
++	}
++	if (!(f[1] & FC1_PROTECTED)) {
++		return false;
++	}
++	if (len >= 24 + 8 + 2 && (f[27] & 0x20) && f[26] == 0) {
++		*body += 8;                             /* (the firmware opened it and leaves the header in) */
++	}
++	return true;
++}
++
++static void
++w_action_rx(const uint8_t *f, uint32_t len)
++{
++	const uint8_t *b;
++	if (s_state != S_UP || !s_mfp || !w_mgmt_protected(f, len, &b) || b + 4 > f + len || b[0] != 8) {
++		return;
++	}
++	uint16_t id = (uint16_t)(b[2] | b[3] << 8);
++	if (b[1] == 0) {
++		LOG("t=%u ms: join: the AP asks whether we are still there: %s", g_ms, w_sa_query(1, id) ? "yes" : "NOT answered");
++	} else if (b[1] == 1 && s_saq_tries != 0 && id == s_saq_id) {
++		LOG("t=%u ms: join: the AP still knows us", g_ms);
++		s_saq_tries = 0;
++	}
++}
++
+ static void
+ w_assoc_mgmt_rx(const uint8_t *f, uint32_t len)
+ {
+-	if (len < 26 || s_state == S_IDLE || memcmp(f + 10, s_bssid, 6) != 0) {
++	if (len < 26 || s_state < S_START || memcmp(f + 10, s_bssid, 6) != 0) {
+ 		return;
+ 	}
+ 	uint8_t fc = f[0];
+ 	uint16_t v = (uint16_t)(f[24] | f[25] << 8);
+-	if (fc == FC_AUTH && s_state == S_AUTH && len >= 30 && f[26] == 2) {
++	if (fc == FC_ACTION) {
++		w_action_rx(f, len);
++		return;
++	}
++	if (fc == FC_AUTH && s_state == S_AUTH && s_akm == AKM_SAE) {
++		if (len >= 30) {
++			w_sae_rx(f + 24, len - 24);
++		}
++	} else if (fc == FC_AUTH && s_state == S_AUTH && len >= 30 && f[26] == 2) {
+ 		v = (uint16_t)(f[28] | f[29] << 8);
+ 		LOG("t=%u ms: join: auth reply status %u", g_ms, v);
+ 		if (v != 0) {
+ 			w_join_end(ECONNREFUSED);
+ 			return;
+ 		}
+-		s_state = S_ASSOC;
+-		s_tries = 1;
+-		w_build_assoc_req();
+-		w_mgmt_tx(s_assoc_req, s_assoc_req_len);
+-		s_deadline = g_ms + 400;
++		w_associate();
+ 	} else if (fc == FC_ASSOC_RESP && s_state == S_ASSOC && len >= 30) {
+ 		v = (uint16_t)(f[26] | f[27] << 8);
+ 		s_aid = (uint32_t)(f[28] | f[29] << 8) & 0x3FFF;
+ 		LOG("t=%u ms: join: assoc reply status %u aid %u", g_ms, v, s_aid);
++		if (v == 30 && s_comebacks < 3) {
++			/* (patch 2028) the AP still has us joined, from before a restart: it asks that one first, and we come back */
++			const uint8_t *tie = w_find_ie(f + 30, len - 30, 56);
++			uint32_t tu = tie != NULL && tie[1] >= 5 && tie[2] == 3 ? (uint32_t)(tie[3] | tie[4] << 8 | tie[5] << 16) : 1000;
++			s_comebacks++;
++			s_tries = 0;
++			s_deadline = g_ms + MIN(tu, 4000u) * 1024 / 1000 + 20;
++			LOG("t=%u ms: join: asked to come back in %u TU", g_ms, tu);
++			return;
++		}
+ 		if (v != 0) {
+ 			w_join_end(ECONNREFUSED);
+ 			return;
+@@ -5485,11 +5955,24 @@ w_assoc_mgmt_rx(const uint8_t *f, uint32_t len)
+ 			LOG("t=%u ms: join: associated, waiting for the 4-way handshake", g_ms);
+ 		}
+ 	} else if (fc == FC_DEAUTH || fc == FC_DISASSOC) {
++		if (s_state == S_UP && s_mfp) {         /* (patch 2028) anybody can say so: only the AP can prove it */
++			const uint8_t *b;
++			if (!w_mgmt_protected(f, len, &b)) {
++				LOG("t=%u ms: join: an unproven end of the link, reason %u: %s", g_ms, v, v == 6 || v == 7 ? "the AP is asked" : "not believed");
++				if ((v == 6 || v == 7) && s_saq_tries == 0) {
++					read_random(&s_saq_id, sizeof(s_saq_id));
++					s_saq_tries = 1;
++					s_saq_ms = g_ms;
++				}
++				return;
++			}
++			v = (uint16_t)(b[0] | b[1] << 8);
++		}
+ 		LOG("t=%u ms: join: the AP ended the link, reason %u (state %u)", g_ms, v, s_state);
+ 		if (s_state == S_UP) {
+-			w_teardown();
++			w_teardown(false);
+ 		} else {
+-			w_join_end(s_state == S_4WAY ? EAUTH : ECONNREFUSED);
++			w_join_end(s_state == S_4WAY && s_akm != AKM_SAE ? EAUTH : ECONNREFUSED);
+ 		}
+ 	}
+ }
+@@ -5509,9 +5992,11 @@ w_join_event(uint32_t id, const uint8_t *t, uint32_t len)
+ 	if (id == 0x5001 && l >= 16) {             /* VDEV_START_RESP {vdev, req, type, status} */
+ 		s_start_status = (int32_t)v[3];
+ 		s_start_resp = true;
++	} else if (id == 0x5002) {                  /* VDEV_STOPPED (patch 2028) */
++		s_stopped = true;
+ 	} else if (id == 0x6001 && s_state == S_UP) {   /* PEER_STA_KICKOUT */
+ 		LOG("t=%u ms: join: peer kickout", g_ms);
+-		w_teardown();
++		w_teardown(false);
+ 	}
+ }
+ 
+@@ -5521,14 +6006,37 @@ w_join_poll(void)
+ {
+ 	if (s_leave_asked) {
+ 		s_leave_asked = false;
+-		w_teardown();
++		w_teardown(true);
+ 	}
++	w_down_poll();
+ 	if (s_join_asked && !scanning) {
++		w_teardown(true);
++		if (s_state != S_IDLE) {
++			return;                             /* (patch 2028) not before the old network is left */
++		}
++		memcpy(s_ssid, s_ask.ssid, sizeof(s_ssid));
++		s_ssid_len = s_ask.ssid_len;
++		memcpy(s_bssid, s_ask.bssid, 6);
++		memcpy(s_pmk, s_ask.pmk, 32);
++		memcpy(s_pass, s_ask.pass, sizeof(s_pass));
++		s_pass_len = s_ask.pass_len;
++		s_have_pmk = s_ask.have_pmk;
++		s_want_sae = s_ask.sae;
++		bzero(&s_ask, sizeof(s_ask));
+ 		s_join_asked = false;
+-		w_teardown();
+ 		w_join_begin();
+ 		return;
+ 	}
++	if (s_state == S_UP && s_saq_tries != 0 && g_ms >= s_saq_ms) {
++		if (s_saq_tries > 4) {
++			LOG("t=%u ms: join: the AP no longer knows us", g_ms);
++			w_teardown(false);
++		} else {
++			s_saq_tries++;
++			s_saq_ms = g_ms + 250;
++			(void)w_sa_query(0, s_saq_id);
++		}
++	}
+ 	if (s_state == S_START) {
+ 		if (s_start_resp) {
+ 			if (s_start_status != 0) {
+@@ -5538,8 +6046,13 @@ w_join_poll(void)
+ 			s_state = S_AUTH;
+ 			s_tries = 1;
+ 			w_peer(CMD_PEER_CREATE, TAG_PEER_CREATE, true);
++			if (s_akm == AKM_SAE && !w_sae_begin()) {
++				LOG("t=%u ms: sae: no password element", g_ms);
++				w_join_end(EIO);
++				return;
++			}
+ 			w_send_auth();
+-			s_deadline = g_ms + 400;
++			s_deadline = g_ms + w_auth_wait();
+ 		} else if (g_ms > s_deadline) {
+ 			w_join_end(ETIMEDOUT);
+ 		}
+@@ -5548,16 +6061,17 @@ w_join_poll(void)
+ 			w_join_end(ETIMEDOUT);
+ 		} else {
+ 			s_tries++;
++			s_deadline = g_ms + 400;
+ 			if (s_state == S_AUTH) {
+ 				w_send_auth();
++				s_deadline = g_ms + w_auth_wait();
+ 			} else {
+ 				w_mgmt_tx(s_assoc_req, s_assoc_req_len);
+ 			}
+-			s_deadline = g_ms + 400;
+ 		}
+ 	} else if (s_state == S_4WAY && g_ms > s_deadline) {
+ 		LOG("t=%u ms: join: no 4-way handshake (%u message 1s)", g_ms, s_msg1s);
+-		w_join_end(s_msg1s != 0 ? EAUTH : ETIMEDOUT);
++		w_join_end(s_msg1s != 0 && s_akm != AKM_SAE ? EAUTH : ETIMEDOUT);
+ 	}
+ }
+ 
+@@ -5599,18 +6113,19 @@ w_rx_native(const uint8_t *f, uint32_t len)
+ 
+ /* ---- the C API */
+ extern "C" {
+-int topaz_wlan_join(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, const uint8_t *pass, unsigned pass_len);
++int topaz_wlan_join(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, const uint8_t *pass, unsigned pass_len, bool sae);
+ int topaz_wlan_join_pmk(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, const uint8_t pmk[32]);
+ int topaz_wlan_leave(void);
+ bool topaz_wlan_joined(void);
+ bool topaz_wlan_transmit(const uint8_t *frame, size_t length);
+ }
+ 
+-static int w_join_with(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, const uint8_t *pmk);
++static int w_join_with(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, const uint8_t *pmk, const uint8_t *pass,
++    unsigned pass_len, bool sae);
+ 
+-/* Blocks until joined or failed (EAUTH: wrong passphrase; ENOENT: not heard; ETIMEDOUT). */
++/* Blocks until joined or failed (EAUTH: wrong passphrase; ENOENT: not heard; ETIMEDOUT). sae: WPA3 or nothing (patch 2028). */
+ int
+-topaz_wlan_join(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, const uint8_t *pass, unsigned pass_len)
++topaz_wlan_join(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, const uint8_t *pass, unsigned pass_len, bool sae)
+ {
+ 	static bool tested, crypto_ok;
+ 	if (!api_ready || ssid_len == 0 || ssid_len > 32) {
+@@ -5620,14 +6135,14 @@ topaz_wlan_join(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, co
+ 		tested = true;
+ 		crypto_ok = w_crypto_selftest();
+ 	}
+-	if (pass_len != 0 && (!crypto_ok || pass_len < 8 || pass_len > 63)) {
++	if (pass_len != 0 && (!crypto_ok || (pass_len < 8 && !sae) || pass_len > 63)) {
+ 		return crypto_ok ? EINVAL : EIO;
+ 	}
+ 	uint8_t pmk[32] = {};
+-	if (pass_len != 0) {
++	if (pass_len != 0 && !sae) {
+ 		w_pbkdf2_pmk(pass, pass_len, ssid, ssid_len, pmk);
+ 	}
+-	int r = w_join_with(ssid, ssid_len, bssid, pass_len != 0 ? pmk : NULL);
++	int r = w_join_with(ssid, ssid_len, bssid, pass_len != 0 && !sae ? pmk : NULL, pass, pass_len, sae);
+ 	bzero(pmk, sizeof(pmk));
+ 	return r;
+ }
+@@ -5639,27 +6154,35 @@ topaz_wlan_join_pmk(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid
+ 	if (!api_ready || ssid_len == 0 || ssid_len > 32) {
+ 		return api_ready ? EINVAL : ENXIO;
+ 	}
+-	return w_join_with(ssid, ssid_len, bssid, pmk);
++	return w_join_with(ssid, ssid_len, bssid, pmk, NULL, 0, false);
+ }
+ 
+ static int
+-w_join_with(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, const uint8_t *pmk)
++w_join_with(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, const uint8_t *pmk, const uint8_t *pass,
++    unsigned pass_len, bool sae)
+ {
+-	while (s_state != S_IDLE && s_state != S_UP && s_join_asked) {
++	for (int i = 0; i < 600 && s_join_asked; i++) {         /* 30 s: the one before is not taken yet */
+ 		IOSleep(50);
+ 	}
+-	memcpy(s_ssid, ssid, ssid_len);
+-	s_ssid_len = (uint8_t)ssid_len;
++	if (s_join_asked) {
++		return EBUSY;
++	}
++	bzero(&s_ask, sizeof(s_ask));
++	memcpy(s_ask.ssid, ssid, ssid_len);
++	s_ask.ssid_len = (uint8_t)ssid_len;
+ 	if (bssid != NULL) {
+-		memcpy(s_bssid, bssid, 6);
+-	} else {
+-		bzero(s_bssid, 6);
++		memcpy(s_ask.bssid, bssid, 6);
+ 	}
+ 	if (pmk != NULL) {
+-		memcpy(s_pmk, pmk, 32);
+-	} else {
+-		bzero(s_pmk, 32);
++		memcpy(s_ask.pmk, pmk, 32);
++		s_ask.have_pmk = true;
++	}
++	if (pass_len != 0 && pass_len < sizeof(s_ask.pass)) {
++		memcpy(s_ask.pass, pass, pass_len);
++		s_ask.pass_len = (uint8_t)pass_len;
+ 	}
++	s_ask.sae = sae;
++	mb();
+ 	uint32_t before = s_join_done;
+ 	s_join_asked = true;
+ 	mw_kick();                                  /* lavender: mk_modemirq.py */
+@@ -5801,6 +6324,7 @@ wmi_rx(const uint8_t *d, uint32_t len)
+ 		scan_mgmt_rx(d + 4, len - 4);
+ 		break;
+ 	case 0x5001:                                /* VDEV_START_RESP */
++	case 0x5002:                                /* VDEV_STOPPED */
+ 	case 0x6001:                                /* PEER_STA_KICKOUT */
+ 		w_join_event(id, d + 4, len - 4);
+ 		break;
+@@ -5887,12 +6411,13 @@ wlan_radio_reset(void)
+ 	next_scan_ms = 0;
+ 	if (s_state == S_UP) {
+ 		w_link(false);
+-	} else if (s_state != S_IDLE) {
++	} else if (s_state >= S_START) {
+ 		s_result = ENETDOWN;
+ 		s_join_done++;
+ 	}
+ 	s_state = S_IDLE;
+ 	s_ptk_set = false;
++	s_saq_tries = 0;
+ }
+ 
+ /* lavender (mk_wlanraw.py): a raw command from the host (lv:wmi, lv:wlfw), sent from the modem's loop */
+@@ -6022,6 +6547,7 @@ svc_announce(void)
+ #define PORT_LOCPDS         0x6101              /* the PDS bridge's LOC client (mk_pdsloc.py) */
+ static void pdsloc_fix(const uint8_t *d, uint32_t len);
+ static void qmux_deliver(unsigned chan, uint8_t svc, uint8_t cid, const uint8_t *sdu, uint32_t len);
++static void uim_swap_slots(uint8_t *d, uint32_t len, bool to_modem);
+ static uint32_t loc_start_ms, loc_stop_ms, loc_svs, loc_nmea, loc_fixes;
+ static uint16_t loc_txn;
+ static uint8_t loc_stage;                       /* 0 idle, 1 started, 2 stopped */
+@@ -6519,7 +7045,10 @@ qmux_deliver(unsigned chan, uint8_t svc, uint8_t cid, const uint8_t *sdu, uint32
+ 	f[4] = svc;
+ 	f[5] = cid;
+ 	memcpy(f + 6, sdu, len);
+-	qmux_log("<-", chan, svc, cid, sdu, len);
++	if (svc == 0x0b) {
++		uim_swap_slots(f + 6, len, false);          /* (patch 2028) */
++	}
++	qmux_log("<-", chan, svc, cid, f + 6, len);
+ 	if (qmux_rx_fn != NULL) {
+ 		qmux_rx_fn(chan, f, 6 + len);
+ 	}
+@@ -6897,9 +7426,12 @@ qmux_pump(void)
+ 				break;
+ 			}
+ 			uint8_t svc = f[at + 4], cid = f[at + 5];
+-			const uint8_t *sdu = f + at + 6;
++			uint8_t *sdu = f + at + 6;
+ 			uint32_t slen = flen - 5u;
+ 			qmux_log("->", chan, svc, cid, sdu, slen);
++			if (svc == 0x0b) {
++				uim_swap_slots(sdu, slen, true);    /* (patch 2028) */
++			}
+ 			if (svc == 0) {
+ 				qmux_ctl(chan, sdu, slen);
+ 			} else {
+@@ -6930,6 +7462,104 @@ qmux_pump(void)
+ 	}
+ }
+ 
++/* ---- the SIM (patch 2028) */
++static void
++uim_ask(void)
++{
++	static const uint8_t get[11] = { 0, 3, 0, 0x2f, 0, 4, 0, 0x10, 1, 0, 0 };
++	uim_asks++;
++	uim_ask_ms = g_ms + 2000;
++	qrtr_send(QRTR_TYPE_DATA, PORT_UIMC, uim_node, uim_port, get, sizeof(get));
++}
++
++/* from the watch loop: the card is asked for until its application is there, for a minute */
++static void
++uim_poll(void)
++{
++	if (uim_prov_asked && uim_port != 0 && !uim_prov_done && uim_asks < 30 && g_ms >= uim_ask_ms) {
++		uim_ask();
++	}
++}
++
++/*
++ * An iPhone of this model has one slot, and iOS looks at the first one the modem speaks of. With the
++ * card in the second slot and none in the first, the two change places in what goes over the bridge:
++ * d is a QMI message of the UIM service, on its way to the modem or from it.
++ */
++static bool uim_swapped;
++
++static void
++uim_swap_slots(uint8_t *d, uint32_t len, bool to_modem)
++{
++	uint16_t msg, l = 0;
++	if (!uim_swapped || len < 7) {
++		return;
++	}
++	memcpy(&msg, d + 3, 2);
++	uint8_t *v = (uint8_t *)(uintptr_t)qm_find(d, len, to_modem ? 0x01 : 0x10, &l);
++	if (to_modem) {
++		switch (msg) {
++		case 0x20: case 0x21: case 0x22: case 0x23: case 0x24:          /* files: the session, by its kind */
++		case 0x25: case 0x26: case 0x27: case 0x28:                     /* PIN */
++		case 0x2a: case 0x2b: case 0x2c: case 0x2d: case 0x34: case 0x44:       /* refresh, authenticate */
++			if (v != NULL && l >= 1 && v[0] >= 4 && v[0] <= 9) {
++				v[0] ^= 1;                      /* 4/5, 6/7, 8/9: of slot 1, of slot 2; below 4: provisioned */
++			}
++			break;
++		case 0x38:                                                      /* provisioning: the slot is in 0x10 */
++		case 0x30: case 0x31: case 0x3b: case 0x3d: case 0x3f: case 0x41: case 0x42:    /* the card: the slot */
++			if (msg == 0x38) {
++				v = (uint8_t *)(uintptr_t)qm_find(d, len, 0x10, &l);
++			}
++			if (v != NULL && l >= 1 && (v[0] == 1 || v[0] == 2)) {
++				v[0] = (uint8_t)(3 - v[0]);
++			}
++			break;
++		default:
++			break;
++		}
++		return;
++	}
++	if ((msg != 0x2f && msg != 0x32) || v == NULL || l < 9 || v[8] != 2) {
++		return;
++	}
++	static uint8_t first[512];
++	uint32_t at = 9, begin[3] = { 9, 0, 0 };
++	for (int s = 0; s < 2; s++) {
++		if (at + 6 > l) {
++			return;
++		}
++		uint8_t n = v[at + 5];
++		for (at += 6; n > 0; n--) {
++			if (at + 7 > l || at + 14 + v[at + 6] > l) {
++				return;
++			}
++			at += 14u + v[at + 6];
++		}
++		begin[s + 1] = at;
++	}
++	uint32_t a = begin[1] - begin[0], b = begin[2] - begin[1];
++	if (a > sizeof(first)) {
++		return;
++	}
++	memcpy(first, v + 9, a);
++	memmove(v + 9, v + begin[1], b);
++	memcpy(v + 9 + b, first, a);
++	for (int i = 0; i < 8; i += 2) {                /* which application of which slot is provisioned */
++		if (v[i + 1] < 2) {
++			v[i + 1] ^= 1;
++		}
++	}
++	for (uint8_t type = 0x11; type <= 0x14; type++) {       /* one byte for each slot */
++		uint8_t *w = (uint8_t *)(uintptr_t)qm_find(d, len, type, &l);
++		if (w != NULL && l == 3 && w[0] == 2) {
++			uint8_t x = w[1];
++			w[1] = w[2];
++			w[2] = x;
++		}
++	}
++}
++
+ /* UIM answers to our own port: card status -> activate the GW provisioning session */
+ static void
+ uim_prov_rx(const uint8_t *d, uint32_t len)
+@@ -6946,9 +7576,13 @@ uim_prov_rx(const uint8_t *d, uint32_t len)
+ 			memcpy(&err, d + 12, 2);
+ 		}
+ 		LOG("uim prov: CHANGE_PROVISIONING_SESSION -> result %u error %#x", res, err);
++		if (res != 0 && err != 0x1a && uim_tries < 5) {         /* (patch 2028; 0x1a: it is already so) */
++			uim_prov_done = false;
++			uim_ask_ms = g_ms + 2000;
++		}
+ 		return;
+ 	}
+-	if (msg != 0x2f) {
++	if ((msg != 0x2f && msg != 0x32) || uim_prov_done) {
+ 		return;
+ 	}
+ 	const uint8_t *v = qm_find(d, len, 0x10, &l);
+@@ -6960,9 +7594,20 @@ uim_prov_rx(const uint8_t *d, uint32_t len)
+ 	memcpy(&gw, v, 2);
+ 	uint32_t at = 9, nslots = v[8];
+ 	int best_slot = -1, best_type = 0;
+-	uint8_t aid[32], aid_len = 0;
++	uint8_t aid[32], aid_len = 0, cards[2] = { 0, 0 };
++	static uint32_t said = ~0u;
++	uint32_t say = 0;
+ 	for (uint32_t sl = 0; sl < nslots && at + 6 <= l; sl++) {
+ 		uint8_t card = v[at], napp = v[at + 5];
++		if (sl < 2) {
++			cards[sl] = card;
++			say |= (uint32_t)(card | v[at + 4] << 4 | napp << 12) << (16 * sl);
++			if (sl == 1 && say != said) {
++				said = say;
++				LOG("t=%u ms: uim prov: slot 1 card %u error %u apps %u; slot 2 card %u error %u apps %u", g_ms, say & 15,
++				    (say >> 4) & 255, (say >> 12) & 15, card, v[at + 4], napp);
++			}
++		}
+ 		at += 6;
+ 		for (uint32_t a = 0; a < napp && at + 7 <= l; a++) {
+ 			uint8_t type = v[at], state = v[at + 1], alen = v[at + 6];
+@@ -6980,14 +7625,25 @@ uim_prov_rx(const uint8_t *d, uint32_t len)
+ 			at += 7u + alen + 7u;
+ 		}
+ 	}
++	if (cards[0] != 1 && cards[1] == 1 && !uim_swapped) {
++		uint32_t swap = 1;
++		(void)PE_parse_boot_argn("lv_sim_swap", &swap, sizeof(swap));
++		uim_swapped = swap != 0;
++		LOG("uim prov: the card is in the second slot%s", uim_swapped ? ": iOS gets to see it as the first" : "");
++	}
+ 	if (gw != 0xffff) {
+ 		LOG("uim prov: GW primary session already on application %#x", gw);
++		uim_prov_done = true;
+ 		return;
+ 	}
+ 	if (best_slot < 0) {
+-		LOG("uim prov: no SIM/USIM application on a present card");
++		if (uim_asks == 1 || uim_asks == 30) {
++			LOG("uim prov: no SIM/USIM application on a present card%s", uim_asks == 1 ? " yet" : "");
++		}
+ 		return;
+ 	}
++	uim_prov_done = true;
++	uim_tries++;
+ 	uint8_t req[7 + 5 + 3 + 2 + 32];
+ 	uint16_t n = 7;
+ 	req[n++] = 0x01; req[n++] = 2; req[n++] = 0; req[n++] = 0; req[n++] = 1;     /* session 0 (GW primary), activate */
+diff --git a/iokit/Kernel/arm/TopazSae.h b/iokit/Kernel/arm/TopazSae.h
+new file mode 100644
+index 0000000..cd8b9f6
+--- /dev/null
++++ b/iokit/Kernel/arm/TopazSae.h
+@@ -0,0 +1,808 @@
++/*
++ * Darwin-on-tulip: WPA3-Personal (SAE, IEEE Std 802.11-2020 12.4) for the station in TopazModem.cpp.
++ *
++ * Group 19 (P-256) only, which every WPA3 access point has to offer: the password element by hunting
++ * and pecking or by hash-to-element, commit, confirm, and what comes with the AKMs of WPA3 - the
++ * SHA-256 key derivation, AES-128-CMAC (EAPOL-Key MIC, BIP).
++ *
++ * Self-contained on purpose, like the WPA2 half: nothing of XNU's is used but memcpy and friends, so
++ * the same text is compiled on a PC and checked against the vectors of the standard and against
++ * hostapd's own code (tools/test_sae.sh). The includer has aes_sbox / aes_xt / aes128_expand and
++ * SAE_RANDOM(buffer, length) defined.
++ */
++#ifndef TOPAZ_SAE_H
++#define TOPAZ_SAE_H
++
++/* ---- SHA-256, HMAC, the KDF of 802.11 */
++struct w_sha256 { uint32_t h[8]; uint64_t n; uint8_t b[64]; uint32_t bl; };
++
++static const uint32_t sha256_k[64] = {
++	0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
++	0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
++	0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
++	0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
++	0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
++	0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
++	0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
++	0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
++};
++
++static inline uint32_t w_ror32(uint32_t v, int s) { return (v >> s) | (v << (32 - s)); }
++
++static void
++w_sha256_block(struct w_sha256 *c, const uint8_t *p)
++{
++	uint32_t w[64], v[8];
++	for (int i = 0; i < 16; i++) {
++		w[i] = (uint32_t)p[4 * i] << 24 | (uint32_t)p[4 * i + 1] << 16 | (uint32_t)p[4 * i + 2] << 8 | p[4 * i + 3];
++	}
++	for (int i = 16; i < 64; i++) {
++		uint32_t s0 = w_ror32(w[i - 15], 7) ^ w_ror32(w[i - 15], 18) ^ (w[i - 15] >> 3);
++		uint32_t s1 = w_ror32(w[i - 2], 17) ^ w_ror32(w[i - 2], 19) ^ (w[i - 2] >> 10);
++		w[i] = w[i - 16] + s0 + w[i - 7] + s1;
++	}
++	memcpy(v, c->h, sizeof(v));
++	for (int i = 0; i < 64; i++) {
++		uint32_t s1 = w_ror32(v[4], 6) ^ w_ror32(v[4], 11) ^ w_ror32(v[4], 25);
++		uint32_t t1 = v[7] + s1 + ((v[4] & v[5]) ^ (~v[4] & v[6])) + sha256_k[i] + w[i];
++		uint32_t s0 = w_ror32(v[0], 2) ^ w_ror32(v[0], 13) ^ w_ror32(v[0], 22);
++		uint32_t t2 = s0 + ((v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]));
++		v[7] = v[6]; v[6] = v[5]; v[5] = v[4]; v[4] = v[3] + t1;
++		v[3] = v[2]; v[2] = v[1]; v[1] = v[0]; v[0] = t1 + t2;
++	}
++	for (int i = 0; i < 8; i++) {
++		c->h[i] += v[i];
++	}
++}
++
++static void
++w_sha256_init(struct w_sha256 *c)
++{
++	static const uint32_t h[8] = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 };
++	memcpy(c->h, h, sizeof(h));
++	c->n = 0;
++	c->bl = 0;
++}
++
++static void
++w_sha256_update(struct w_sha256 *c, const uint8_t *p, size_t len)
++{
++	c->n += len;
++	while (len > 0) {
++		size_t take = 64 - c->bl < len ? 64 - c->bl : len;
++		memcpy(c->b + c->bl, p, take);
++		c->bl += (uint32_t)take;
++		p += take;
++		len -= take;
++		if (c->bl == 64) {
++			w_sha256_block(c, c->b);
++			c->bl = 0;
++		}
++	}
++}
++
++static void
++w_sha256_final(struct w_sha256 *c, uint8_t out[32])
++{
++	uint64_t bits = c->n * 8;
++	uint8_t pad = 0x80, z = 0, l[8];
++	w_sha256_update(c, &pad, 1);
++	while (c->bl != 56) {
++		w_sha256_update(c, &z, 1);
++	}
++	for (int i = 0; i < 8; i++) {
++		l[i] = (uint8_t)(bits >> (56 - 8 * i));
++	}
++	w_sha256_update(c, l, 8);
++	for (int i = 0; i < 32; i++) {
++		out[i] = (uint8_t)(c->h[i / 4] >> (24 - 8 * (i % 4)));
++	}
++}
++
++struct w_piece { const void *p; size_t n; };
++
++/* HMAC-SHA256 over the pieces one after another */
++static void
++w_hmac_sha256(const uint8_t *key, size_t klen, const struct w_piece *v, int count, uint8_t out[32])
++{
++	uint8_t k[64] = {}, pad[64], inner[32];
++	struct w_sha256 s;
++	if (klen > 64) {
++		w_sha256_init(&s);
++		w_sha256_update(&s, key, klen);
++		w_sha256_final(&s, k);
++	} else {
++		memcpy(k, key, klen);
++	}
++	for (int i = 0; i < 64; i++) {
++		pad[i] = k[i] ^ 0x36;
++	}
++	w_sha256_init(&s);
++	w_sha256_update(&s, pad, 64);
++	for (int i = 0; i < count; i++) {
++		w_sha256_update(&s, (const uint8_t *)v[i].p, v[i].n);
++	}
++	w_sha256_final(&s, inner);
++	for (int i = 0; i < 64; i++) {
++		pad[i] = k[i] ^ 0x5c;
++	}
++	w_sha256_init(&s);
++	w_sha256_update(&s, pad, 64);
++	w_sha256_update(&s, inner, 32);
++	w_sha256_final(&s, out);
++}
++
++/* KDF-SHA256-(8 * olen) of 802.11 12.7.1.7.2 */
++static void
++w_kdf_sha256(const uint8_t *key, size_t klen, const char *label, const uint8_t *ctx, size_t clen, uint8_t *out, size_t olen)
++{
++	uint8_t bits[2] = { (uint8_t)(olen * 8), (uint8_t)((olen * 8) >> 8) }, h[32];
++	for (uint16_t i = 1; olen > 0; i++) {
++		uint8_t n[2] = { (uint8_t)i, (uint8_t)(i >> 8) };
++		const struct w_piece v[4] = { { n, 2 }, { label, strlen(label) }, { ctx, clen }, { bits, 2 } };
++		w_hmac_sha256(key, klen, v, 4, h);
++		size_t take = olen < 32 ? olen : 32;
++		memcpy(out, h, take);
++		out += take;
++		olen -= take;
++	}
++}
++
++/* ---- AES-128-CMAC (RFC 4493) */
++static void
++w_aes128_encrypt(const uint8_t rk[176], uint8_t s[16])
++{
++	for (int j = 0; j < 16; j++) {
++		s[j] ^= rk[j];
++	}
++	for (int r = 1; r <= 10; r++) {
++		uint8_t t[16];
++		for (int c = 0; c < 4; c++) {           /* sub bytes + shift rows */
++			for (int row = 0; row < 4; row++) {
++				t[4 * c + row] = aes_sbox[s[4 * ((c + row) % 4) + row]];
++			}
++		}
++		for (int c = 0; c < 4; c++) {           /* mix columns, but in the last round */
++			uint8_t *q = t + 4 * c, a0 = q[0], a1 = q[1], a2 = q[2], a3 = q[3], x = a0 ^ a1 ^ a2 ^ a3;
++			if (r < 10) {
++				q[0] = a0 ^ x ^ aes_xt(a0 ^ a1);
++				q[1] = a1 ^ x ^ aes_xt(a1 ^ a2);
++				q[2] = a2 ^ x ^ aes_xt(a2 ^ a3);
++				q[3] = a3 ^ x ^ aes_xt(a3 ^ a0);
++			}
++		}
++		for (int j = 0; j < 16; j++) {
++			s[j] = t[j] ^ rk[16 * r + j];
++		}
++	}
++}
++
++static void
++w_aes_cmac(const uint8_t key[16], const struct w_piece *v, int count, uint8_t out[16])
++{
++	uint8_t rk[176], k[16] = {}, x[16] = {}, b[16];
++	uint32_t n = 0;
++	aes128_expand(key, rk);
++	w_aes128_encrypt(rk, k);
++	for (int i = 0; i < count; i++) {
++		const uint8_t *p = (const uint8_t *)v[i].p;
++		for (size_t j = 0; j < v[i].n; j++) {
++			if (n == 16) {                  /* (the last block is held back: it is treated apart) */
++				for (int l = 0; l < 16; l++) {
++					x[l] ^= b[l];
++				}
++				w_aes128_encrypt(rk, x);
++				n = 0;
++			}
++			b[n++] = p[j];
++		}
++	}
++	for (int round = n == 16 ? 1 : 2; round > 0; round--) {         /* K1, or K2 for a block that is not full */
++		uint8_t top = k[0] >> 7;
++		for (int l = 0; l < 15; l++) {
++			k[l] = (uint8_t)(k[l] << 1 | k[l + 1] >> 7);
++		}
++		k[15] = (uint8_t)(k[15] << 1) ^ (top ? 0x87 : 0);
++	}
++	if (n < 16) {
++		b[n++] = 0x80;
++		while (n < 16) {
++			b[n++] = 0;
++		}
++	}
++	for (int l = 0; l < 16; l++) {
++		x[l] ^= b[l] ^ k[l];
++	}
++	w_aes128_encrypt(rk, x);
++	memcpy(out, x, 16);
++}
++
++/* false when they differ, in a time that does not tell where */
++static bool
++w_same(const uint8_t *a, const uint8_t *b, size_t n)
++{
++	uint8_t d = 0;
++	while (n-- > 0) {
++		d |= a[n] ^ b[n];
++	}
++	return d == 0;
++}
++
++/* ---- numbers of 256 bits, little-endian limbs; Montgomery form modulo p (coordinates) or q (scalars) */
++typedef struct { uint64_t v[4]; } u256;
++struct w_mod { u256 m, rr, one; uint64_t inv; };                /* rr = 2^512 mod m, one = 2^256 mod m, inv = -1/m mod 2^64 */
++
++static const struct w_mod P256_P = {
++	{ { 0xffffffffffffffffull, 0x00000000ffffffffull, 0x0000000000000000ull, 0xffffffff00000001ull } },
++	{ { 0x0000000000000003ull, 0xfffffffbffffffffull, 0xfffffffffffffffeull, 0x00000004fffffffdull } },
++	{ { 0x0000000000000001ull, 0xffffffff00000000ull, 0xffffffffffffffffull, 0x00000000fffffffeull } },
++	0x0000000000000001ull,
++};
++static const struct w_mod P256_Q = {
++	{ { 0xf3b9cac2fc632551ull, 0xbce6faada7179e84ull, 0xffffffffffffffffull, 0xffffffff00000000ull } },
++	{ { 0x83244c95be79eea2ull, 0x4699799c49bd6fa6ull, 0x2845b2392b6bec59ull, 0x66e12d94f3d95620ull } },
++	{ { 0x0c46353d039cdaafull, 0x4319055258e8617bull, 0x0000000000000000ull, 0x00000000ffffffffull } },
++	0xccd1c8aaee00bc4full,
++};
++static const u256 P256_B = { { 0x3bce3c3e27d2604bull, 0x651d06b0cc53b0f6ull, 0xb3ebbd55769886bcull, 0x5ac635d8aa3a93e7ull } };
++
++static uint64_t
++u256_add(u256 *r, const u256 *a, const u256 *b)
++{
++	unsigned __int128 c = 0;
++	for (int i = 0; i < 4; i++) {
++		c += (unsigned __int128)a->v[i] + b->v[i];
++		r->v[i] = (uint64_t)c;
++		c >>= 64;
++	}
++	return (uint64_t)c;
++}
++
++static uint64_t
++u256_sub(u256 *r, const u256 *a, const u256 *b)
++{
++	uint64_t borrow = 0;
++	for (int i = 0; i < 4; i++) {
++		unsigned __int128 d = (unsigned __int128)a->v[i] - b->v[i] - borrow;
++		r->v[i] = (uint64_t)d;
++		borrow = (uint64_t)(d >> 64) & 1;
++	}
++	return borrow;
++}
++
++/* r = which ? a : b, which being 0 or 1 */
++static void
++u256_pick(u256 *r, uint64_t which, const u256 *a, const u256 *b)
++{
++	uint64_t mask = (uint64_t)0 - which;
++	for (int i = 0; i < 4; i++) {
++		r->v[i] = (a->v[i] & mask) | (b->v[i] & ~mask);
++	}
++}
++
++static uint64_t
++u256_is_zero(const u256 *a)
++{
++	uint64_t x = a->v[0] | a->v[1] | a->v[2] | a->v[3];
++	return 1 ^ ((x | ((uint64_t)0 - x)) >> 63);
++}
++
++static uint64_t u256_less(const u256 *a, const u256 *b) { u256 t; return u256_sub(&t, a, b); }
++static uint64_t u256_equal(const u256 *a, const u256 *b) { u256 t; (void)u256_sub(&t, a, b); return u256_is_zero(&t); }
++
++static void
++u256_from(u256 *r, const uint8_t in[32])
++{
++	for (int i = 0; i < 4; i++) {
++		r->v[3 - i] = 0;
++		for (int j = 0; j < 8; j++) {
++			r->v[3 - i] = r->v[3 - i] << 8 | in[8 * i + j];
++		}
++	}
++}
++
++static void
++u256_to(uint8_t out[32], const u256 *a)
++{
++	for (int i = 0; i < 32; i++) {
++		out[i] = (uint8_t)(a->v[3 - i / 8] >> (56 - 8 * (i % 8)));
++	}
++}
++
++static void
++m_add(u256 *r, const u256 *a, const u256 *b, const struct w_mod *m)
++{
++	u256 s, t;
++	uint64_t c = u256_add(&s, a, b), l = u256_sub(&t, &s, &m->m);
++	u256_pick(r, c | (l ^ 1), &t, &s);
++}
++
++static void
++m_sub(u256 *r, const u256 *a, const u256 *b, const struct w_mod *m)
++{
++	u256 d, t;
++	uint64_t l = u256_sub(&d, a, b);
++	(void)u256_add(&t, &d, &m->m);
++	u256_pick(r, l, &t, &d);
++}
++
++/* r = a * b / 2^256 mod m */
++static void
++m_mul(u256 *r, const u256 *a, const u256 *b, const struct w_mod *m)
++{
++	uint64_t t[6] = {};
++	for (int i = 0; i < 4; i++) {
++		unsigned __int128 c = 0;
++		for (int j = 0; j < 4; j++) {
++			c += (unsigned __int128)a->v[j] * b->v[i] + t[j];
++			t[j] = (uint64_t)c;
++			c >>= 64;
++		}
++		c += t[4];
++		t[4] = (uint64_t)c;
++		t[5] = (uint64_t)(c >> 64);
++		uint64_t u = t[0] * m->inv;
++		c = ((unsigned __int128)u * m->m.v[0] + t[0]) >> 64;
++		for (int j = 1; j < 4; j++) {
++			c += (unsigned __int128)u * m->m.v[j] + t[j];
++			t[j - 1] = (uint64_t)c;
++			c >>= 64;
++		}
++		c += t[4];
++		t[3] = (uint64_t)c;
++		t[4] = t[5] + (uint64_t)(c >> 64);
++	}
++	u256 s = { { t[0], t[1], t[2], t[3] } }, d;
++	uint64_t l = u256_sub(&d, &s, &m->m);
++	u256_pick(r, t[4] | (l ^ 1), &d, &s);
++}
++
++static void m_in(u256 *r, const u256 *a, const struct w_mod *m) { m_mul(r, a, &m->rr, m); }
++static void m_out(u256 *r, const u256 *a, const struct w_mod *m) { const u256 one = { { 1, 0, 0, 0 } }; m_mul(r, a, &one, m); }
++
++/* r = a^e; the exponents are public (they come from p) */
++static void
++m_pow(u256 *r, const u256 *a, const u256 *e, const struct w_mod *m)
++{
++	u256 x = m->one, b = *a;
++	for (int i = 255; i >= 0; i--) {
++		m_mul(&x, &x, &x, m);
++		if ((e->v[i / 64] >> (i % 64)) & 1) {
++			m_mul(&x, &x, &b, m);
++		}
++	}
++	*r = x;
++}
++
++static const u256 P256_INVERSE = { { 0xfffffffffffffffdull, 0x00000000ffffffffull, 0, 0xffffffff00000001ull } };       /* p - 2 */
++static const u256 P256_ROOT = { { 0, 0x0000000040000000ull, 0x4000000000000000ull, 0x3fffffffc0000000ull } };          /* (p + 1) / 4 */
++
++/* ---- points of P-256: projective, coordinates in Montgomery form */
++typedef struct { u256 x, y, z; } p256_point;
++
++/* the complete addition for a = -3 (Renes, Costello, Batina 2015, algorithm 4): doubling and infinity included */
++static void
++p256_add(p256_point *r, const p256_point *a, const p256_point *b)
++{
++	const struct w_mod *m = &P256_P;
++	u256 t0, t1, t2, t3, t4, x3, y3, z3, bb;
++	m_in(&bb, &P256_B, m);
++	m_mul(&t0, &a->x, &b->x, m);
++	m_mul(&t1, &a->y, &b->y, m);
++	m_mul(&t2, &a->z, &b->z, m);
++	m_add(&t3, &a->x, &a->y, m);
++	m_add(&t4, &b->x, &b->y, m);
++	m_mul(&t3, &t3, &t4, m);
++	m_add(&t4, &t0, &t1, m);
++	m_sub(&t3, &t3, &t4, m);
++	m_add(&t4, &a->y, &a->z, m);
++	m_add(&x3, &b->y, &b->z, m);
++	m_mul(&t4, &t4, &x3, m);
++	m_add(&x3, &t1, &t2, m);
++	m_sub(&t4, &t4, &x3, m);
++	m_add(&x3, &a->x, &a->z, m);
++	m_add(&y3, &b->x, &b->z, m);
++	m_mul(&x3, &x3, &y3, m);
++	m_add(&y3, &t0, &t2, m);
++	m_sub(&y3, &x3, &y3, m);
++	m_mul(&z3, &bb, &t2, m);
++	m_sub(&x3, &y3, &z3, m);
++	m_add(&z3, &x3, &x3, m);
++	m_add(&x3, &x3, &z3, m);
++	m_sub(&z3, &t1, &x3, m);
++	m_add(&x3, &t1, &x3, m);
++	m_mul(&y3, &bb, &y3, m);
++	m_add(&t1, &t2, &t2, m);
++	m_add(&t2, &t1, &t2, m);
++	m_sub(&y3, &y3, &t2, m);
++	m_sub(&y3, &y3, &t0, m);
++	m_add(&t1, &y3, &y3, m);
++	m_add(&y3, &t1, &y3, m);
++	m_add(&t1, &t0, &t0, m);
++	m_add(&t0, &t1, &t0, m);
++	m_sub(&t0, &t0, &t2, m);
++	m_mul(&t1, &t4, &y3, m);
++	m_mul(&t2, &t0, &y3, m);
++	m_mul(&y3, &x3, &z3, m);
++	m_add(&y3, &y3, &t2, m);
++	m_mul(&x3, &t3, &x3, m);
++	m_sub(&x3, &x3, &t1, m);
++	m_mul(&z3, &t4, &z3, m);
++	m_mul(&t1, &t3, &t0, m);
++	m_add(&z3, &z3, &t1, m);
++	r->x = x3;
++	r->y = y3;
++	r->z = z3;
++}
++
++/* r = k * a: the same work whatever k is */
++static void
++p256_mul(p256_point *r, const u256 *k, const p256_point *a)
++{
++	p256_point q = { {}, P256_P.one, {} }, t;
++	for (int i = 255; i >= 0; i--) {
++		uint64_t bit = (k->v[i / 64] >> (i % 64)) & 1;
++		p256_add(&q, &q, &q);
++		p256_add(&t, &q, a);
++		u256_pick(&q.x, bit, &t.x, &q.x);
++		u256_pick(&q.y, bit, &t.y, &q.y);
++		u256_pick(&q.z, bit, &t.z, &q.z);
++	}
++	*r = q;
++}
++
++/* the affine coordinates, 32 bytes each; false for infinity */
++static bool
++p256_to(uint8_t x[32], uint8_t y[32], const p256_point *a)
++{
++	u256 zi, t;
++	if (u256_is_zero(&a->z)) {
++		return false;
++	}
++	m_pow(&zi, &a->z, &P256_INVERSE, &P256_P);
++	m_mul(&t, &a->x, &zi, &P256_P);
++	m_out(&t, &t, &P256_P);
++	u256_to(x, &t);
++	m_mul(&t, &a->y, &zi, &P256_P);
++	m_out(&t, &t, &P256_P);
++	u256_to(y, &t);
++	return true;
++}
++
++/* r = x^3 - 3x + b, all in Montgomery form */
++static void
++p256_rhs(u256 *r, const u256 *x)
++{
++	const struct w_mod *m = &P256_P;
++	u256 t, b;
++	m_in(&b, &P256_B, m);
++	m_mul(&t, x, x, m);
++	m_mul(&t, &t, x, m);
++	m_sub(&t, &t, x, m);
++	m_sub(&t, &t, x, m);
++	m_sub(&t, &t, x, m);
++	m_add(r, &t, &b, m);
++}
++
++/* a point as received: false unless it is on the curve */
++static bool
++p256_from(p256_point *r, const uint8_t x[32], const uint8_t y[32])
++{
++	u256 a, b, l, h;
++	u256_from(&a, x);
++	u256_from(&b, y);
++	if (!u256_less(&a, &P256_P.m) || !u256_less(&b, &P256_P.m)) {
++		return false;
++	}
++	m_in(&r->x, &a, &P256_P);
++	m_in(&r->y, &b, &P256_P);
++	r->z = P256_P.one;
++	m_mul(&l, &r->y, &r->y, &P256_P);
++	p256_rhs(&h, &r->x);
++	return u256_equal(&l, &h);
++}
++
++/* y with y^2 = v, if there is one (1) or not (0); Montgomery form */
++static uint64_t
++p256_root(u256 *y, const u256 *v)
++{
++	u256 t;
++	m_pow(y, v, &P256_ROOT, &P256_P);
++	m_mul(&t, y, y, &P256_P);
++	return u256_equal(&t, v);
++}
++
++/* ---- the password element */
++
++/* the two addresses, the greater first */
++static void
++sae_addresses(uint8_t out[12], const uint8_t a[6], const uint8_t b[6])
++{
++	bool first = memcmp(a, b, 6) > 0;
++	memcpy(out, first ? a : b, 6);
++	memcpy(out + 6, first ? b : a, 6);
++}
++
++/* 12.4.4.2.2: hunting and pecking, always 40 rounds */
++static bool
++sae_pwe_hunt(p256_point *pwe, const uint8_t *password, size_t plen, const uint8_t a[6], const uint8_t b[6])
++{
++	uint8_t addr[12], pbytes[32], seed[32], value[32], sign = 0;
++	u256 x = {}, y = {}, found_x = {}, v, w;
++	uint64_t found = 0;
++	sae_addresses(addr, a, b);
++	u256_to(pbytes, &P256_P.m);
++	for (uint8_t counter = 1; counter <= 40; counter++) {
++		const struct w_piece piece[2] = { { password, plen }, { &counter, 1 } };
++		w_hmac_sha256(addr, 12, piece, 2, seed);
++		w_kdf_sha256(seed, 32, "SAE Hunting and Pecking", pbytes, 32, value, 32);
++		u256_from(&v, value);
++		uint64_t ok = u256_less(&v, &P256_P.m);
++		m_in(&x, &v, &P256_P);
++		p256_rhs(&w, &x);
++		ok &= p256_root(&y, &w) & (found ^ 1);
++		u256_pick(&found_x, ok, &x, &found_x);
++		sign = (uint8_t)((seed[31] & ((uint8_t)0 - (uint8_t)ok)) | (sign & (uint8_t)~((uint8_t)0 - (uint8_t)ok)));
++		found |= ok;
++	}
++	if (!found) {
++		return false;
++	}
++	p256_rhs(&w, &found_x);
++	(void)p256_root(&y, &w);
++	m_out(&v, &y, &P256_P);
++	const u256 zero = {};
++	m_sub(&w, &zero, &y, &P256_P);
++	u256_pick(&y, (v.v[0] ^ sign) & 1, &w, &y);
++	pwe->x = found_x;
++	pwe->y = y;
++	pwe->z = P256_P.one;
++	return true;
++}
++
++/* the simplified SWU map (12.4.4.2.3) of a value of 48 bytes */
++static void
++sae_sswu(p256_point *r, const uint8_t value[48])
++{
++	const struct w_mod *m = &P256_P;
++	uint8_t high[32] = {};
++	const u256 ten = { { 10, 0, 0, 0 } }, three = { { 3, 0, 0, 0 } }, zero = {};
++	u256 u, t, z, zu2, k, b, a, x1, x2, g1, g2, y, x1a, plain_u, plain_y;
++	memcpy(high + 16, value, 16);
++	u256_from(&t, high);
++	m_in(&t, &t, m);                                /* the high half times 2^256, as a plain number ... */
++	m_in(&t, &t, m);
++	u256_from(&u, value + 16);
++	m_in(&u, &u, m);
++	m_add(&u, &u, &t, m);                           /* ... plus the low one: u */
++	m_in(&t, &ten, m);
++	m_sub(&z, &zero, &t, m);                        /* z = -10 */
++	m_in(&b, &P256_B, m);
++	m_in(&t, &three, m);
++	m_sub(&a, &zero, &t, m);                        /* a = -3 */
++	m_mul(&t, &u, &u, m);
++	m_mul(&zu2, &z, &t, m);                         /* z u^2 */
++	m_mul(&t, &zu2, &zu2, m);
++	m_add(&k, &t, &zu2, m);                         /* m = z^2 u^4 + z u^2 */
++	uint64_t none = u256_is_zero(&k);
++	m_pow(&k, &k, &P256_INVERSE, m);
++	m_mul(&t, &z, &a, m);
++	m_pow(&t, &t, &P256_INVERSE, m);
++	m_mul(&x1a, &b, &t, m);                         /* b / (z a) */
++	m_pow(&t, &a, &P256_INVERSE, m);
++	m_mul(&t, &t, &b, m);
++	m_sub(&t, &zero, &t, m);
++	m_add(&k, &k, &m->one, m);
++	m_mul(&x1, &t, &k, m);                          /* (-b / a) (1 + 1 / m) */
++	u256_pick(&x1, none, &x1a, &x1);
++	p256_rhs(&g1, &x1);
++	m_mul(&x2, &zu2, &x1, m);
++	p256_rhs(&g2, &x2);
++	uint64_t square = p256_root(&y, &g1);
++	u256_pick(&g1, square, &g1, &g2);
++	u256_pick(&r->x, square, &x1, &x2);
++	(void)p256_root(&y, &g1);
++	m_out(&plain_u, &u, m);
++	m_out(&plain_y, &y, m);
++	m_sub(&t, &zero, &y, m);
++	u256_pick(&r->y, (plain_u.v[0] ^ plain_y.v[0]) & 1, &t, &y);
++	r->z = m->one;
++}
++
++/* 12.4.4.2.3: PT, hashed of the network's name and the password (and its identifier, if any) */
++static void
++sae_pt(p256_point *pt, const uint8_t *ssid, size_t slen, const uint8_t *password, size_t plen, const uint8_t *id, size_t ilen)
++{
++	static const char *const info[2] = { "SAE Hash to Element u1 P1", "SAE Hash to Element u2 P2" };
++	uint8_t seed[32], t1[32], t2[32], value[48];
++	p256_point p[2];
++	const struct w_piece piece[2] = { { password, plen }, { id, ilen } };
++	w_hmac_sha256(ssid, slen, piece, 2, seed);
++	for (int i = 0; i < 2; i++) {
++		const uint8_t n1 = 1, n2 = 2;
++		const struct w_piece a[2] = { { info[i], strlen(info[i]) }, { &n1, 1 } };
++		w_hmac_sha256(seed, 32, a, 2, t1);
++		const struct w_piece b[3] = { { t1, 32 }, { info[i], strlen(info[i]) }, { &n2, 1 } };
++		w_hmac_sha256(seed, 32, b, 3, t2);
++		memcpy(value, t1, 32);
++		memcpy(value + 32, t2, 16);
++		sae_sswu(&p[i], value);
++	}
++	p256_add(pt, &p[0], &p[1]);
++}
++
++/* PWE of PT and the two addresses */
++static void
++sae_pwe_hash(p256_point *pwe, const p256_point *pt, const uint8_t a[6], const uint8_t b[6])
++{
++	uint8_t addr[12], zero[32] = {}, h[32];
++	const u256 one = { { 1, 0, 0, 0 } };
++	u256 v, q1, t;
++	sae_addresses(addr, a, b);
++	const struct w_piece piece[1] = { { addr, 12 } };
++	w_hmac_sha256(zero, 32, piece, 1, h);
++	u256_from(&v, h);
++	(void)u256_sub(&q1, &P256_Q.m, &one);           /* val mod (q - 1) + 1 */
++	uint64_t less = u256_sub(&t, &v, &q1);
++	u256_pick(&v, less, &v, &t);
++	(void)u256_add(&v, &v, &one);
++	p256_mul(pwe, &v, pt);
++}
++
++/* ---- the exchange */
++struct w_sae {
++	p256_point pwe;
++	u256 rand, scalar;
++	uint8_t own_scalar[32], own_element[64], peer_scalar[32], peer_element[64];
++	uint8_t kck[32], pmk[32], pmkid[16];
++	uint8_t token[256];
++	uint32_t token_length;
++	uint16_t send_confirm;
++	bool hash_to_element;
++};
++
++/* scalar = rand + mask, element = -(mask * PWE) */
++static bool
++sae_commit_of(struct w_sae *s, const u256 *rand, const u256 *mask)
++{
++	const u256 zero = {}, one = { { 1, 0, 0, 0 } };
++	p256_point e;
++	s->rand = *rand;
++	m_add(&s->scalar, rand, mask, &P256_Q);
++	if (!u256_less(&one, &s->scalar)) {
++		return false;
++	}
++	p256_mul(&e, mask, &s->pwe);
++	m_sub(&e.y, &zero, &e.y, &P256_P);
++	u256_to(s->own_scalar, &s->scalar);
++	return p256_to(s->own_element, s->own_element + 32, &e);
++}
++
++static bool
++sae_commit(struct w_sae *s)
++{
++	const u256 one = { { 1, 0, 0, 0 } };
++	u256 n[2];
++	for (int tries = 0; tries < 64; tries++) {
++		bool ok = true;
++		for (int i = 0; i < 2; i++) {
++			uint8_t b[32];
++			SAE_RANDOM(b, sizeof(b));
++			u256_from(&n[i], b);
++			ok = ok && u256_less(&n[i], &P256_Q.m) && u256_less(&one, &n[i]);
++		}
++		if (ok && sae_commit_of(s, &n[0], &n[1])) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/* the body of a commit frame after algorithm, transaction and status: its length, at most 98 + 3 + the token's */
++static uint32_t
++sae_write_commit(const struct w_sae *s, uint8_t *out)
++{
++	uint8_t *p = out;
++	*p++ = 19;
++	*p++ = 0;
++	if (s->token_length != 0 && !s->hash_to_element) {
++		memcpy(p, s->token, s->token_length);
++		p += s->token_length;
++	}
++	memcpy(p, s->own_scalar, 32);
++	memcpy(p + 32, s->own_element, 64);
++	p += 96;
++	if (s->token_length != 0 && s->hash_to_element) {       /* in an element of its own: the anti-clogging token container */
++		*p++ = 255;
++		*p++ = (uint8_t)(s->token_length + 1);
++		*p++ = 93;
++		memcpy(p, s->token, s->token_length);
++		p += s->token_length;
++	}
++	return (uint32_t)(p - out);
++}
++
++/* the other side's request for a token (status 76): kept for the next commit */
++static bool
++sae_take_token(struct w_sae *s, const uint8_t *in, uint32_t len)
++{
++	if (len < 3 || in[0] != 19 || in[1] != 0) {
++		return false;
++	}
++	in += 2;
++	len -= 2;
++	if (s->hash_to_element && len >= 3 && in[0] == 255 && in[1] >= 1 && in[2] == 93 && (uint32_t)in[1] + 2 <= len) {
++		len = (uint32_t)in[1] - 1;
++		in += 3;
++	}
++	if (len == 0 || len > (s->hash_to_element ? 254u : (uint32_t)sizeof(s->token))) {
++		return false;
++	}
++	memcpy(s->token, in, len);
++	s->token_length = len;
++	return true;
++}
++
++/* the other side's commit: KCK, PMK, PMKID. False: not a commit to go on with. */
++static bool
++sae_read_commit(struct w_sae *s, const uint8_t *in, uint32_t len)
++{
++	const u256 one = { { 1, 0, 0, 0 } };
++	uint8_t k[32], y[32], zero[32] = {}, seed[32], ctx[32], keys[64];
++	p256_point e, t;
++	u256 ps;
++	if (len < 98 || in[0] != 19 || in[1] != 0) {
++		return false;
++	}
++	u256_from(&ps, in + 2);
++	if (!u256_less(&one, &ps) || !u256_less(&ps, &P256_Q.m) || !p256_from(&e, in + 34, in + 66)) {
++		return false;
++	}
++	if (memcmp(in + 2, s->own_scalar, 32) == 0 && memcmp(in + 34, s->own_element, 64) == 0) {
++		return false;                           /* our own, thrown back at us */
++	}
++	memcpy(s->peer_scalar, in + 2, 32);
++	memcpy(s->peer_element, in + 34, 64);
++	p256_mul(&t, &ps, &s->pwe);
++	p256_add(&t, &t, &e);
++	p256_mul(&t, &s->rand, &t);
++	if (!p256_to(k, y, &t)) {
++		return false;
++	}
++	const struct w_piece piece[1] = { { k, 32 } };
++	w_hmac_sha256(zero, 32, piece, 1, seed);
++	m_add(&ps, &ps, &s->scalar, &P256_Q);
++	u256_to(ctx, &ps);
++	w_kdf_sha256(seed, 32, "SAE KCK and PMK", ctx, 32, keys, 64);
++	memcpy(s->kck, keys, 32);
++	memcpy(s->pmk, keys + 32, 32);
++	memcpy(s->pmkid, ctx, 16);
++	memset(keys, 0, sizeof(keys));
++	memset(k, 0, sizeof(k));
++	return true;
++}
++
++/* a confirm's body: the counter and the proof, 34 bytes */
++static void
++sae_write_confirm(struct w_sae *s, uint8_t out[34])
++{
++	s->send_confirm++;
++	out[0] = (uint8_t)s->send_confirm;
++	out[1] = (uint8_t)(s->send_confirm >> 8);
++	const struct w_piece v[5] = { { out, 2 }, { s->own_scalar, 32 }, { s->own_element, 64 }, { s->peer_scalar, 32 }, { s->peer_element, 64 } };
++	w_hmac_sha256(s->kck, 32, v, 5, out + 2);
++}
++
++static bool
++sae_check_confirm(const struct w_sae *s, const uint8_t *in, uint32_t len)
++{
++	uint8_t want[32];
++	if (len < 34) {
++		return false;
++	}
++	const struct w_piece v[5] = { { in, 2 }, { s->peer_scalar, 32 }, { s->peer_element, 64 }, { s->own_scalar, 32 }, { s->own_element, 64 } };
++	w_hmac_sha256(s->kck, 32, v, 5, want);
++	return w_same(want, in + 2, 32);
++}
++
++#endif /* TOPAZ_SAE_H */
