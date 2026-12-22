@@ -1,0 +1,44 @@
+--- a/src/compiler/nir/nir_opt_algebraic.py
++++ b/src/compiler/nir/nir_opt_algebraic.py
+@@ -22,6 +22,11 @@
+ # IN THE SOFTWARE.
+ 
+ import argparse
++import hashlib
++import mako
++import os
++import shutil
++import sys
+ from collections import OrderedDict
+ import nir_algebraic
+ from nir_opcodes import type_sizes
+@@ -3797,6 +3802,20 @@ parser = argparse.ArgumentParser()
+ parser.add_argument('--out', required=True)
+ args = parser.parse_args()
+ 
++# tulip (ci-build.sh): this takes over a minute on the CI runners; $MESA_GEN_CACHE keeps the output under the hash of
++# everything it depends on
++cached = None
++if os.environ.get('MESA_GEN_CACHE'):
++    here = os.path.dirname(os.path.abspath(__file__))
++    key = hashlib.sha256(repr((sys.version, mako.__version__, os.environ.get('PYTHONHASHSEED'))).encode())
++    for name in sorted(n for n in os.listdir(here) if n.endswith('.py')):
++        with open(os.path.join(here, name), 'rb') as f:
++            key.update(f.read())
++    cached = os.path.join(os.environ['MESA_GEN_CACHE'], key.hexdigest() + '.c')
++    if os.path.exists(cached):
++        shutil.copyfile(cached, args.out)
++        sys.exit(0)
++
+ with open(args.out, "w", encoding='utf-8') as f:
+     f.write(nir_algebraic.AlgebraicPass("nir_opt_algebraic", optimizations).render())
+     f.write(nir_algebraic.AlgebraicPass("nir_opt_algebraic_before_ffma",
+@@ -3807,3 +3826,8 @@ with open(args.out, "w", encoding='utf-8') as f:
+                                         late_optimizations).render())
+     f.write(nir_algebraic.AlgebraicPass("nir_opt_algebraic_distribute_src_mods",
+                                         distribute_src_mods).render())
++
++if cached:
++    os.makedirs(os.path.dirname(cached), exist_ok=True)
++    shutil.copyfile(args.out, cached + '.new')
++    os.replace(cached + '.new', cached)

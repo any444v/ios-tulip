@@ -113,6 +113,7 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
           echo "XCODE_BUILD=$(xcodebuild -version | awk '/^Build version/ { print $3 }')" >> "$GITHUB_ENV"
+          echo "MESA_CACHE=$GITHUB_WORKSPACE/mesa-cache" >> "$GITHUB_ENV"
 
       # lavender: Mesa takes nearly all of the time; its output is kept while its inputs (the patches incl. the
       # generated lvmtl one, mk-mesa-mac.sh, redwood-drm, ci-build.sh, Xcode) stay the same: LVMetal-only changes
@@ -131,9 +132,9 @@ jobs:
         if: steps.mesacache.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v4
         with:
-          path: ccache
-          key: mesa-ccache-${{ runner.arch }}-${{ env.XCODE_BUILD }}-${{ env.MESA_LTO }}-${{ hashFiles('work/mesa/**', 'userland/lavender-mesa/ci-build.sh') }}
-          restore-keys: mesa-ccache-${{ runner.arch }}-${{ env.XCODE_BUILD }}-${{ env.MESA_LTO }}-
+          path: mesa-cache
+          key: mesa-objects-${{ runner.arch }}-${{ env.XCODE_BUILD }}-${{ env.MESA_LTO }}-${{ hashFiles('work/mesa/**', 'userland/lavender-mesa/ci-build.sh') }}
+          restore-keys: mesa-objects-${{ runner.arch }}-${{ env.XCODE_BUILD }}-${{ env.MESA_LTO }}-
 
       - name: Mesa's build tools
         if: steps.mesacache.outputs.cache-hit != 'true'
@@ -143,7 +144,7 @@ jobs:
           # no Homebrew self-update / dependent upgrades: on 2026-12-11 they built Python 3.15 from source for 40 min
           export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
           brew install bison
-          tools/ci/get-ccache.sh "$GITHUB_WORKSPACE/ccache" 400M "$XCODE_BUILD"
+          tools/ci/get-ccache.sh "$MESA_CACHE/ccache" 400M "$XCODE_BUILD"
 
       - name: Mesa (freedreno + softpipe, OSMesa)
         if: steps.mesacache.outputs.cache-hit != 'true'
@@ -153,7 +154,7 @@ jobs:
       - uses: actions/cache/save@v4
         if: always() && steps.objects.outputs.cache-primary-key != '' && steps.objects.outputs.cache-hit != 'true'
         with:
-          path: ccache
+          path: mesa-cache
           key: ${{ steps.objects.outputs.cache-primary-key }}
 
       - name: EAGL library, loader, backboardd wrapper
