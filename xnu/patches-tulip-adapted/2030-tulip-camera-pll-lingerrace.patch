@@ -1,0 +1,111 @@
+tulip 2030: the camera fixes of ios-lavender 1575 and 1577
+
+1575 the ISP's tick keeps an even period and follows the sensor by moving its phase a little a tick
+(lv_isp_slew_us, default 100), instead of jumping to each frame as 2026 did: uneven stamps lost preview
+frames, most of all at 60 frames/s (Slo-mo).
+1577 a start of the other camera asks for the standby again while it waits: the old session may reach its
+standby only then, and the start gave up (the camera switch in Time-lapse).
+
+diff --git a/bsd/dev/sweet_cam.c b/bsd/dev/sweet_cam.c
+index 95a2f16..4076933 100644
+--- a/bsd/dev/sweet_cam.c
++++ b/bsd/dev/sweet_cam.c
+@@ -3512,15 +3512,13 @@ lv_cam_raw(const char *arg)
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+ 
+ #ifdef ARM64_BOARD_CONFIG_SWEET
+-/* lavender (mk_camlive.py) */
+-void
+-lv_cam_live_start(unsigned front)
++/*
++ * lavender (mk_camlinger.py) the sensor waiting in standby: the same camera and mode resumes (true), another ends the wait.
++ * (mk_lingerrace.py) asked again while a start waits: the old session may reach its standby only then.
++ */
++static bool
++cam_linger_take(unsigned front)
+ {
+-	thread_t thread;
+-	uint32_t waitms = 1500, waited = 0;     /* (mk_livewait.py) */
+-
+-	(void)PE_parse_boot_argn("lv_cam_startwait_ms", &waitms, sizeof(waitms));
+-	/* (mk_camlinger.py) the sensor waiting in standby: the same camera and mode resumes, another ends the wait */
+ 	if (cam_lingering == 1) {
+ 		unsigned lres = front ? 0 : cam_live_fps_next > 90 ? 5 : cam_live_fps_next > 30 ? 4 : 3;
+ 		uint32_t remode = 0;            /* (mk_camremode.py) */
+@@ -3533,11 +3531,28 @@ lv_cam_live_start(unsigned front)
+ 			OSMemoryBarrier();
+ 			cam_live_on = 1;
+ 			printf("LV CAM: live: the %s camera resumes from standby\n", front ? "front" : "main");
+-			return;
++			return true;
+ 		}
+ 		cam_linger_abort = 1;
+ 	}
++	return false;
++}
++
++/* lavender (mk_camlive.py) */
++void
++lv_cam_live_start(unsigned front)
++{
++	thread_t thread;
++	uint32_t waitms = 1500, waited = 0;     /* (mk_livewait.py) */
++
++	(void)PE_parse_boot_argn("lv_cam_startwait_ms", &waitms, sizeof(waitms));
++	if (cam_linger_take(front)) {
++		return;
++	}
+ 	while (!OSCompareAndSwap(0, 1, &cam_busy)) {
++		if (cam_linger_take(front)) {           /* (mk_lingerrace.py) */
++			return;
++		}
+ 		/* (mk_livewait.py) the last live session is still stopping (lens park, sensor off): wait for it */
+ 		if (cam_mode != 2 || cam_live_on || waited >= waitms) {
+ 			printf("LV CAM: live: the camera is busy (waited %u ms)\n", waited);
+diff --git a/iokit/Kernel/arm/LavenderIsp.cpp b/iokit/Kernel/arm/LavenderIsp.cpp
+index 5f2aaf8..8bc6101 100644
+--- a/iokit/Kernel/arm/LavenderIsp.cpp
++++ b/iokit/Kernel/arm/LavenderIsp.cpp
+@@ -701,24 +701,32 @@ isp_arm(void)
+ 		next = now + 1;
+ 	}
+ 	/* lavender (mk_isplock.py): after the sensor's next frame rather than on the timer */
+-	static uint32_t lock = 1, lock_us = 2000, parsed;
++	static uint32_t lock = 1, lock_us = 2000, slew_us = 100, parsed;
+ 	if (!parsed) {
+ 		parsed = 1;
+ 		(void)PE_parse_boot_argn("lv_isp_lock", &lock, sizeof(lock));
+ 		(void)PE_parse_boot_argn("lv_isp_lock_us", &lock_us, sizeof(lock_us));
++		(void)PE_parse_boot_argn("lv_isp_slew_us", &slew_us, sizeof(slew_us));
+ 	}
+-	uint32_t sq = 0;
++	uint32_t sq = 0;                        /* (which frame it was: not needed here) */
+ 	const uint64_t w = lock ? lv_cam_vfe_when(&sq) : 0;
+ 	if (w != 0 && w <= now && now - w < 3 * period) {
+-		uint64_t m = 0, t;
++		/* lavender (mk_isppll.py): an even period, its phase moved a little a tick (uneven stamps lose preview frames) */
++		uint64_t m = 0, most = 0;
+ 		nanoseconds_to_absolutetime((uint64_t)lock_us * 1000, &m);
+-		/* a frame waiting: at once; tulip: once a frame, it may stay untaken (no buffer of iOS's, the CPU path) */
+-		static uint32_t hurried;
+-		const bool waits = sq != s_vfe_lastseq && sq != hurried;
+-		hurried = waits ? sq : hurried;
+-		t = waits ? now + 1 : w + period + m;
+-		if (t > now) {
+-			next = t;
++		nanoseconds_to_absolutetime((uint64_t)slew_us * 1000, &most);
++		if (next > now + 1) {
++			int64_t e = (int64_t)(next - (w + m)) % (int64_t)period;       /* how long after the wanted moment */
++			if (e > (int64_t)(period / 2)) {
++				e -= (int64_t)period;
++			} else if (e < -(int64_t)(period / 2)) {
++				e += (int64_t)period;
++			}
++			int64_t d = -e / 8;
++			d = d > (int64_t)most ? (int64_t)most : d < -(int64_t)most ? -(int64_t)most : d;
++			if ((int64_t)(next - now) + d > 0) {
++				next = (uint64_t)((int64_t)next + d);
++			}
+ 		}
+ 	}
+ 	thread_call_enter_delayed(s_isp_tc, next);
