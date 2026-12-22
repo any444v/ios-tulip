@@ -1,0 +1,16 @@
+--- a/src/compiler/nir/nir_opt_phi_precision.c
++++ b/src/compiler/nir/nir_opt_phi_precision.c
+@@ -338,6 +338,13 @@
+    if ((op == INVALID_OP) || !has_load_const)
+       return op;
+ 
++   /* tulip: the constant is narrowed to 16 bits as a value of the conversion's result: right only where the
++    * conversion keeps the type and starts from 16 bits. phi(u2f32(x), 1.0) became u2f32(phi(x, 0x3c00)) = 15360.0,
++    * and beside an 8-bit source the new phi had sources of two sizes.
++    */
++   if (*bit_size != 16 || (op != nir_op_i2i32 && op != nir_op_f2f32))
++      return INVALID_OP;
++
+    /* If we could otherwise move widening sources, but load_const is
+     * one of the phi sources (and does not have a widening conversion,
+     * but could have a narrowing->widening sequence inserted without

@@ -626,14 +626,22 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
    } else if (!strcmp(op, "mul_hi")) {
       r = is_signed ? nir_imul_high(&c->b, a[0], a[1]) : nir_umul_high(&c->b, a[0], a[1]);
    } else if (!strcmp(op, "popcount")) {
-      r = nir_bit_count(&c->b, a[0]);
+      r = nir_u2uN(&c->b, nir_bit_count(&c->b, a[0]), a[0]->bit_size);
    } else if (!strcmp(op, "clz")) {
-      r = nir_uclz(&c->b, a[0]);
+      /* (NIR counts in 32 bits: a narrower value has that many zeros more there) */
+      const unsigned bits = a[0]->bit_size;
+      r = bits < 32 ? nir_iadd_imm(&c->b, nir_uclz(&c->b, nir_u2u32(&c->b, a[0])), (int)bits - 32)
+                    : nir_uclz(&c->b, a[0]);
+      r = nir_u2uN(&c->b, r, bits);
    } else if (!strcmp(op, "ctz")) {
       /* Metal's ctz returns the type's width when the value is zero */
-      nir_def *lsb = nir_find_lsb(&c->b, a[0]);
-      r = nir_bcsel(&c->b, nir_ieq_imm(&c->b, a[0], 0),
-                    nir_imm_intN_t(&c->b, a[0]->bit_size, a[0]->bit_size), lsb);
+      const unsigned bits = a[0]->bit_size;
+      if (bits < 32) {          /* (a bit just past the value: found when there is no other) */
+         r = nir_find_lsb(&c->b, nir_ior_imm(&c->b, nir_u2u32(&c->b, a[0]), 1u << bits));
+      } else {
+         r = nir_bcsel(&c->b, nir_ieq_imm(&c->b, a[0], 0), nir_imm_int(&c->b, bits), nir_find_lsb(&c->b, a[0]));
+      }
+      r = nir_u2uN(&c->b, r, bits);
    } else if (!strcmp(op, "reverse_bits")) {
       r = nir_bitfield_reverse(&c->b, a[0]);
    } else if (!strcmp(op, "rotate")) {

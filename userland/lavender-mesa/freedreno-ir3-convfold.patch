@@ -1,0 +1,22 @@
+--- a/src/freedreno/ir3/ir3_cf.c
++++ b/src/freedreno/ir3/ir3_cf.c
+@@ -75,9 +75,18 @@
+ all_uses_safe_conv(struct ir3_instruction *conv_src, type_t src_type)
+ {
+    opc_t opc = conv_src->opc;
+-   bool first = true;
++   bool first = true, half = false;
+    foreach_ssa_use (use, conv_src) {
+       opc_t new_opc = opc;
++      /* tulip: the source is given one size of result, so all conversions have to want that one: with a u16u8 and
++       * a u16u32 of the same value the second became a mov.u32u32 from a half register.
++       */
++      if (use->opc == OPC_MOV) {
++         const bool h = type_size(use->cat1.dst_type) <= 16;
++         if (!first && h != half)
++            return false;
++         half = h;
++      }
+       if (!is_safe_conv(use, src_type, &new_opc))
+          return false;
+       /* Check if multiple uses have conflicting requirements on the opcode.

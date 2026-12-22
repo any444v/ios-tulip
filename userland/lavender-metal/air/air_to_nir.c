@@ -627,6 +627,14 @@ air_nir_components(const struct air_type *t)
    return t->kind == AIR_TYPE_VECTOR ? t->count : 1;
 }
 
+/* A vector NIR has no size for (YCC2RGBParams' matrix is built as a <9 x float>) is kept in the next one it has, the
+ * rest undefined: how many components are the value's own is the AIR type's count. */
+static unsigned
+vec_width(unsigned n)
+{
+   return n <= 5 || n == 8 || n == 16 || n > 16 ? n : n < 8 ? 8 : 16;
+}
+
 /* The glsl type a NIR function parameter needs to carry a value of this AIR
  * type, matching what air_nir_bit_size and air_nir_components say the def will
  * be. NIR tracks a value's real type by use, so the only thing that has to be
@@ -824,7 +832,7 @@ air_constant_val(struct air_ctx *c, const struct air_constant *k)
          struct air_ptr p = { .class = AIR_PTR_NONE, .pointee = t->elem };
          return air_val_ptr(c, p);
       }
-      return air_val_ssa(c, nir_undef(&c->b, air_nir_components(t), air_narrow_bits(c, t)));
+      return air_val_ssa(c, nir_undef(&c->b, vec_width(air_nir_components(t)), air_narrow_bits(c, t)));
 
    case AIR_CONST_AGGREGATE: {
       if (t->kind == AIR_TYPE_VECTOR) {
@@ -4694,6 +4702,7 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       if (!x || !y || !mv)
          return false;
       unsigned n = air_nir_components(in->base.type);
+      const unsigned xn = air_nir_components(in->operands[0]->type), yn = air_nir_components(in->operands[1]->type);
       nir_def *comps[NIR_MAX_VEC_COMPONENTS];
       if (n > NIR_MAX_VEC_COMPONENTS)
          return air_error(c, "instruction: a shuffle of %u components", n);
@@ -4733,14 +4742,16 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          }
          if (undef) {
             comps[i] = nir_undef(&c->b, 1, x->bit_size);
-         } else if (sel < x->num_components) {
+         } else if (sel < xn && sel < x->num_components) {
             comps[i] = nir_channel(&c->b, x, sel);
-         } else if (sel - x->num_components < y->num_components) {
-            comps[i] = nir_channel(&c->b, y, sel - x->num_components);
+         } else if (sel >= xn && sel - xn < yn && sel - xn < y->num_components) {
+            comps[i] = nir_channel(&c->b, y, sel - xn);
          } else {
             return air_error(c, "instruction: a shuffle index past its inputs");
          }
       }
+      for (; n < vec_width(n); n++)
+         comps[n] = nir_undef(&c->b, 1, x->bit_size);
       air_set(c, &in->base, air_val_ssa(c, nir_vec(&c->b, comps, n)));
       return true;
    }

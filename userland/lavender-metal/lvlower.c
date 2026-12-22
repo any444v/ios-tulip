@@ -211,9 +211,10 @@ mem32(nir_intrinsic_op intrin, uint8_t bytes, uint8_t bit_size, uint32_t align, 
                                           .align = 4, .shift = nir_mem_access_shift_method_scalar };
    /* stores: 16-bit data in 32-bit words (stgb has no 16-bit form either); a part of a word, or a word not 4-aligned,
     * becomes 32-bit atomic and/or on the words around it (may_lower_unaligned_stores_to_atomics) */
-   if (intrin == nir_intrinsic_store_ssbo && bit_size < 32)
-      return (nir_mem_access_size_align){ .num_components = MAX2(1, MIN2(bytes / 4, 4)), .bit_size = 32, .align = 4,
-                                          .shift = nir_mem_access_shift_method_scalar };
+   if (intrin == nir_intrinsic_store_ssbo)            /* (not aligned: a word at a time, the pass wants no more) */
+      return (nir_mem_access_size_align){ .num_components = nir_combined_align(align, align_offset) < 4 ? 1 :
+                                             MAX2(1, MIN2(bytes / 4, 4)),
+                                          .bit_size = 32, .align = 4, .shift = nir_mem_access_shift_method_scalar };
    return (nir_mem_access_size_align){ .num_components = MAX2(1, MIN2(bytes / (bit_size / 8), 4)),
                                        .bit_size = bit_size, .align = bit_size / 8,
                                        .shift = nir_mem_access_shift_method_scalar };

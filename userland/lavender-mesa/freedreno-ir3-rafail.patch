@@ -1,0 +1,37 @@
+--- a/src/freedreno/ir3/ir3_ra.c
++++ b/src/freedreno/ir3/ir3_ra.c
+@@ -2701,8 +2701,12 @@
+       d("\thalf: %u", max_pressure.half);
+       d("\tshared: %u", max_pressure.shared);
+ 
+-      assert(max_pressure.full <= limit_pressure.full &&
+-             max_pressure.half <= limit_pressure.half);
++      /* tulip: an error, not an assertion: a build without them went on and made code with registers lost */
++      if (max_pressure.full > limit_pressure.full ||
++          max_pressure.half > limit_pressure.half) {
++         d("max pressure exceeded after spilling!");
++         goto fail;
++      }
+       spilled = true;
+    }
+ 
+--- a/src/freedreno/ir3/ir3_spill.c
++++ b/src/freedreno/ir3/ir3_spill.c
+@@ -790,7 +790,7 @@
+          }
+       }
+ 
+-      assert(ctx->cur_pressure.half <= ctx->limit_pressure.half);
++      /* tulip: more than there is: ir3_ra() looks at it again after the spilling and gives the shader up */
+    }
+ 
+    if (ctx->cur_pressure.full > ctx->limit_pressure.full) {
+@@ -810,8 +810,6 @@
+             d("can't spill");
+          }
+       }
+-
+-      assert(ctx->cur_pressure.full <= ctx->limit_pressure.full);
+    }
+ }
+ 
