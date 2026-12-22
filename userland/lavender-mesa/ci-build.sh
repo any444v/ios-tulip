@@ -5,7 +5,13 @@ set -euo pipefail
 # mk-mesa-mac.sh expects to sit next to mesa/ (its patches and redwood-drm)
 cp mesa/mk-mesa-mac.sh .
 # lavender: Mesa with link-time optimisation and tuned for the Gold cores (A73), where backboardd runs
-sed -i '' 's/--buildtype=release -Db_ndebug=true/--buildtype=release -Db_ndebug=true -Db_lto=true -Dc_args=-mcpu=cortex-a73 -Dcpp_args=-mcpu=cortex-a73/' mk-mesa-mac.sh
+# tulip: MESA_LTO=thin is for quick test builds (the full LTO link alone takes 3.5 minutes on one core)
+case ${MESA_LTO:-full} in
+full) LTO="-Db_lto=true" ;;
+thin) LTO="-Db_lto=true -Db_lto_mode=thin" ;;
+*) echo "MESA_LTO: full or thin" >&2; exit 1 ;;
+esac
+sed -i '' "s/--buildtype=release -Db_ndebug=true/--buildtype=release -Db_ndebug=true $LTO -Dc_args=-mcpu=cortex-a73 -Dcpp_args=-mcpu=cortex-a73/" mk-mesa-mac.sh
 grep -n "b_lto" mk-mesa-mac.sh
 sed -i '' 's/venv\/bin\/pip -q install mako pyyaml packaging/venv\/bin\/pip -q install mako pyyaml packaging meson ninja/' mk-mesa-mac.sh
 grep -n "pip -q install" mk-mesa-mac.sh
@@ -23,7 +29,8 @@ bash -x mk-mesa-mac.sh || {
 }
 ccache -s
 echo "slowest build steps, seconds:"
-awk '!/^#/ { printf "%6.1f %s\n", ($2 - $1) / 1000, $4 }' build-mesa/build-*/.ninja_log | sort -rn | head -5
+awk '!/^#/ { printf "%6.1f %s\n", ($2 - $1) / 1000, $4 }' build-mesa/build-*/.ninja_log | sort -rn > build-mesa/times.txt
+head -5 build-mesa/times.txt
 ls -la build-mesa/out
 # lavender: the unstripped library, for the profiler's offsets (not installed on the phone)
 mkdir -p sym

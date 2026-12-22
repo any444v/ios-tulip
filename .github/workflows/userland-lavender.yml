@@ -13,6 +13,10 @@ name: userland
 
 on:
   workflow_dispatch:
+    inputs:
+      mesa_lto:
+        description: full = the build for the phone, thin = a quick test build of a Mesa change
+        default: full
   push:
     branches: [main]
     paths:
@@ -26,6 +30,7 @@ concurrency:
 env:
   BASE_REPO: https://github.com/MakrSas/ios-topaz
   BASE_SHA: e4772911e116ab4ab6c4ac1f38e6106fefe8b483
+  MESA_LTO: ${{ inputs.mesa_lto || 'full' }}
 
 jobs:
   build:
@@ -119,7 +124,7 @@ jobs:
           path: |
             work/build-mesa/out
             work/sym
-          key: mesa-${{ runner.os }}-${{ runner.arch }}-${{ env.XCODE_BUILD }}-${{ hashFiles('work/mesa/**', 'userland/lavender-mesa/ci-build.sh') }}
+          key: mesa-${{ runner.os }}-${{ runner.arch }}-${{ env.XCODE_BUILD }}-${{ env.MESA_LTO }}-${{ hashFiles('work/mesa/**', 'userland/lavender-mesa/ci-build.sh') }}
 
       - name: Mesa's compiled objects from the cache
         id: objects
@@ -127,8 +132,8 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ccache
-          key: mesa-ccache-${{ runner.arch }}-${{ env.XCODE_BUILD }}-${{ hashFiles('work/mesa/**', 'userland/lavender-mesa/ci-build.sh') }}
-          restore-keys: mesa-ccache-${{ runner.arch }}-${{ env.XCODE_BUILD }}-
+          key: mesa-ccache-${{ runner.arch }}-${{ env.XCODE_BUILD }}-${{ env.MESA_LTO }}-${{ hashFiles('work/mesa/**', 'userland/lavender-mesa/ci-build.sh') }}
+          restore-keys: mesa-ccache-${{ runner.arch }}-${{ env.XCODE_BUILD }}-${{ env.MESA_LTO }}-
 
       - name: Mesa's build tools
         if: steps.mesacache.outputs.cache-hit != 'true'
