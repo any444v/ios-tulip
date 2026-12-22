@@ -21,6 +21,9 @@ sed -i '' "s/= \['\$CC/= ['ccache', '\$CC/" mk-mesa-mac.sh
 mkdir -p build-mesa
 # the script puts /opt/homebrew's bison first; on Intel Homebrew lives in /usr/local
 export PATH="$(brew --prefix bison)/bin:$PATH"
+# Mesa's isaspec generator writes the fields of an instruction in the order of a Python set: a fixed seed gives
+# the same encoder, and so the same library, every time
+export PYTHONHASHSEED=0
 ccache -z >/dev/null
 bash -x mk-mesa-mac.sh || {
 	grep -n -E -B3 -A25 "error:|FAILED:" build-mesa/ninja.log 2>/dev/null | head -150
