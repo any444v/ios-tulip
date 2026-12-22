@@ -259,7 +259,7 @@ struct lv_rec {
 unsigned lv_covered(NSArray *records, int w, int h, uint8_t *skip);
 void lv_frame_log(NSArray *passes, NSArray *drawables);
 extern bool lv_frame_timed;              /* its command buffer now: every pass submitted and waited for by itself */
-void lv_frame_took(unsigned pass, double seconds);
+void lv_frame_took(unsigned pass, double seconds, id<MTLTexture> target);
 int lv_capture_on(void);
 uint64_t lv_capture_sum(const struct lvmtl_draw *d, NSArray *keep);
 void lv_capture(LVRenderEncoder *e, const struct lvmtl_pass *p, const struct lvmtl_api *g);

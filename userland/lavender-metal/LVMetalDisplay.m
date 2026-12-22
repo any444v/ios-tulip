@@ -1,5 +1,5 @@
 /*
- * tulip: the display's frames when backboardd draws with Metal (boot-arg lv_metal_procs with backboardd in it).
+ * tulip: the display's frames when backboardd draws with Metal (the default).
  *
  * CoreAnimation draws only what changed since the last frame, into one of two surfaces that take turns, and starts on a
  * surface the panel may still be showing. So, as for OpenGL ES (../lavender-gpu/patch_canvas.py, patch_scanout.py):

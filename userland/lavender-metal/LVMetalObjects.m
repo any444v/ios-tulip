@@ -3576,7 +3576,8 @@ lv_thumb(id enc, unsigned commit)
 				whole &= [self lv_runPass:e gpu:g];
 				g->flush(1);
 				if (lv_frame_timed) {
-					lv_frame_took((unsigned)[_passes indexOfObjectIdenticalTo:e], CFAbsoluteTimeGetCurrent() - p0);
+					lv_frame_took((unsigned)[_passes indexOfObjectIdenticalTo:e], CFAbsoluteTimeGetCurrent() - p0,
+					    e.pass.colorAttachments[0].texture);
 					continue;
 				}
 				id<MTLTexture> pt = e.pass.colorAttachments[0].texture;

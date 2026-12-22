@@ -718,6 +718,17 @@ main(int argc, char **argv)
 			printf("FAIL %s: side %c: the GPU does not work any more\nDEAD\n", name, 'a' + at_side);
 			return 4;
 		}
+		/* (LVAB_DUMP=PREFIX: what each side wrote, to PREFIX.a and PREFIX.b; with one case's name) */
+		const char *dump = getenv("LVAB_DUMP");
+		for (int side = first; dump != NULL && side < last; side++) {
+			char path[256];
+			snprintf(path, sizeof(path), "%s.%c", dump, 'a' + side);
+			FILE *df = fopen(path, "wb");
+			if (df != NULL) {
+				fwrite(out[side], 1, out_n[side], df);
+				fclose(df);
+			}
+		}
 		if (why != NULL) {
 			printf("FAIL %s: side %c: %s\n", name, 'a' + at_side, why);
 			bad++;

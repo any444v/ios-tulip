@@ -3,9 +3,10 @@
  *
  * The kernel names it on the IOAcceleratorES service (xnu 1226: boot-args lv_metal_plugin=LVMetal,
  * lv_metal_class=LVMetalDevice). Metal then loads this bundle and makes an LVMetalDevice. A device is given only
- * to the processes in boot-arg lv_metal_procs (comma list). tulip: * is the default, every process but backboardd (it was
- * AegirPoster,SpringBoard,mediaserverd,nebulad: Maps, the widgets, Photos and WebGL had none). A process that gets none
- * sees a nil init and stays on its GL path.
+ * to the processes in boot-arg lv_metal_procs (comma list). tulip: * is the default, every process (it was
+ * AegirPoster,SpringBoard,mediaserverd,nebulad: Maps, the widgets, Photos and WebGL had none; then all but backboardd, until
+ * the UI was not slower with Metal than with OpenGL ES). lv_metal_procs=*,-backboardd puts the UI back on OpenGL ES. A
+ * process that gets none sees a nil init and stays on its GL path.
  *
  * Stage 1a (this file): find out what Metal and its users ask of a device. Every message the class does not
  * implement is written to stderr ("LVMetal: -selector") and answered with nil/0, so a process walks on
@@ -62,9 +63,13 @@ lv_metal_allowed(void)
 	char list[256];
 	strlcpy(list, lv_procs, sizeof(list));
 	for (char *save = NULL, *t = strtok_r(list, ",", &save); t != NULL; t = strtok_r(NULL, ",", &save)) {
-		/* (*: all but backboardd, which draws the screen with OpenGL ES and must be named to get a device) */
+		/* (-NAME: not this one, whatever else the list says; lv_metal_procs=*,-backboardd draws the UI with OpenGL ES) */
+		if (t[0] == '-' && strcmp(t + 1, me) == 0) {
+			known = 0;
+			break;
+		}
 		/* (~text: every process whose name has it, e.g. ~Poster: the posters and PosterBoard; boot-args stop at 608) */
-		if (strcmp(t, me) == 0 || (strcmp(t, "*") == 0 && strcmp(me, "backboardd") != 0) || (t[0] == '~' && t[1] != 0 && strstr(me, t + 1) != NULL)) {
+		if (strcmp(t, me) == 0 || strcmp(t, "*") == 0 || (t[0] == '~' && t[1] != 0 && strstr(me, t + 1) != NULL)) {
 			known = 1;
 		}
 	}

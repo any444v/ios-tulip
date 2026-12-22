@@ -328,12 +328,38 @@ lv_capture(LVRenderEncoder *e, const struct lvmtl_pass *p, const struct lvmtl_ap
 bool lv_frame_timed;
 static FILE *lv_frame_file;
 
+static int lv_frame_want;       /* the third word: 1 times, 2 also the targets' pixels */
+
+/* t: the pass's first target. With 2, a small one: what it holds now, 6 x 8 of its pixels (32 bits each: as they lie in memory) */
 void
-lv_frame_took(unsigned pass, double seconds)
+lv_frame_took(unsigned pass, double seconds, id<MTLTexture> t)
 {
-	if (lv_frame_file != NULL) {
-		fprintf(lv_frame_file, "  took %u: %.2f ms\n", pass, seconds * 1e3);
+	FILE *f = lv_frame_file;
+	if (f == NULL) {
+		return;
 	}
+	fprintf(f, "  took %u: %.2f ms\n", pass, seconds * 1e3);
+	const struct lvmtl_api *g = lv_gpu();
+	if (lv_frame_want < 2 || g == NULL || ![(id)t isKindOfClass:[LVTexture class]] || [(LVTexture *)t lv_gpuRes] == NULL ||
+	    lv_bpp(t.pixelFormat) != 4 || t.width * t.height > 128 * 128) {
+		return;
+	}
+	const unsigned w = (unsigned)t.width, h = (unsigned)t.height;
+	uint32_t *px = malloc((size_t)w * h * 4);
+	if (px == NULL) {
+		return;
+	}
+	g->texture_download([(LVTexture *)t lv_gpuRes], 0, 0, 0, 0, w, h, px, (size_t)w * 4);
+	fprintf(f, "  holds %u: %p %ux%u fmt %lu levels %lu\n", pass, (__bridge void *)t, w, h, (unsigned long)t.pixelFormat,
+	    (unsigned long)t.mipmapLevelCount);
+	for (unsigned y = 0; y < 8; y++) {
+		fprintf(f, "   ");
+		for (unsigned x = 0; x < 6; x++) {
+			fprintf(f, " %08x", px[(size_t)(h * (2 * y + 1) / 16) * w + w * (2 * x + 1) / 12]);
+		}
+		fprintf(f, "\n");
+	}
+	free(px);
 }
 
 /* a buffer's bytes for one of a draw's pointers or vertex buffers; NULL: not had, or fewer than n */
@@ -426,6 +452,7 @@ lv_frame_log(NSArray *passes, NSArray *drawables)
 		}
 	}
 	lv_frame_timed = timed != 0;
+	lv_frame_want = timed;
 	fprintf(f, "== %d at %.4f: %lu encoders, %lu drawables\n", no++, now, (unsigned long)passes.count, (unsigned long)drawables.count);
 	for (id enc in passes) {
 		if (![enc isKindOfClass:[LVRenderEncoder class]]) {
