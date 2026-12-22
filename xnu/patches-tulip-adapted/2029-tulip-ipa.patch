@@ -1,0 +1,1995 @@
+tulip 2029: the IPA v2.6L (the modem's packet block) and the modem's data session as en1
+
+- TopazIpa.h: the application processor's half of the IPA, set up before the modem starts: the RPM clock, the SMMU
+  streams 0x19c0/0x19c2 (SMR and bank from 1 on, the WLAN's stay), BAM and core reset, the shared memory's canaries,
+  pipes 2-5, header, route and filter tables; QMI service 0x31 both ways, the modem's uplink filter rules. Without it
+  the modem stops ("ipa_util.c ... init_done") once a SIM registers on LTE with the radio online. After the Linux
+  driver of this phone. lv_ipa: 1 with abp=1, else 0
+- the modem's "ipa" power query is answered "on" when our half is set up
+- the data session (DPM, WDA, WDS on QMAP mux 1, IPv4, once NAS says the packet service is there) and
+  bsd/dev/topaz_cell.c, en1: ARP and DHCP answered in the kernel, IPv4 to and from the pipes. Off unless asked for:
+  lv_cell=1 makes en1 and lv:cell 1 / lv:cell 0 over USB begin and end the session, lv_cell=2 begins it by itself;
+  lv_apn names the APN (none: the modem's default profile)
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index a8e5ab9..df0a308 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -109,6 +109,7 @@ bsd/dev/redwood_sta.c		standard
+ bsd/dev/redwood_net.c		standard
+ bsd/dev/redwood_apple80211.c	standard
+ bsd/dev/topaz_sta.c		standard
++bsd/dev/topaz_cell.c		standard
+ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sweet_touch.c			standard
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 6fbe908..6820f67 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -1558,6 +1558,9 @@ ud_rx_done(void)
+ 	} else if (strncmp(cmd, "lv:torch ", 9) == 0) {
+ 		extern void lv_torch_cmd(const char *arg);      /* lavender (mk_torch.py): bsd/dev/sweet_torch.c */
+ 		lv_torch_cmd(cmd + 9);
++	} else if (strncmp(cmd, "lv:cell ", 8) == 0) {
++		extern void lv_cell_cmd(const char *arg);       /* (patch 2029): bsd/dev/topaz_cell.c */
++		lv_cell_cmd(cmd + 8);
+ 	} else if (strncmp(cmd, "lv:camraw", 9) == 0) {
+ 		extern void lv_cam_raw(const char *arg);        /* lavender (mk_camraw1.py): bsd/dev/sweet_cam.c */
+ 		lv_cam_raw(cmd + 9);
+diff --git a/bsd/dev/topaz_cell.c b/bsd/dev/topaz_cell.c
+new file mode 100644
+index 0000000..abf979c
+--- /dev/null
++++ b/bsd/dev/topaz_cell.c
+@@ -0,0 +1,428 @@
++/*
++ * en1: the modem's data session as a network interface iOS will use (patch 2029).
++ *
++ * iOS's own pdp_ip0 belongs to its baseband stack. This is an Ethernet interface between two made-up
++ * stations, us and "the router": the kernel answers what the stack asks of the router - ARP for
++ * any address, DHCP with the settings the network gave the session - and carries IPv4 packets to and
++ * from the modem's IPA pipes (iokit/Kernel/arm/TopazIpa.h). The idea is hakios's drivers/board/cell.c.
++ *
++ * Boot-arg lv_cell: 0 no en1 (the default), 1 en1 is there and "lv:cell 1" over USB starts the
++ * session, 2 the session is started at once. The user's plan has a limit: never on by itself.
++ */
++#include <kern/locks.h>
++#include <kern/thread.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <net/bpf.h>
++#include <net/ethernet.h>
++#include <net/if.h>
++#include <net/if_ether.h>
++#include <net/if_media.h>
++#include <net/if_types.h>
++#include <net/kpi_interface.h>
++#include <netinet/in.h>
++#include <pexpert/pexpert.h>
++#include <sys/kern_event.h>
++#include <sys/kpi_mbuf.h>
++#include <sys/sockio.h>
++#include <sys/systm.h>
++
++extern bool lv_ipa_transmit(const uint8_t *packet, size_t length);
++void lv_cell_input(const uint8_t *packet, size_t length);
++void lv_cell_session(bool up, uint32_t address, uint32_t dns1, uint32_t dns2, uint32_t mtu);
++void lv_cell_cmd(const char *arg);
++void topaz_cell_init(void);
++
++volatile int lv_cell_want;                      /* the session is wanted: TopazIpa.h looks at it */
++
++#define CELL_FRAME          1514
++static const uint8_t cell_us[6] = { 0x02, 0x4C, 0x56, 0x43, 0x4C, 0x01 };
++static const uint8_t cell_router[6] = { 0x02, 0x4C, 0x56, 0x43, 0x4C, 0xFE };
++
++static LCK_GRP_DECLARE(cell_grp, "topaz-cell");
++static LCK_MTX_DECLARE(cell_mtx, &cell_grp);
++static ifnet_t cell_ifp;
++static struct { bool up; uint32_t address, mask, router, dns[2], mtu; } cell_s;         /* host order */
++static uint8_t cell_out[CELL_FRAME];            /* under cell_mtx */
++
++static uint32_t
++rd32(const uint8_t *p)
++{
++	return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
++}
++
++static void
++wr32(uint8_t *p, uint32_t v)
++{
++	p[0] = (uint8_t)(v >> 24);
++	p[1] = (uint8_t)(v >> 16);
++	p[2] = (uint8_t)(v >> 8);
++	p[3] = (uint8_t)v;
++}
++
++static void
++wr16(uint8_t *p, uint32_t v)
++{
++	p[0] = (uint8_t)(v >> 8);
++	p[1] = (uint8_t)v;
++}
++
++/* a frame from "the router" up to the stack (as redwood_net_input() does it) */
++static void
++cell_deliver(const uint8_t *header, const uint8_t *body, size_t length)
++{
++	const size_t whole = ETHER_HDR_LEN + length;
++	struct ifnet_stat_increment_param stats = { .packets_in = 1, .bytes_in = (uint32_t)whole };
++	unsigned int chunks = 1;
++	mbuf_t packet = NULL;
++	char *start;
++
++	if (cell_ifp == NULL || mbuf_allocpacket(MBUF_DONTWAIT, whole, &chunks, &packet) != 0) {
++		return;
++	}
++	if (mbuf_copyback(packet, 0, ETHER_HDR_LEN, header, MBUF_DONTWAIT) != 0 ||
++	    mbuf_copyback(packet, ETHER_HDR_LEN, length, body, MBUF_DONTWAIT) != 0) {
++		mbuf_freem(packet);
++		return;
++	}
++	start = mbuf_data(packet);
++	mbuf_pkthdr_setrcvif(packet, cell_ifp);
++	mbuf_pkthdr_setheader(packet, start);
++	mbuf_pkthdr_adjustlen(packet, -ETHER_HDR_LEN);
++	mbuf_setdata(packet, start + ETHER_HDR_LEN, length);
++	bpf_tap_in(cell_ifp, DLT_EN10MB, packet, start, ETHER_HDR_LEN);
++	ifnet_input(cell_ifp, packet, &stats);
++}
++
++/* a packet of the modem's */
++void
++lv_cell_input(const uint8_t *packet, size_t length)
++{
++	uint8_t header[ETHER_HDR_LEN];
++
++	if (length < 20 || length > ETHERMTU || (packet[0] >> 4) != 4) {
++		return;
++	}
++	memcpy(header, cell_us, 6);
++	memcpy(header + 6, cell_router, 6);
++	wr16(header + 12, ETHERTYPE_IP);
++	cell_deliver(header, packet, length);
++}
++
++/* ARP: every address but our own is the router */
++static size_t
++cell_arp(const uint8_t *f, size_t length, uint8_t *r)
++{
++	const uint8_t *a = f + 14;
++
++	if (length < 42 || rd32(a) != 0x00010800 || a[4] != 6 || a[5] != 4 || a[6] != 0 || a[7] != 1 || rd32(a + 24) == cell_s.address ||
++	    (rd32(a + 14) != cell_s.address && rd32(a + 14) != 0)) {
++		return 0;
++	}
++	memcpy(r, f + 6, 6);
++	memcpy(r + 6, cell_router, 6);
++	wr16(r + 12, ETHERTYPE_ARP);
++	wr32(r + 14, 0x00010800);
++	r[18] = 6;
++	r[19] = 4;
++	wr16(r + 20, 2);
++	memcpy(r + 22, cell_router, 6);
++	memcpy(r + 28, a + 24, 4);
++	memcpy(r + 32, a + 8, 10);
++	return 42;
++}
++
++/* DHCP: is it a whole datagram from port 68 to 67, to everyone or to the router? */
++static const uint8_t *
++cell_dhcp_find(const uint8_t *f, size_t length)
++{
++	const uint8_t *ip = f + 14, *u;
++
++	if (length < 14 + 20 + 8 + 240 || ip[0] != 0x45 || ip[9] != 17 || (ip[6] & 0x3F) != 0 || ip[7] != 0 ||
++	    (rd32(ip + 16) != 0xFFFFFFFFu && rd32(ip + 16) != cell_s.router)) {
++		return NULL;
++	}
++	u = ip + 20;
++	return rd32(u) == (68u << 16 | 67u) ? u + 8 : NULL;
++}
++
++static size_t
++cell_dhcp(const uint8_t *q, const uint8_t *end, uint8_t *r)
++{
++	uint8_t *ip = r + 14, *u = ip + 20, *b = u + 8, *o = b + 240, type = 0;
++	uint32_t wanted = 0, sum = 0;
++	size_t size;
++
++	if (q[0] != 1 || q[1] != 1 || q[2] != 6 || rd32(q + 236) != 0x63825363) {
++		return 0;
++	}
++	for (const uint8_t *p = q + 240; p + 1 < end && *p != 255;) {
++		if (*p == 0) {
++			p++;
++			continue;
++		}
++		if (p + 2 + p[1] > end) {
++			break;
++		}
++		if (p[0] == 53 && p[1] == 1) {
++			type = p[2];
++		} else if (p[0] == 50 && p[1] == 4) {
++			wanted = rd32(p + 2);
++		}
++		p += 2 + p[1];
++	}
++	if (type != 1 && type != 3) {
++		return 0;
++	}
++	const bool no = type == 3 && wanted != 0 && wanted != cell_s.address;
++	bzero(r, 14 + 20 + 8 + 300);
++	b[0] = 2;
++	b[1] = 1;
++	b[2] = 6;
++	memcpy(b + 4, q + 4, 4);
++	memcpy(b + 10, q + 10, 2);
++	memcpy(b + 28, q + 28, 16);
++	wr32(b + 236, 0x63825363);
++	*o++ = 53; *o++ = 1; *o++ = no ? 6 : type == 1 ? 2 : 5;
++	*o++ = 54; *o++ = 4; wr32(o, cell_s.router); o += 4;
++	if (!no) {
++		wr32(b + 16, cell_s.address);
++		wr32(b + 20, cell_s.router);
++		*o++ = 51; *o++ = 4; wr32(o, 86400); o += 4;
++		*o++ = 1; *o++ = 4; wr32(o, cell_s.mask); o += 4;
++		*o++ = 3; *o++ = 4; wr32(o, cell_s.router); o += 4;
++		for (unsigned i = 0; i < 2; i++) {
++			if (cell_s.dns[i] != 0 && i == 0) {
++				*o++ = 6; *o++ = cell_s.dns[1] != 0 ? 8 : 4;
++			}
++			if (cell_s.dns[0] != 0 && cell_s.dns[i] != 0) {
++				wr32(o, cell_s.dns[i]); o += 4;
++			}
++		}
++		if (cell_s.mtu >= 576 && cell_s.mtu <= ETHERMTU) {
++			*o++ = 26; *o++ = 2; wr16(o, cell_s.mtu); o += 2;
++		}
++	}
++	*o++ = 255;
++	size = MAX((size_t)(o - b), 300);
++	wr32(u, 67u << 16 | 68u);
++	wr16(u + 4, (uint32_t)(8 + size));
++	ip[0] = 0x45;
++	wr16(ip + 2, (uint32_t)(28 + size));
++	ip[8] = 64;
++	ip[9] = 17;
++	wr32(ip + 12, cell_s.router);
++	wr32(ip + 16, 0xFFFFFFFFu);
++	for (unsigned i = 0; i < 20; i += 2) {
++		sum += (uint32_t)ip[i] << 8 | ip[i + 1];
++	}
++	sum = (sum & 0xFFFF) + (sum >> 16);
++	sum = (sum & 0xFFFF) + (sum >> 16);
++	wr16(ip + 10, ~sum & 0xFFFF);
++	memcpy(r, q + 28, 6);
++	memcpy(r + 6, cell_router, 6);
++	wr16(r + 12, ETHERTYPE_IP);
++	printf("cell: DHCP %s: %s\n", type == 1 ? "discover" : "request", no ? "refused (another session's address)" : "answered");
++	return 14 + 28 + size;
++}
++
++static errno_t
++cell_output(ifnet_t ifp, mbuf_t packet)
++{
++	uint8_t answer[14 + 28 + 400];
++	size_t length = mbuf_pkthdr_len(packet), back = 0;
++	const uint8_t *q;
++	bool sent = false;
++
++	bpf_tap_out(ifp, DLT_EN10MB, packet, NULL, 0);
++	lck_mtx_lock(&cell_mtx);
++	if (cell_s.up && length >= 14 && length <= sizeof(cell_out) && mbuf_copydata(packet, 0, length, cell_out) == 0) {
++		const uint32_t type = (uint32_t)cell_out[12] << 8 | cell_out[13];
++		const uint32_t to = length >= 34 ? rd32(cell_out + 30) : 0;
++		if (type == ETHERTYPE_ARP) {
++			back = cell_arp(cell_out, length, answer);
++			sent = true;
++		} else if (type == ETHERTYPE_IP && (q = cell_dhcp_find(cell_out, length)) != NULL) {
++			back = cell_dhcp(q, cell_out + length, answer);
++			sent = true;
++		} else if (type == ETHERTYPE_IP && length >= 34 && memcmp(cell_out, cell_router, 6) == 0 && (to >> 28) != 0xE &&
++		    to != 0xFFFFFFFFu && to != (cell_s.address | ~cell_s.mask)) {
++			/* (the Ethernet minimum pads short frames: the IP length counts) */
++			size_t n = (size_t)cell_out[16] << 8 | cell_out[17];
++			sent = n >= 20 && n <= length - 14 && lv_ipa_transmit(cell_out + 14, n);
++		}
++	}
++	lck_mtx_unlock(&cell_mtx);
++	ifnet_stat_increment_out(ifp, sent, sent ? (uint32_t)length : 0, !sent);
++	mbuf_freem(packet);
++	if (back != 0) {
++		cell_deliver(answer, answer + ETHER_HDR_LEN, back - ETHER_HDR_LEN);
++	}
++	return 0;
++}
++
++static errno_t
++cell_ioctl(ifnet_t ifp, u_long command, void *data)
++{
++	const int media[] = { IFM_ETHER | IFM_AUTO };
++	struct ifreq *request = data;
++	struct ifmediareq *m = data;
++	user_addr_t list;
++	errno_t error = 0;
++
++	switch (command) {
++	case SIOCSIFADDR:
++		ifnet_set_flags(ifp, IFF_UP, IFF_UP);
++		break;
++	case SIOCSIFFLAGS:
++		ifnet_set_flags(ifp, (ifnet_flags(ifp) & IFF_UP) ? IFF_RUNNING : 0, IFF_RUNNING);
++		break;
++	case SIOCGIFMEDIA32:
++	case SIOCGIFMEDIA64:
++		list = command == SIOCGIFMEDIA64 ? ((struct ifmediareq64 *)m)->ifmu_ulist :
++		    CAST_USER_ADDR_T(((struct ifmediareq32 *)m)->ifmu_ulist);
++		m->ifm_active = m->ifm_current = media[0];
++		m->ifm_mask = 0;
++		m->ifm_status = IFM_AVALID | (cell_s.up ? IFM_ACTIVE : 0);
++		if (list != USER_ADDR_NULL && m->ifm_count > 0) {
++			error = copyout(media, list, sizeof(media));
++		}
++		m->ifm_count = 1;
++		break;
++	case SIOCGIFDEVMTU:
++		request->ifr_devmtu.ifdm_current = ifnet_mtu(ifp);
++		request->ifr_devmtu.ifdm_max = ETHERMTU;
++		request->ifr_devmtu.ifdm_min = IF_MINMTU;
++		break;
++	case SIOCSIFMTU:
++		error = request->ifr_mtu > ETHERMTU || request->ifr_mtu < IF_MINMTU ? EINVAL : ifnet_set_mtu(ifp, request->ifr_mtu);
++		break;
++	case SIOCADDMULTI:
++	case SIOCDELMULTI:
++		break;
++	default:
++		error = EOPNOTSUPP;
++		break;
++	}
++	return error;
++}
++
++static void
++cell_link(bool up)
++{
++	_Alignas(struct kern_event_msg) char message[sizeof(struct kern_event_msg) + sizeof(struct net_event_data)] = { 0 };
++	struct kern_event_msg *header = (struct kern_event_msg *)message;
++	struct net_event_data *about = (struct net_event_data *)(header + 1);
++
++	if (cell_ifp == NULL) {
++		return;
++	}
++	header->total_size = sizeof(message);
++	header->vendor_code = KEV_VENDOR_APPLE;
++	header->kev_class = KEV_NETWORK_CLASS;
++	header->kev_subclass = KEV_DL_SUBCLASS;
++	header->event_code = up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF;
++	about->if_family = ifnet_family(cell_ifp);
++	about->if_unit = ifnet_unit(cell_ifp);
++	strlcpy(about->if_name, ifnet_name(cell_ifp), IFNAMSIZ);
++	ifnet_event(cell_ifp, header);
++}
++
++/* the session has begun, with these settings, or is over */
++void
++lv_cell_session(bool up, uint32_t address, uint32_t dns1, uint32_t dns2, uint32_t mtu)
++{
++	bool was;
++
++	lck_mtx_lock(&cell_mtx);
++	was = cell_s.up;
++	cell_s.up = up;
++	if (up) {
++		/* a /24 around the address, shorter if the address were its first or its last */
++		unsigned bits = 24;
++		while (bits > 8 && ((address & (0xFFFFFFFFu >> bits)) == 0 || (address & (0xFFFFFFFFu >> bits)) == 0xFFFFFFFFu >> bits)) {
++			bits--;
++		}
++		cell_s.address = address;
++		cell_s.mask = 0xFFFFFFFFu << (32 - bits);
++		cell_s.router = (address & cell_s.mask) | 1;
++		if (cell_s.router == address) {
++			cell_s.router = (address & cell_s.mask) | 2;
++		}
++		cell_s.dns[0] = dns1 != 0 ? dns1 : dns2;
++		cell_s.dns[1] = dns1 != 0 ? dns2 : 0;
++		cell_s.mtu = mtu;
++	}
++	lck_mtx_unlock(&cell_mtx);
++	if (was) {
++		cell_link(false);                       /* (another session: DHCP is to ask anew) */
++	}
++	if (up) {
++		cell_link(true);
++	}
++}
++
++/* lv:cell 0 / lv:cell 1 over USB */
++void
++lv_cell_cmd(const char *arg)
++{
++	lv_cell_want = arg[0] == '1';
++	printf("cell: mobile data is %s%s\n", lv_cell_want ? "wanted" : "off", cell_ifp == NULL ? " (no en1: lv_cell=0)" : "");
++}
++
++void
++topaz_cell_init(void)
++{
++	struct ifnet_init_eparams init = {
++		.ver = IFNET_INIT_CURRENT_VERSION,
++		.len = sizeof(init),
++		.flags = IFNET_INIT_LEGACY | IFNET_INIT_NX_NOAUTO,
++		.uniqueid = "topaz-en1",
++		.uniqueid_len = 9,
++		.name = "en",
++		.unit = 1,
++		.family = IFNET_FAMILY_ETHERNET,
++		.subfamily = IFNET_SUBFAMILY_ANY,
++		.type = IFT_ETHER,
++		.output = cell_output,
++		.demux = ether_demux,
++		.add_proto = ether_add_proto,
++		.del_proto = ether_del_proto,
++		.check_multi = ether_check_multi,
++		.framer_extended = ether_frameout_extended,
++		.ioctl = cell_ioctl,
++		.broadcast_addr = etherbroadcastaddr,
++		.broadcast_len = ETHER_ADDR_LEN,
++	};
++	uint32_t mode = 0;
++	ifnet_t ifp = NULL;
++	errno_t error;
++
++	(void)PE_parse_boot_argn("lv_cell", &mode, sizeof(mode));
++	if (mode == 0) {
++		return;
++	}
++	error = ifnet_allocate_extended(&init, &ifp);
++	if (error != 0) {
++		printf("cell: no interface: error %d\n", error);
++		return;
++	}
++	ifnet_set_capabilities_enabled(ifp, 0, -1);
++	ifnet_set_addrlen(ifp, ETHER_ADDR_LEN);
++	ifnet_set_baudrate(ifp, 100 * 1000 * 1000);
++	ifnet_set_mtu(ifp, ETHERMTU);
++	ifnet_set_flags(ifp, IFF_BROADCAST | IFF_MULTICAST | IFF_SIMPLEX, 0xffff);
++	ifnet_set_hdrlen(ifp, ETHER_HDR_LEN);
++	ifnet_set_offload(ifp, 0);
++	error = ifnet_attach(ifp, NULL);
++	if (error != 0) {
++		printf("cell: the interface is not attached: error %d\n", error);
++		ifnet_release(ifp);
++		return;
++	}
++	ifnet_set_lladdr(ifp, cell_us, ETHER_ADDR_LEN);
++	bpfattach(ifp, DLT_EN10MB, ETHER_HDR_LEN);
++	cell_ifp = ifp;
++	lv_cell_want = mode >= 2;
++	printf("cell: en1 is there; mobile data %s\n", lv_cell_want ? "wanted" : "off until lv:cell 1");
++}
+diff --git a/iokit/Kernel/arm/TopazIpa.h b/iokit/Kernel/arm/TopazIpa.h
+new file mode 100644
+index 0000000..987f07c
+--- /dev/null
++++ b/iokit/Kernel/arm/TopazIpa.h
+@@ -0,0 +1,1324 @@
++/*
++ * The IPA (the packet block between the modem and the application processor), version 2.6L of the
++ * SDM636/660, and the modem's data session (patch 2029). Included by TopazModem.cpp only.
++ *
++ * Written after the Linux driver of this phone (drivers/net/ipa with the v2.6L work of the
++ * sdm660-mainline tree, drivers/dma/qcom/bam_dma.c); register values are the ones it writes.
++ *
++ * Why: the modem's own IPA driver waits for the application processor's half. Without it the
++ * modem stops with "ipa_util.c: IPA Assert ... init_done" as soon as a SIM registers on LTE.
++ *
++ *   1. ipa_hw_init(), before the modem is started: the clock (RPM), the SMMU streams, the core's and
++ *      the BAM's reset, the shared memory's canaries, the pipes: 3 commands, 2 LAN in (statuses),
++ *      4 to the modem, 5 from the modem; then the header, route and filter tables by commands.
++ *   2. QMI service 0x31 both ways: we tell the modem where its part of the shared memory is
++ *      (INIT_DRIVER), it loads the microcontroller and gives us its uplink filter rules.
++ *   3. With lv_cell=1 the data session: DPM (which pipes), WDA (QMAP), WDS (mux 1, IPv4), once NAS
++ *      says the modem is registered and attached. bsd/dev/topaz_cell.c shows it to iOS as en1.
++ *
++ * Boot-args: lv_ipa (1 with abp=1, else 0), lv_cell (0: no data session), lv_apn (none: the
++ * modem's default profile). Nothing here says an address of the user's in the log.
++ */
++#define IPA_REG_PA          0x147C0000ull
++#define IPA_SRAM_PA         0x147C5000ull
++#define IPA_BAM_PA          0x14784000ull
++#define IPA_REG_SIZE        0x2000u
++#define IPA_SRAM_SIZE       0x2000u
++#define IPA_BAM_SIZE        0x27000u
++#define IPA_SID             0x19C0u             /* the core and its BAM; 0x19C2: the microcontroller */
++#define IPA_SID_MASK        0x2u
++#define IPA_RPM_TYPE        0x00617069u         /* "ipa" */
++#define IPA_RPM_KHZ         0x007a484bu         /* "KHz" */
++
++/* pipes: ours, then the modem's */
++#define IPA_P_LAN_RX        2
++#define IPA_P_CMD           3
++#define IPA_P_TX            4
++#define IPA_P_RX            5
++#define IPA_P_MDM_TX        6
++#define IPA_P_MDM_LAN_RX    8
++
++/* the shared memory (v2.6L), offsets from its base */
++#define IPA_M_V4_FILTER     0x288u
++#define IPA_M_V6_FILTER     0x2E8u
++#define IPA_M_FILTER_SIZE   0x58u
++#define IPA_M_V4_ROUTE      0x348u
++#define IPA_M_V6_ROUTE      0x388u
++#define IPA_M_ROUTE_SIZE    0x3Cu
++#define IPA_M_HEADER        0x3C8u
++#define IPA_M_HEADER_SIZE   0x140u
++#define IPA_M_ZIP           0x510u
++#define IPA_M_ZIP_SIZE      0x200u
++#define IPA_M_MODEM         0x714u
++#define IPA_M_MODEM_SIZE    0x18E8u
++#define IPA_MODEM_ROUTES    7u                  /* entries 0..6 are the modem's, 7..14 ours */
++#define IPA_ROUTES          15u
++#define IPA_WAN_ROUTE       8u
++#define IPA_FILTERS         21u                 /* pipes 0..20 after the bitmap */
++
++/* immediate commands */
++#define IPA_C_V4_FILTER     0x3
++#define IPA_C_V6_FILTER     0x4
++#define IPA_C_V4_ROUTE      0x7
++#define IPA_C_V6_ROUTE      0x8
++#define IPA_C_HDR_LOCAL     0x9
++#define IPA_C_HDR_SYSTEM    0xA
++#define IPA_C_REG_WRITE     0xC
++#define IPA_C_DMA_MEM       0x13
++
++/* BAM v1.7 */
++#define BAM_CTRL            0x0u
++#define BAM_DESC_TRSHLD     0x8u
++#define BAM_IRQ_STTS        0x14u
++#define BAM_IRQ_CLR         0x18u
++#define BAM_IRQ_EN          0x1Cu
++#define BAM_CNFG_BITS       0x7Cu
++#define BAM_REVISION        0x1000u
++#define BAM_NUM_PIPES       0x1008u
++#define BAM_SRCS_MSK_EE     0x3004u
++#define BAM_P(n, r)         (0x13000u + 0x1000u * (n) + (r))
++#define BAM_P_CTRL          0x0u
++#define BAM_P_RST           0x4u
++#define BAM_P_IRQ_STTS      0x10u
++#define BAM_P_IRQ_CLR       0x14u
++#define BAM_P_IRQ_EN        0x18u
++#define BAM_P_SW_OFSTS      0x800u
++#define BAM_P_EVNT_REG      0x818u
++#define BAM_P_FIFO_ADDR     0x81Cu
++#define BAM_P_FIFO_SIZES    0x820u
++#define BAM_P_EVNT_TRSHLD   0x828u
++#define BAM_D_INT           0x8000u
++#define BAM_D_EOT           0x4000u
++#define BAM_D_IMM           0x0100u
++
++struct bam_desc { uint32_t addr; uint16_t size, flags; };
++
++#define IPA_RING            256u                /* descriptors of one pipe */
++#define IPA_CMD_SLOTS       64u
++#define IPA_RULE_MAX        256u                /* one filter rule at most */
++#define IPA_FLT_MAX         64u                 /* rules in one request of the modem */
++#define IPA_RULES_SIZE      ((IPA_FLT_MAX + 2) * IPA_RULE_MAX)
++#define IPA_TX_SLOTS        128u
++#define IPA_TX_SLOT_SIZE    2048u
++#define IPA_WAN_BUFS        32u
++#define IPA_WAN_BUF_SIZE    0x7FF8u             /* what a descriptor holds; the modem's largest aggregate is 63 * 512 */
++#define IPA_WAN_BUF_STEP    0x8000u
++#define IPA_LAN_BUFS        16u
++#define IPA_LAN_BUF_SIZE    0x2000u
++#define IPA_STATUS_LEN      32u
++#define IPA_MUX             1u                  /* the QMAP mux id of our session */
++
++/* one of our pipes; head and tail in descriptors */
++struct ipa_pipe {
++	unsigned n;
++	bool in;                                    /* from the IPA to memory */
++	volatile struct bam_desc *ring;
++	uint64_t ring_pa;
++	uint32_t head, tail;
++	uint8_t *buf;                               /* its buffers, one behind the other */
++	uint64_t buf_pa;
++	uint32_t bufs, buf_size, buf_step;
++};
++
++static volatile uint8_t *ipa_regs, *ipa_sram, *ipa_bam;
++static struct ipa_pipe ipa_cmd_p, ipa_lan_p, ipa_tx_p, ipa_rx_p;
++static uint32_t ipa_mem_base;                   /* of our part of the shared memory */
++static int ipa_state;                           /* 0 not tried or off, 1 the hardware is set up, -1 failed */
++static uint8_t *ipa_cmd_va, *ipa_tab_va;
++static uint64_t ipa_cmd_pa, ipa_tab_pa;
++static uint32_t ipa_cmd_n;
++static IOLock *ipa_tx_lock;
++
++/* the tables' page: offsets */
++#define IPA_T_ZERO          0x0000u             /* 8 KB of zeros: the empty rule, what memory is cleared with */
++#define IPA_T_V4_FILTER     0x2000u
++#define IPA_T_V6_FILTER     0x2080u
++#define IPA_T_ROUTE         0x2100u
++#define IPA_T_R_MODEM       0x2180u             /* route rule: everything to the modem's LAN pipe */
++#define IPA_T_R_WAN         0x2200u             /* route rule: everything to our WAN pipe */
++#define IPA_T_F_UP          0x2280u             /* filter rule of our uplink pipe until the modem gives its own */
++#define IPA_T_F_DOWN        0x2300u             /* filter rule of the modem's pipe: to route entry IPA_WAN_ROUTE */
++#define IPA_T_HEADER        0x3000u             /* the header table: one QMAP header */
++#define IPA_T_CTX           0x3800u             /* the header processing context */
++#define IPA_T_RULES         0x4000u             /* the modem's uplink rules: [bank][v4, v6] */
++#define IPA_T_SIZE          (IPA_T_RULES + 4 * IPA_RULES_SIZE)
++
++static struct {
++	uint32_t tx, tx_drop, rx, rx_bytes, rx_bufs, lan_bufs, statuses, skipped, dropped, bad, qmap_cmd, other_mux, exceptions;
++} ipa_n;
++
++static inline uint32_t ipa_r(uint32_t o) { return *(volatile uint32_t *)(ipa_regs + o); }
++static inline void ipa_w(uint32_t o, uint32_t v) { mb(); *(volatile uint32_t *)(ipa_regs + o) = v; mb(); }
++static inline uint32_t bam_r(uint32_t o) { return *(volatile uint32_t *)(ipa_bam + o); }
++static inline void bam_w(uint32_t o, uint32_t v) { mb(); *(volatile uint32_t *)(ipa_bam + o) = v; mb(); }
++
++static inline void
++ipa_le32(uint8_t *p, uint32_t v)
++{
++	memcpy(p, &v, 4);
++}
++
++static inline uint32_t
++ipa_get32(const uint8_t *p)
++{
++	uint32_t v;
++	memcpy(&v, p, 4);
++	return v;
++}
++
++/* ---- the BAM's pipes */
++
++static bool
++ipa_pipe_init(struct ipa_pipe *p, unsigned n, bool in, uint32_t bufs, uint32_t size, uint32_t step)
++{
++	bzero(p, sizeof(*p));
++	p->n = n;
++	p->in = in;
++	p->ring = (volatile struct bam_desc *)pool_alloc(IPA_RING * sizeof(struct bam_desc), &p->ring_pa);
++	if (p->ring == NULL) {
++		return false;
++	}
++	if (bufs != 0) {
++		p->buf = (uint8_t *)pool_alloc((uint64_t)bufs * step, &p->buf_pa);
++		if (p->buf == NULL) {
++			return false;
++		}
++	}
++	p->bufs = bufs;
++	p->buf_size = size;
++	p->buf_step = step;
++	bam_w(BAM_P(n, BAM_P_RST), 1);
++	bam_w(BAM_P(n, BAM_P_RST), 0);
++	bam_w(BAM_P(n, BAM_P_FIFO_ADDR), (uint32_t)p->ring_pa);
++	bam_w(BAM_P(n, BAM_P_FIFO_SIZES), IPA_RING * (uint32_t)sizeof(struct bam_desc));
++	bam_w(BAM_P(n, BAM_P_EVNT_TRSHLD), 0x10);
++	bam_w(BAM_P(n, BAM_P_IRQ_EN), 0x31);
++	bam_w(BAM_SRCS_MSK_EE, bam_r(BAM_SRCS_MSK_EE) | (1u << n));
++	bam_w(BAM_P(n, BAM_P_CTRL), (1u << 1) | (1u << 5) | (in ? 1u << 3 : 0));       /* enabled, system mode, direction */
++	return true;
++}
++
++/* where the hardware is in the ring; its interrupt bits are taken away on the way */
++static uint32_t
++ipa_pipe_at(struct ipa_pipe *p)
++{
++	uint32_t s = bam_r(BAM_P(p->n, BAM_P_IRQ_STTS));
++	if (s != 0) {
++		bam_w(BAM_P(p->n, BAM_P_IRQ_CLR), s);
++	}
++	uint32_t at = (bam_r(BAM_P(p->n, BAM_P_SW_OFSTS)) & 0xFFFF) / (uint32_t)sizeof(struct bam_desc);
++	mb();
++	return at < IPA_RING ? at : 0;
++}
++
++/* one descriptor more; the doorbell is the caller's */
++static void
++ipa_pipe_put(struct ipa_pipe *p, uint64_t pa, uint32_t size, uint32_t flags)
++{
++	volatile struct bam_desc *d = &p->ring[p->tail];
++	d->addr = (uint32_t)pa;
++	d->size = (uint16_t)size;
++	d->flags = (uint16_t)flags;
++	p->tail = (p->tail + 1) % IPA_RING;
++}
++
++static void
++ipa_pipe_ring(struct ipa_pipe *p)
++{
++	bam_w(BAM_P(p->n, BAM_P_EVNT_REG), p->tail * (uint32_t)sizeof(struct bam_desc));
++}
++
++/* the buffers of a pipe into memory; the slot of a descriptor is its place in the ring modulo the buffers */
++static void
++ipa_pipe_fill(struct ipa_pipe *p)
++{
++	for (uint32_t i = 0; i < p->bufs; i++) {
++		ipa_pipe_put(p, p->buf_pa + (uint64_t)i * p->buf_step, p->buf_size, BAM_D_INT);
++	}
++	ipa_pipe_ring(p);
++}
++
++/* ---- immediate commands: one descriptor each, waited for */
++
++static bool
++ipa_command(uint32_t op, const uint32_t w[4])
++{
++	uint32_t slot = ipa_cmd_n++ % IPA_CMD_SLOTS;
++	memcpy(ipa_cmd_va + slot * 16, w, 16);
++	mb();
++	ipa_pipe_put(&ipa_cmd_p, ipa_cmd_pa + slot * 16, op, BAM_D_IMM | BAM_D_EOT);
++	ipa_pipe_ring(&ipa_cmd_p);
++	for (unsigned n = 0; n < 20000; n++) {
++		if (ipa_pipe_at(&ipa_cmd_p) == ipa_cmd_p.tail) {
++			ipa_cmd_p.head = ipa_cmd_p.tail;
++			return true;
++		}
++		IODelay(5);
++	}
++	LOG("ipa: command %#x is not taken: ring at %u, ours %u; BAM %08x, pipe %08x", op, ipa_pipe_at(&ipa_cmd_p), ipa_cmd_p.tail,
++	    bam_r(BAM_IRQ_STTS), bam_r(BAM_P(IPA_P_CMD, BAM_P_CTRL)));
++	return false;
++}
++
++/* memory to the shared memory */
++static bool
++ipa_mem_put(uint32_t offset, uint64_t pa, uint32_t size)
++{
++	const uint32_t w[4] = { size << 16, (uint32_t)pa, (offset + ipa_mem_base) & 0xFFFF, 0 };
++	return ipa_command(IPA_C_DMA_MEM, w);
++}
++
++static bool
++ipa_table_init(uint32_t op, uint32_t offset, uint32_t size, uint64_t pa)
++{
++	const bool v6 = op == IPA_C_V6_FILTER || op == IPA_C_V6_ROUTE;
++	const uint32_t w[4] = { (uint32_t)pa, size | (offset + ipa_mem_base) << (v6 ? 16 : 12), 0, 0 };
++	return ipa_command(op, w);
++}
++
++/* ---- rules: a header word, then the equations the header's bits name, a zero word behind the last rule */
++
++/* one 32-bit comparison with a mask of zero, the IPv4 destination: matches every packet */
++static uint8_t *
++ipa_rule_all(uint8_t *p, uint32_t header)
++{
++	ipa_le32(p, header | 4);
++	ipa_le32(p + 4, 16);
++	ipa_le32(p + 8, 0);
++	ipa_le32(p + 12, 0);
++	return p + 16;
++}
++
++/* reads the modem's request byte by byte; bad once it ran out */
++struct ipa_reader { const uint8_t *p; uint32_t n; bool bad; };
++
++static uint32_t
++ipa_take(struct ipa_reader *r, unsigned bytes)
++{
++	uint32_t v = 0;
++	if (r->bad || r->n < bytes) {
++		r->bad = true;
++		return 0;
++	}
++	for (unsigned i = 0; i < bytes; i++) {
++		v |= (uint32_t)r->p[i] << (8 * i);
++	}
++	r->p += bytes;
++	r->n -= bytes;
++	return v;
++}
++
++static void
++ipa_take_bytes(struct ipa_reader *r, uint8_t *to, unsigned bytes)
++{
++	if (r->bad || r->n < bytes) {
++		r->bad = true;
++		bzero(to, bytes);
++		return;
++	}
++	memcpy(to, r->p, bytes);
++	r->p += bytes;
++	r->n -= bytes;
++}
++
++struct ipa_eq32 { uint8_t offset; uint32_t mask, value; };
++struct ipa_spec {                               /* ipa_filter_spec of the QMI service */
++	uint32_t id, ip;                            /* ip: 0 IPv4, 1 IPv6 */
++	uint16_t bitmap;
++	uint8_t tos_has, tos, proto_has, proto, n_range;
++	struct { uint8_t offset; uint16_t low, high; } range[2];
++	uint8_t n_meq32;
++	struct ipa_eq32 meq32[2];
++	uint8_t tc_has, tc, flow_has;
++	uint32_t flow;
++	uint8_t eq16_has, eq16_offset;
++	uint16_t eq16;
++	uint8_t eq32_has, eq32_offset;
++	uint32_t eq32;
++	uint8_t n_ihl32;
++	struct ipa_eq32 ihl32[2];
++	uint8_t n_meq128;
++	struct { uint8_t offset, mask[16], value[16]; } meq128[2];
++	uint8_t meta_has;
++	struct ipa_eq32 meta;
++	uint8_t frag_has;
++	uint32_t action;
++	uint8_t route_has;
++	uint32_t route;
++	uint8_t mux_has;
++	uint32_t mux;
++};
++
++static void
++ipa_take_eq32(struct ipa_reader *r, struct ipa_eq32 *e)
++{
++	e->offset = (uint8_t)ipa_take(r, 1);
++	e->mask = ipa_take(r, 4);
++	e->value = ipa_take(r, 4);
++}
++
++static void
++ipa_take_spec(struct ipa_reader *r, struct ipa_spec *s)
++{
++	s->id = ipa_take(r, 4);
++	s->ip = ipa_take(r, 4);
++	s->bitmap = (uint16_t)ipa_take(r, 2);
++	s->tos_has = (uint8_t)ipa_take(r, 1);
++	s->tos = (uint8_t)ipa_take(r, 1);
++	s->proto_has = (uint8_t)ipa_take(r, 1);
++	s->proto = (uint8_t)ipa_take(r, 1);
++	s->n_range = (uint8_t)ipa_take(r, 1);
++	for (unsigned i = 0; i < 2; i++) {
++		s->range[i].offset = (uint8_t)ipa_take(r, 1);
++		s->range[i].low = (uint16_t)ipa_take(r, 2);
++		s->range[i].high = (uint16_t)ipa_take(r, 2);
++	}
++	s->n_meq32 = (uint8_t)ipa_take(r, 1);
++	ipa_take_eq32(r, &s->meq32[0]);
++	ipa_take_eq32(r, &s->meq32[1]);
++	s->tc_has = (uint8_t)ipa_take(r, 1);
++	s->tc = (uint8_t)ipa_take(r, 1);
++	s->flow_has = (uint8_t)ipa_take(r, 1);
++	s->flow = ipa_take(r, 4);
++	s->eq16_has = (uint8_t)ipa_take(r, 1);
++	s->eq16_offset = (uint8_t)ipa_take(r, 1);
++	s->eq16 = (uint16_t)ipa_take(r, 2);
++	s->eq32_has = (uint8_t)ipa_take(r, 1);
++	s->eq32_offset = (uint8_t)ipa_take(r, 1);
++	s->eq32 = ipa_take(r, 4);
++	s->n_ihl32 = (uint8_t)ipa_take(r, 1);
++	ipa_take_eq32(r, &s->ihl32[0]);
++	ipa_take_eq32(r, &s->ihl32[1]);
++	s->n_meq128 = (uint8_t)ipa_take(r, 1);
++	for (unsigned i = 0; i < 2; i++) {
++		s->meq128[i].offset = (uint8_t)ipa_take(r, 1);
++		ipa_take_bytes(r, s->meq128[i].mask, 16);
++		ipa_take_bytes(r, s->meq128[i].value, 16);
++	}
++	s->meta_has = (uint8_t)ipa_take(r, 1);
++	ipa_take_eq32(r, &s->meta);
++	s->frag_has = (uint8_t)ipa_take(r, 1);
++	s->action = ipa_take(r, 4);
++	s->route_has = (uint8_t)ipa_take(r, 1);
++	s->route = ipa_take(r, 4);
++	s->mux_has = (uint8_t)ipa_take(r, 1);
++	s->mux = ipa_take(r, 4);
++}
++
++/* a rule is written into memory as bytes at `at` from its start; every equation is padded to four */
++struct ipa_writer { uint8_t *p; uint32_t n; };
++
++static void
++ipa_put(struct ipa_writer *w, uint32_t v, unsigned bytes)
++{
++	for (unsigned i = 0; i < bytes; i++) {
++		w->p[w->n++] = (uint8_t)(v >> (8 * i));
++	}
++}
++
++static void
++ipa_pad(struct ipa_writer *w)
++{
++	while (w->n & 3) {
++		w->p[w->n++] = 0;
++	}
++}
++
++static void
++ipa_put_eq32(struct ipa_writer *w, const struct ipa_eq32 *e)
++{
++	/* (the offset is one byte and what follows is not aligned: as the Linux driver has it) */
++	ipa_put(w, e->offset, 1);
++	ipa_put(w, e->mask, 4);
++	ipa_put(w, e->value, 4);
++	ipa_pad(w);
++}
++
++static uint32_t
++ipa_rule_spec(uint8_t *to, const struct ipa_spec *s)
++{
++	struct ipa_writer w = { to, 0 };
++	ipa_put(&w, s->bitmap | (s->action & 0x1F) << 16 | (s->route & 0x1F) << 21 | 1u << 26 /* the header stays */, 4);
++	if (s->tos_has) {
++		ipa_put(&w, s->tos, 1);
++		ipa_pad(&w);
++	}
++	if (s->proto_has) {
++		ipa_put(&w, s->proto, 1);
++		ipa_pad(&w);
++	}
++	for (unsigned i = 0; i < MIN(s->n_meq32, 2); i++) {
++		ipa_put_eq32(&w, &s->meq32[i]);
++	}
++	for (unsigned i = 0; i < MIN(s->n_range, 2); i++) {
++		ipa_put(&w, s->range[i].offset, 1);
++		ipa_put(&w, s->range[i].high, 2);
++		ipa_put(&w, s->range[i].low, 2);
++		ipa_pad(&w);
++	}
++	if (s->eq16_has) {
++		ipa_put(&w, s->eq16_offset, 1);
++		ipa_put(&w, s->eq16, 2);
++		ipa_pad(&w);
++	}
++	if (s->eq32_has) {
++		ipa_put(&w, s->eq32_offset, 1);
++		ipa_put(&w, s->eq32, 4);
++		ipa_pad(&w);
++	}
++	if (s->n_ihl32 != 0) {
++		ipa_put_eq32(&w, &s->ihl32[0]);
++	}
++	for (unsigned i = 0; i < MIN(s->n_meq128, 2); i++) {
++		ipa_put(&w, s->meq128[i].offset, 1);
++		for (unsigned k = 0; k < 16; k++) {
++			ipa_put(&w, s->meq128[i].mask[k], 1);
++		}
++		for (unsigned k = 0; k < 16; k++) {
++			ipa_put(&w, s->meq128[i].value[k], 1);
++		}
++		ipa_pad(&w);
++	}
++	if (s->tc_has) {
++		ipa_put(&w, s->tc, 1);
++		ipa_pad(&w);
++	}
++	if (s->flow_has) {
++		ipa_put(&w, s->flow, 4);
++	}
++	if (s->n_ihl32 > 1) {
++		ipa_put_eq32(&w, &s->ihl32[1]);
++	}
++	if (s->meta_has) {
++		ipa_put_eq32(&w, &s->meta);
++	}
++	return w.n;
++}
++
++/* ---- the modem's uplink rules (QMI INSTALL_FILTER_RULE) */
++
++static unsigned ipa_bank;                       /* the half of IPA_T_RULES the hardware does not read */
++
++/*
++ * The rules of one request, for IPv4 and IPv6, onto our uplink pipe; behind them a rule for everything else,
++ * to the modem's route entry 2. ids: the rules' names, for the answer. Returns how many rules there were.
++ */
++static uint32_t
++ipa_rules_install(const uint8_t *tlv, uint32_t len, uint32_t ids[IPA_FLT_MAX])
++{
++	static struct ipa_spec s;                   /* (the modem thread only) */
++	struct ipa_reader r = { tlv, len, false };
++	uint32_t count = ipa_take(&r, 1), taken[2] = { 0, 0 }, skipped = 0;
++	uint8_t *set[2];
++	uint32_t at[2] = { 0, 0 };
++
++	if (count > IPA_FLT_MAX) {
++		count = IPA_FLT_MAX;
++	}
++	for (unsigned v = 0; v < 2; v++) {
++		set[v] = ipa_tab_va + IPA_T_RULES + (2 * ipa_bank + v) * IPA_RULES_SIZE;
++		bzero(set[v], IPA_RULES_SIZE);
++	}
++	for (uint32_t i = 0; i < count; i++) {
++		ipa_take_spec(&r, &s);
++		if (r.bad) {
++			LOG("ipa: rule %u of %u is cut short (%u bytes in all)", i, count, len);
++			count = i;
++			break;
++		}
++		ids[i] = s.id;
++		if (s.ip > 1 || !s.route_has || s.route >= IPA_MODEM_ROUTES || (s.mux_has && s.mux > 1)) {
++			skipped++;
++			continue;
++		}
++		at[s.ip] += ipa_rule_spec(set[s.ip] + at[s.ip], &s);
++		taken[s.ip]++;
++	}
++	for (unsigned v = 0; v < 2; v++) {
++		if (taken[v] == 0) {
++			continue;
++		}
++		(void)ipa_rule_all(set[v] + at[v], 2u << 21);        /* (a zero word follows: the set was cleared) */
++		mb();
++		const uint32_t table = v == 0 ? IPA_T_V4_FILTER : IPA_T_V6_FILTER, slot = (1 + IPA_P_TX) * 4;
++		ipa_le32(ipa_tab_va + table + slot, (uint32_t)(ipa_tab_pa + (uint64_t)(set[v] - ipa_tab_va)));
++		if (!ipa_mem_put((v == 0 ? IPA_M_V4_FILTER : IPA_M_V6_FILTER) + slot, ipa_tab_pa + table + slot, 4)) {
++			break;
++		}
++	}
++	if (taken[0] != 0 || taken[1] != 0) {
++		ipa_bank ^= 1;
++	}
++	LOG("ipa: %u uplink rules of the modem: %u IPv4 and %u IPv6 installed, %u left out", count, taken[0], taken[1], skipped);
++	return count;
++}
++
++/* ---- the hardware */
++
++static void
++ipa_canary(uint32_t offset, unsigned words)
++{
++	for (unsigned i = 1; i <= words; i++) {
++		*(volatile uint32_t *)(ipa_sram + ipa_mem_base + offset - 4 * i) = 0xDEADBEEF;
++	}
++}
++
++static bool lv_a2_stream(uint32_t sid, uint32_t mask, const char *name);
++extern "C" bool lv_rpm_scaling(void);           /* TopazRpm.cpp: the RPM takes clock votes */
++extern "C" bool topaz_rpm_write(uint32_t set, uint32_t type, uint32_t id, uint32_t key, uint32_t value);
++
++static bool
++ipa_tables(void)
++{
++	uint8_t *t = ipa_tab_va;
++	const uint64_t pa = ipa_tab_pa;
++
++	(void)ipa_rule_all(t + IPA_T_R_MODEM, IPA_P_MDM_LAN_RX << 16 | 1u << 21);
++	(void)ipa_rule_all(t + IPA_T_R_WAN, IPA_P_RX << 16 | 1u << 21);
++	(void)ipa_rule_all(t + IPA_T_F_UP, IPA_MODEM_ROUTES << 21);
++	(void)ipa_rule_all(t + IPA_T_F_DOWN, IPA_WAN_ROUTE << 21);
++	for (unsigned v = 0; v < 2; v++) {
++		uint8_t *f = t + (v == 0 ? IPA_T_V4_FILTER : IPA_T_V6_FILTER);
++		ipa_le32(f, 0x1FFFFFu << 1);
++		for (unsigned i = 0; i < IPA_FILTERS; i++) {
++			ipa_le32(f + 4 + 4 * i, (uint32_t)(pa + (i == IPA_P_TX ? IPA_T_F_UP : i == IPA_P_MDM_TX ? IPA_T_F_DOWN : IPA_T_ZERO)));
++		}
++	}
++	/* a packet can be hashed into any entry: all lead somewhere until the modem writes its own */
++	for (unsigned i = 0; i < IPA_ROUTES; i++) {
++		ipa_le32(t + IPA_T_ROUTE + 4 * i, (uint32_t)(pa + (i == IPA_WAN_ROUTE ? IPA_T_R_WAN : IPA_T_R_MODEM)));
++	}
++	t[IPA_T_HEADER + 1] = IPA_MUX;              /* a QMAP header: flags, mux id, length (the IPA fills it in) */
++	ipa_le32(t + IPA_T_CTX, 1u | 1u << 8 | 4u << 16);        /* add a header of 4 bytes */
++	ipa_le32(t + IPA_T_CTX + 4, (uint32_t)(pa + IPA_T_HEADER));
++	mb();
++
++	const uint32_t sys[4] = { (uint32_t)(pa + IPA_T_HEADER), 0, 0, 0 };
++	const uint32_t local[4] = { (uint32_t)(pa + IPA_T_ZERO), IPA_M_HEADER_SIZE | (IPA_M_HEADER + ipa_mem_base) << 12, 0, 0 };
++	const uint32_t ctx[4] = { 0x5D8u << 16, (uint32_t)(pa + IPA_T_CTX), ~31u, 0 };
++	return ipa_command(IPA_C_HDR_SYSTEM, sys) &&
++	    ipa_command(IPA_C_HDR_LOCAL, local) &&
++	    ipa_mem_put(IPA_M_ZIP, pa + IPA_T_ZERO, IPA_M_ZIP_SIZE) &&
++	    ipa_mem_put(IPA_M_MODEM, pa + IPA_T_ZERO, IPA_M_MODEM_SIZE) &&
++	    ipa_command(IPA_C_REG_WRITE, ctx) &&
++	    ipa_table_init(IPA_C_V4_ROUTE, IPA_M_V4_ROUTE, IPA_M_ROUTE_SIZE, pa + IPA_T_ROUTE) &&
++	    ipa_table_init(IPA_C_V6_ROUTE, IPA_M_V6_ROUTE, IPA_M_ROUTE_SIZE, pa + IPA_T_ROUTE) &&
++	    ipa_table_init(IPA_C_V4_FILTER, IPA_M_V4_FILTER, IPA_M_FILTER_SIZE, pa + IPA_T_V4_FILTER) &&
++	    ipa_table_init(IPA_C_V6_FILTER, IPA_M_V6_FILTER, IPA_M_FILTER_SIZE, pa + IPA_T_V6_FILTER);
++}
++
++static void
++ipa_pipe_program(unsigned n, uint32_t clear, uint32_t hdr, uint32_t ext, uint32_t mode, uint32_t aggr, uint32_t status)
++{
++	const bool in = n == IPA_P_LAN_RX || n == IPA_P_RX;
++
++	ipa_w(0x070 + 4 * n, ipa_r(0x070 + 4 * n) & ~clear);    /* neither suspended nor delayed */
++	ipa_w(0x0C0 + 4 * n, 0);                    /* no checksum offload */
++	ipa_w(0x170 + 4 * n, hdr);
++	ipa_w(0x1C0 + 4 * n, ext);
++	if (in) {
++		ipa_w(0x220 + 4 * n, n == IPA_P_RX ? 0xFF000000u : 0);        /* the mux id's byte of the metadata */
++	} else {
++		ipa_w(0x2C0 + 4 * n, mode);
++	}
++	ipa_w(0x320 + 4 * n, aggr);
++	if (in) {
++		ipa_w(0x3C0 + 4 * n, 0);                /* packets wait for a buffer */
++	} else {
++		ipa_w(0x470 + 4 * n, 0);
++	}
++	ipa_w(0x4C0 + 4 * n, status);
++}
++
++/* before the modem is started: it finds the core reset, clocked and with its tables */
++static void
++ipa_hw_init(void)
++{
++	uint32_t on = 0;
++
++	(void)PE_parse_boot_argn("abp", &on, sizeof(on));
++	(void)PE_parse_boot_argn("lv_ipa", &on, sizeof(on));
++	if (on == 0) {
++		return;
++	}
++	ipa_state = -1;
++	/* until the RPM's clock scaling is on (TopazRpm.cpp, 2 s after the start) a vote may do nothing, and a read hangs */
++	for (unsigned i = 0; !lv_rpm_scaling(); i++) {
++		if (i == 1000) {
++			LOG("ipa: the RPM's clock scaling did not come on: left alone");
++			return;
++		}
++		IOSleep(10);
++	}
++	if (!topaz_rpm_write(0, IPA_RPM_TYPE, 0, IPA_RPM_KHZ, 200000)) {
++		LOG("ipa: no clock from the RPM");
++		return;
++	}
++	IOSleep(5);
++	if (!lv_a2_stream(IPA_SID, IPA_SID_MASK, "IPA")) {
++		return;
++	}
++	IOMemoryMap *r = map_phys(IPA_REG_PA, IPA_REG_SIZE, false), *s = map_phys(IPA_SRAM_PA, IPA_SRAM_SIZE, false);
++	IOMemoryMap *b = map_phys(IPA_BAM_PA, IPA_BAM_SIZE, false);
++	ipa_tx_lock = IOLockAlloc();
++	ipa_cmd_va = (uint8_t *)pool_alloc(IPA_CMD_SLOTS * 16, &ipa_cmd_pa);
++	ipa_tab_va = (uint8_t *)pool_alloc(IPA_T_SIZE, &ipa_tab_pa);
++	if (r == NULL || s == NULL || b == NULL || ipa_tx_lock == NULL || ipa_cmd_va == NULL || ipa_tab_va == NULL) {
++		LOG("ipa: no memory (registers %d %d %d, pool %d %d)", r != NULL, s != NULL, b != NULL, ipa_cmd_va != NULL, ipa_tab_va != NULL);
++		return;
++	}
++	ipa_regs = (volatile uint8_t *)r->getVirtualAddress();
++	ipa_sram = (volatile uint8_t *)s->getVirtualAddress();
++	ipa_bam = (volatile uint8_t *)b->getVirtualAddress();
++
++	/* the BAM (bam_dma.c, bam_reset() with "qcom,ipa-bam") */
++	uint32_t rev = bam_r(BAM_REVISION), pipes = bam_r(BAM_NUM_PIPES) & 0xFF, v = bam_r(BAM_CTRL);
++	LOG("ipa: BAM revision %08x, %u pipes, control %08x", rev, pipes, v);
++	IOSleep(20);
++	bam_w(BAM_CTRL, v | 1);
++	v &= ~1u;
++	bam_w(BAM_CTRL, v);
++	v &= ~(1u << 17 | 1u << 18 | 1u << 19 | 1u << 20);
++	bam_w(BAM_CTRL, v | 1u << 1);
++	bam_w(BAM_DESC_TRSHLD, 0x10);
++	bam_w(BAM_CNFG_BITS, 0xFFFFF7FFu);
++	bam_w(BAM_IRQ_EN, 1u << 2 | 1u << 1);
++	bam_w(BAM_SRCS_MSK_EE, 1u << 31);
++
++	/* the core */
++	ipa_w(0x3C, 1);
++	ipa_w(0x3C, 0);
++	ipa_w(0x38, 0x11);                          /* enabled, and the decompressor's fast clock */
++	ipa_w(0x5B0, 0x1FFF7F);
++	uint32_t mem = ipa_r(0x50);
++	ipa_mem_base = mem >> 16;
++	LOG("ipa: core config %08x, %u pipes, shared memory %x+%x", ipa_r(0x38), ipa_r(0x5DC), ipa_mem_base, mem & 0xFFFF);
++	if (ipa_mem_base + IPA_M_MODEM + IPA_M_MODEM_SIZE > IPA_SRAM_SIZE) {
++		LOG("ipa: the shared memory does not fit");
++		return;
++	}
++	ipa_canary(IPA_M_V4_FILTER, 2);
++	ipa_canary(IPA_M_V6_FILTER, 2);
++	ipa_canary(IPA_M_V4_ROUTE, 2);
++	ipa_canary(IPA_M_V6_ROUTE, 1);
++	ipa_canary(IPA_M_HEADER, 1);
++	ipa_canary(IPA_M_ZIP, 2);
++	ipa_canary(IPA_M_MODEM, 1);
++	if (ipa_mem_base + 0x2000 <= IPA_SRAM_SIZE) {
++		ipa_canary(0x2000, 1);
++	}
++	mb();
++
++	/* our pipes (ipa_data-v2.5.c); the modem programs its own */
++	ipa_pipe_program(IPA_P_CMD, 2, 0, 0, 3u | IPA_P_LAN_RX << 4, 0, 0);
++	ipa_pipe_program(IPA_P_LAN_RX, 1, 0, 2u << 10, 0, 1u | 4u << 2 | 6u << 5 | 1u << 10, 1);
++	ipa_pipe_program(IPA_P_TX, 2, 4u | 1u << 6, 1, 0u | IPA_P_LAN_RX << 4, 0, 1u | IPA_P_LAN_RX << 1);
++	ipa_pipe_program(IPA_P_RX, 1, 4u | 1u << 6 | 1u << 7 | 1u << 19 | 2u << 20, 1u | 1u << 1 | 1u << 3, 0, 0, 1);
++	if (!ipa_pipe_init(&ipa_cmd_p, IPA_P_CMD, false, 0, 0, 0) ||
++	    !ipa_pipe_init(&ipa_lan_p, IPA_P_LAN_RX, true, IPA_LAN_BUFS, IPA_LAN_BUF_SIZE, IPA_LAN_BUF_SIZE) ||
++	    !ipa_pipe_init(&ipa_tx_p, IPA_P_TX, false, IPA_TX_SLOTS, IPA_TX_SLOT_SIZE, IPA_TX_SLOT_SIZE) ||
++	    !ipa_pipe_init(&ipa_rx_p, IPA_P_RX, true, IPA_WAN_BUFS, IPA_WAN_BUF_SIZE, IPA_WAN_BUF_STEP)) {
++		LOG("ipa: no memory for the pipes");
++		return;
++	}
++	if (!ipa_tables()) {
++		return;
++	}
++	ipa_w(0x370 + 4 * IPA_P_TX, IPA_MODEM_ROUTES);
++	ipa_pipe_fill(&ipa_lan_p);
++	ipa_pipe_fill(&ipa_rx_p);
++	/* what no rule takes goes to our LAN pipe; fragments to the uplink pipe, as the stock driver has it */
++	ipa_w(0x44, IPA_P_LAN_RX << 1 | 1u << 6 | IPA_P_TX << 17);
++	ipa_state = 1;
++	LOG("ipa: set up, %u commands taken; BAM status %08x, IPA interrupts %08x", ipa_cmd_n, bam_r(BAM_IRQ_STTS), ipa_r(0x1008));
++}
++
++/* ---- packets */
++
++extern "C" bool lv_ipa_transmit(const uint8_t *packet, size_t length);
++extern "C" void lv_cell_input(const uint8_t *packet, size_t length);          /* bsd/dev/topaz_cell.c */
++extern "C" void lv_cell_session(bool up, uint32_t address, uint32_t dns1, uint32_t dns2, uint32_t mtu);
++extern "C" void topaz_cell_init(void);
++extern "C" volatile int lv_cell_want;           /* bsd/dev/topaz_cell.c: the user wants mobile data */
++static volatile bool ipa_flowing;               /* a data session is up */
++
++/* the QMAP frames of one packet of the pipe: one or more, each with its header */
++static void
++ipa_qmap_in(const uint8_t *p, uint32_t n)
++{
++	while (n >= 4) {
++		uint32_t l = (uint32_t)p[2] << 8 | p[3], pad = p[0] & 0x3F;
++		if (l == 0 || 4 + l > n || pad >= l) {
++			ipa_n.bad++;
++			return;
++		}
++		if (p[0] & 0x80) {
++			ipa_n.qmap_cmd++;                   /* (flow control: nothing is held back here) */
++		} else if (p[1] != IPA_MUX) {
++			ipa_n.other_mux++;
++		} else {
++			ipa_n.rx++;
++			ipa_n.rx_bytes += l - pad;
++			lv_cell_input(p + 4, l - pad);
++		}
++		p += 4 + l;
++		n -= 4 + l;
++	}
++}
++
++/* a buffer of the WAN pipe: statuses of 32 bytes, each with its packet behind it */
++static void
++ipa_wan_in(const uint8_t *p, uint32_t n)
++{
++	ipa_n.rx_bufs++;
++	while (n >= IPA_STATUS_LEN) {
++		uint32_t w0 = ipa_get32(p), w1 = ipa_get32(p + 4), op = w0 & 0xFF, exc = (w0 >> 8) & 0xFF, l = w1 & 0xFFFF;
++		ipa_n.statuses++;
++		if (l == 0 || (op != 0 && op != 2 && op != 3 && op != 6) || ((w1 >> 24) & 0x1F) != IPA_P_RX) {
++			ipa_n.skipped++;
++			p += IPA_STATUS_LEN;
++			n -= IPA_STATUS_LEN;
++			continue;
++		}
++		if (IPA_STATUS_LEN + l > n) {
++			ipa_n.bad++;
++			return;
++		}
++		/* (bit 20: a tag; the IPA's own flush marks carry the cookie 0x57831603 in it) */
++		const bool mark = (w0 & 1u << 20) != 0 && (ipa_get32(p + 20) >> 16) == 0x5783 && (ipa_get32(p + 20) & 0xFFFF) == 0x1603;
++		if (exc != 0) {
++			ipa_n.exceptions++;
++		}
++		if (mark || exc == 1 || (exc == 0 && (ipa_get32(p + 24) >> 24) == 0xFF)) {
++			ipa_n.dropped++;
++		} else {
++			ipa_qmap_in(p + IPA_STATUS_LEN, l);
++		}
++		p += IPA_STATUS_LEN + l;
++		n -= IPA_STATUS_LEN + l;
++	}
++}
++
++static unsigned
++ipa_pipe_take(struct ipa_pipe *p, void (*each)(const uint8_t *data, uint32_t len))
++{
++	uint32_t at = ipa_pipe_at(p);
++	unsigned n = 0;
++
++	for (; p->head != at; p->head = (p->head + 1) % IPA_RING, n++) {
++		uint32_t len = p->ring[p->head].size, k = p->head % p->bufs;
++		if (each != NULL && len <= p->buf_size) {
++			each(p->buf + (uint64_t)k * p->buf_step, len);
++		}
++		ipa_pipe_put(p, p->buf_pa + (uint64_t)k * p->buf_step, p->buf_size, BAM_D_INT);
++	}
++	if (n != 0) {
++		ipa_pipe_ring(p);
++	}
++	return n;
++}
++
++extern "C" bool
++lv_ipa_transmit(const uint8_t *packet, size_t length)
++{
++	if (ipa_state <= 0 || !ipa_flowing || length == 0 || length > IPA_TX_SLOT_SIZE - 4) {
++		return false;
++	}
++	IOLockLock(ipa_tx_lock);
++	uint32_t used = (ipa_tx_p.tail + IPA_RING - ipa_pipe_at(&ipa_tx_p)) % IPA_RING, k = ipa_tx_p.tail % IPA_TX_SLOTS;
++	if (used >= IPA_TX_SLOTS - 1) {
++		ipa_n.tx_drop++;
++		IOLockUnlock(ipa_tx_lock);
++		return false;
++	}
++	uint8_t *b = ipa_tx_p.buf + k * IPA_TX_SLOT_SIZE;
++	b[0] = 0;
++	b[1] = IPA_MUX;
++	b[2] = (uint8_t)(length >> 8);
++	b[3] = (uint8_t)length;
++	memcpy(b + 4, packet, length);
++	mb();
++	ipa_pipe_put(&ipa_tx_p, ipa_tx_p.buf_pa + k * IPA_TX_SLOT_SIZE, (uint32_t)length + 4, BAM_D_EOT);
++	ipa_pipe_ring(&ipa_tx_p);
++	ipa_n.tx++;
++	IOLockUnlock(ipa_tx_lock);
++	return true;
++}
++
++/* the BAM's interrupt is not to be relied on here (Linux polls every 2 ms too): often while packets come */
++__attribute__((noreturn)) static void
++ipa_data_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	unsigned quiet = 0;
++
++	for (;;) {
++		unsigned n = ipa_pipe_take(&ipa_rx_p, ipa_wan_in), l = ipa_pipe_take(&ipa_lan_p, NULL);
++		ipa_n.lan_bufs += l;
++		quiet = n != 0 ? 0 : quiet + 1;
++		if (!ipa_flowing) {
++			IOSleep(200);
++		} else if (quiet == 0) {
++			IODelay(50);
++			IOSleep(1);
++		} else {
++			IOSleep(quiet < 200 ? 2 : quiet < 2000 ? 5 : 15);
++		}
++	}
++}
++
++/* ---- QMI: the IPA service both ways, and with lv_cell the data session. All of it on the modem thread. */
++
++#define PORT_IPAS           0x4020              /* our IPA service (0x31, instance 1) */
++#define PORT_IPAC           0x4021              /* our client of the modem's (0x31, instance 2) */
++#define PORT_DPMC           0x4022
++#define PORT_WDAC           0x4023
++#define PORT_WDSC           0x4024
++#define PORT_NASC           0x4025
++#define IPA_PORTS           6u
++#define QMI_SVC_IPA         0x31
++
++struct ipa_peer { uint32_t node, port; };       /* port 0: not there */
++static struct ipa_peer ipa_modem, ipa_client, ipa_dpm, ipa_wda, ipa_wds, ipa_nas;
++static uint16_t ipa_txn;
++static bool ipa_modem_ready, ipa_uc_ready, ipa_ind_wanted, ipa_ind_sent, ipa_up;
++static uint32_t ipa_say_ms;
++
++/* the session's steps; each waits for its answer or for its time to run out */
++enum { CELL_OFF = 0, CELL_DPM, CELL_WDA, CELL_BIND, CELL_FAMILY, CELL_NET, CELL_START, CELL_SETTINGS, CELL_UP, CELL_STOP };
++static unsigned cell_step;
++static uint32_t cell_at_ms, cell_handle, cell_refused;
++static bool cell_mapped;                        /* DPM and WDA are done: once for a modem */
++
++static void
++ipa_request(struct qmsg *m, uint16_t msg)
++{
++	qm_init(m, ++ipa_txn, msg);
++	m->b[0] = QMI_REQ;
++}
++
++static void
++ipa_tlv32(struct qmsg *m, uint8_t type, uint32_t v)
++{
++	qm_tlv(m, type, &v, 4);
++}
++
++static void
++ipa_tlv64(struct qmsg *m, uint8_t type, uint32_t a, uint32_t b)
++{
++	const uint32_t v[2] = { a, b };
++	qm_tlv(m, type, v, 8);
++}
++
++static void
++ipa_send(struct qmsg *m, uint32_t from, const struct ipa_peer *to)
++{
++	qm_send(m, from, to->node, to->port);
++}
++
++static bool
++ipa_ok(const uint8_t *d, uint32_t len, uint32_t *error)
++{
++	uint16_t l = 0;
++	const uint8_t *v = qm_find(d, len, 2, &l);
++	*error = v != NULL && l >= 4 ? (uint32_t)v[2] | (uint32_t)v[3] << 8 : 0xFFFF;
++	return v != NULL && l >= 4 && v[0] == 0 && v[1] == 0;
++}
++
++/* both halves are set up: the modem may be told so (it asks to be), and the session may begin */
++static void
++ipa_maybe_up(void)
++{
++	if (!ipa_modem_ready || !ipa_uc_ready) {
++		return;
++	}
++	if (ipa_ind_wanted && !ipa_ind_sent) {
++		struct qmsg m;
++		qm_init(&m, ++ipa_txn, 0x22);           /* INIT_COMPLETE */
++		m.b[0] = QMI_IND;
++		qm_result(&m, true);
++		ipa_send(&m, PORT_IPAS, &ipa_client);
++		ipa_ind_sent = true;
++	}
++	if (!ipa_up && ipa_ind_sent) {
++		ipa_up = true;
++		LOG("t=%u ms: ipa: the modem's half and ours are ready", g_ms);
++		topaz_cell_init();
++	}
++}
++
++/* QRTR: a service of the modem's has come */
++static void
++ipa_server(uint32_t svc, uint32_t inst, uint32_t node, uint32_t port)
++{
++	const struct ipa_peer p = { node, port };
++
++	if (ipa_state != 1) {
++		return;
++	}
++	switch (svc) {
++	case 0x2F: ipa_dpm = p; return;
++	case 0x1A: ipa_wda = p; return;
++	case 1:    ipa_wds = p; return;
++	case 3:    ipa_nas = p; return;
++	case QMI_SVC_IPA: break;
++	default:   return;
++	}
++	if ((inst >> 8) != 2) {
++		return;                                 /* (our own, told back to us) */
++	}
++	ipa_modem = p;
++	struct qmsg m;
++	const uint32_t b = ipa_mem_base;
++	const uint8_t loaded = ipa_sram[b + 8] == 1;        /* the microcontroller has said "init completed" before */
++	ipa_request(&m, 0x21);                          /* INIT_DRIVER */
++	ipa_tlv32(&m, 0x10, 3);                         /* platform: MSM Android */
++	ipa_tlv64(&m, 0x11, b + IPA_M_HEADER, b + IPA_M_HEADER + IPA_M_HEADER_SIZE - 1);
++	ipa_tlv64(&m, 0x12, b + IPA_M_V4_ROUTE, IPA_MODEM_ROUTES - 1);
++	ipa_tlv64(&m, 0x13, b + IPA_M_V6_ROUTE, IPA_MODEM_ROUTES - 1);
++	ipa_tlv32(&m, 0x14, b + IPA_M_V4_FILTER);
++	ipa_tlv32(&m, 0x15, b + IPA_M_V6_FILTER);
++	ipa_tlv64(&m, 0x16, b + IPA_M_MODEM, IPA_M_MODEM_SIZE);
++	ipa_tlv32(&m, 0x17, IPA_P_RX);
++	qm_tlv(&m, 0x18, &loaded, 1);
++	ipa_tlv64(&m, 0x1A, b + IPA_M_ZIP, b + IPA_M_ZIP + IPA_M_ZIP_SIZE - 1);
++	ipa_send(&m, PORT_IPAC, &ipa_modem);
++	LOG("t=%u ms: ipa: the modem's IPA service: told where its memory is (microcontroller %s)", g_ms,
++	    loaded ? "loaded" : "not loaded yet");
++}
++
++/* what the modem asks of our IPA service */
++static void
++ipa_asked(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, const uint8_t *d, uint32_t len)
++{
++	static uint32_t ids[IPA_FLT_MAX];
++	static uint8_t list[1 + 8 * IPA_FLT_MAX], big[7 + 7 + 5 + 3 + sizeof(list)];
++	const struct ipa_peer to = { node, port };
++	uint32_t count = 0, n;
++	uint16_t l = 0;
++	struct qmsg m;
++
++	ipa_client = to;
++	if (msg == 0x23) {                              /* INSTALL_FILTER_RULE */
++		const uint8_t *v = qm_find(d, len, 0x10, &l);
++		if (v != NULL && l >= 1) {
++			count = ipa_rules_install(v, l, ids);
++		}
++		/* the answer: a handle for every rule, whether it was of use or not */
++		list[0] = (uint8_t)count;
++		for (uint32_t i = 0; i < count; i++) {
++			ipa_le32(list + 1 + 8 * i, ids[i]);
++			ipa_le32(list + 5 + 8 * i, i + 1);
++		}
++		for (unsigned turn = 0; turn < 2 && (turn == 0 || (count != 0 && ipa_modem.port != 0)); turn++) {
++			uint16_t t = turn == 0 ? txn : ++ipa_txn, id = turn == 0 ? 0x23 : 0x24, body;
++			big[0] = turn == 0 ? QMI_RESP : QMI_REQ;
++			memcpy(big + 1, &t, 2);
++			memcpy(big + 3, &id, 2);
++			n = 7;
++			if (turn == 0) {
++				static const uint8_t good[7] = { 2, 4, 0, 0, 0, 0, 0 };
++				memcpy(big + n, good, 7);
++				n += 7;
++			} else {                                /* FILTER_INSTALLED_NOTIF: which pipe has them, and where */
++				static const uint8_t pipe[12] = { 1, 4, 0, IPA_P_TX, 0, 0, 0, 2, 2, 0, 0, 0 };
++				memcpy(big + n, pipe, 12);
++				n += 12;
++				for (uint32_t i = 0; i < count; i++) {
++					ipa_le32(list + 1 + 8 * i, i + 1);
++					ipa_le32(list + 5 + 8 * i, i);
++				}
++			}
++			if (count != 0) {
++				body = (uint16_t)(1 + 8 * count);
++				big[n] = turn == 0 ? 0x10 : 3;
++				memcpy(big + n + 1, &body, 2);
++				memcpy(big + n + 3, list, body);
++				n += 3u + body;
++			}
++			body = (uint16_t)(n - 7);
++			memcpy(big + 5, &body, 2);
++			if (turn == 0) {
++				qrtr_send(QRTR_TYPE_DATA, PORT_IPAS, node, port, big, n);
++			} else {
++				qrtr_send(QRTR_TYPE_DATA, PORT_IPAC, ipa_modem.node, ipa_modem.port, big, n);
++			}
++		}
++		return;
++	}
++	qm_init(&m, txn, msg);
++	qm_result(&m, true);
++	ipa_send(&m, PORT_IPAS, &to);
++	switch (msg) {
++	case 0x20:                                      /* INDICATION_REGISTER */
++		ipa_ind_wanted = true;
++		LOG("t=%u ms: ipa: the modem asks to be told when we are ready", g_ms);
++		break;
++	case 0x35:                                      /* DRIVER_INIT_COMPLETE */
++		ipa_uc_ready = true;
++		LOG("t=%u ms: ipa: the modem's driver is set up; microcontroller %s", g_ms,
++		    ipa_sram[ipa_mem_base + 8] == 1 ? "runs" : "has not answered");
++		break;
++	default:
++		LOG("t=%u ms: ipa: the modem's request %#x acknowledged (%u bytes)", g_ms, msg, len);
++		break;
++	}
++	ipa_maybe_up();
++}
++
++/* ---- the data session */
++
++static void
++cell_go(unsigned step)
++{
++	struct qmsg m;
++	char apn[64] = "";
++	uint8_t one;
++
++	cell_step = step;
++	cell_at_ms = g_ms;
++	switch (step) {
++	case CELL_DPM: {                                /* OPEN_PORT: the modem's pipes are the other ends of ours */
++		uint8_t v[17] = { 1 };
++		ipa_le32(v + 1, 4);                     /* the embedded endpoint, interface 1 */
++		ipa_le32(v + 5, 1);
++		ipa_le32(v + 9, IPA_P_TX);
++		ipa_le32(v + 13, IPA_P_RX);
++		ipa_request(&m, 0x20);
++		qm_tlv(&m, 0x11, v, sizeof(v));
++		ipa_send(&m, PORT_DPMC, &ipa_dpm);
++		break;
++	}
++	case CELL_WDA:                                  /* SET_DATA_FORMAT: raw IP in QMAP both ways */
++		ipa_request(&m, 0x20);
++		one = 0;
++		qm_tlv(&m, 0x10, &one, 1);
++		ipa_tlv32(&m, 0x11, 2);
++		ipa_tlv32(&m, 0x12, 5);
++		ipa_tlv32(&m, 0x13, 5);
++		ipa_tlv32(&m, 0x15, 16);
++		ipa_tlv32(&m, 0x16, 0x3800);
++		ipa_tlv64(&m, 0x17, 4, 1);
++		ipa_send(&m, PORT_WDAC, &ipa_wda);
++		break;
++	case CELL_BIND:                                 /* BIND_MUX_DATA_PORT */
++		ipa_request(&m, 0xA2);
++		ipa_tlv64(&m, 0x10, 4, 1);
++		one = IPA_MUX;
++		qm_tlv(&m, 0x11, &one, 1);
++		ipa_send(&m, PORT_WDSC, &ipa_wds);
++		break;
++	case CELL_FAMILY:                               /* SET_CLIENT_IP_FAMILY_PREF: IPv4 */
++		ipa_request(&m, 0x4D);
++		one = 4;
++		qm_tlv(&m, 1, &one, 1);
++		ipa_send(&m, PORT_WDSC, &ipa_wds);
++		break;
++	case CELL_NET:                                  /* NAS GET_SERVING_SYSTEM */
++		ipa_request(&m, 0x24);
++		ipa_send(&m, PORT_NASC, &ipa_nas);
++		break;
++	case CELL_START:                                /* START_NETWORK_INTERFACE */
++		(void)PE_parse_boot_argn("lv_apn", apn, sizeof(apn));
++		ipa_request(&m, 0x20);
++		one = 4;
++		qm_tlv(&m, 0x19, &one, 1);
++		if (apn[0] != 0) {
++			qm_tlv(&m, 0x14, apn, (uint16_t)strnlen(apn, sizeof(apn)));
++		}
++		ipa_send(&m, PORT_WDSC, &ipa_wds);
++		LOG("t=%u ms: cell: the data session is asked for (%s)", g_ms, apn[0] != 0 ? "APN of lv_apn" : "the modem's default profile");
++		break;
++	case CELL_SETTINGS:                             /* GET_RUNTIME_SETTINGS: address, gateway, DNS, MTU */
++		ipa_request(&m, 0x2D);
++		ipa_tlv32(&m, 0x10, 0xA310);
++		ipa_send(&m, PORT_WDSC, &ipa_wds);
++		break;
++	case CELL_STOP:                                 /* STOP_NETWORK_INTERFACE */
++		ipa_flowing = false;
++		lv_cell_session(false, 0, 0, 0, 0);
++		ipa_request(&m, 0x21);
++		ipa_tlv32(&m, 1, cell_handle);
++		ipa_send(&m, PORT_WDSC, &ipa_wds);
++		LOG("t=%u ms: cell: the data session is ended", g_ms);
++		break;
++	default:
++		break;
++	}
++}
++
++static uint32_t
++cell_word(const uint8_t *d, uint32_t len, uint8_t type)
++{
++	uint16_t l = 0;
++	const uint8_t *v = qm_find(d, len, type, &l);
++	return v != NULL && l >= 4 ? ipa_get32(v) : 0;
++}
++
++/* an answer (or an indication) to one of our client ports */
++static void
++ipa_answer(uint32_t port, bool ind, uint16_t msg, const uint8_t *d, uint32_t len)
++{
++	uint32_t error = 0;
++	uint16_t l = 0;
++	const uint8_t *v;
++	const bool ok = !ind && ipa_ok(d, len, &error);
++
++	if (port == PORT_IPAC) {
++		if (!ind) {
++			LOG("t=%u ms: ipa: the modem %s %s (error %u)", g_ms, ok ? "took" : "REFUSED",
++			    msg == 0x21 ? "its settings" : msg == 0x24 ? "the word on its rules" : "a request", error);
++			ipa_modem_ready |= ok && msg == 0x21;
++			ipa_maybe_up();
++		}
++	} else if (port == PORT_DPMC && !ind && cell_step == CELL_DPM) {
++		LOG("t=%u ms: cell: data port %s (error %u)", g_ms, ok ? "open" : "REFUSED", error);
++		cell_go(CELL_WDA);
++	} else if (port == PORT_WDAC && !ind && cell_step == CELL_WDA) {
++		LOG("t=%u ms: cell: data format %s (error %u)", g_ms, ok ? "set" : "REFUSED", error);
++		cell_mapped = ok;
++		cell_go(CELL_BIND);
++	} else if (port == PORT_NASC && !ind && msg == 0x24 && cell_step == CELL_NET) {
++		v = qm_find(d, len, 1, &l);             /* registration, circuit and packet attach, network, radios */
++		if (ok && v != NULL && l >= 3 && v[0] == 1 && v[2] == 1) {
++			cell_go(CELL_START);
++		} else if (cell_refused++ % 12 == 0) {
++			LOG("t=%u ms: cell: waits for the network: registration %d, packet service %d (error %u)", g_ms,
++			    v != NULL && l >= 1 ? v[0] : -1, v != NULL && l >= 3 ? v[2] : -1, error);
++		}
++	} else if (port == PORT_WDSC && ind && msg == 0x22) {           /* PACKET_SERVICE_STATUS */
++		v = qm_find(d, len, 1, &l);
++		if (v != NULL && l >= 1 && v[0] == 1 && cell_step == CELL_UP) {
++			uint32_t why = cell_word(d, len, 0x11);
++			LOG("t=%u ms: cell: the network ended the data session (reason %u, %u)", g_ms, why & 0xFFFF, why >> 16);
++			ipa_flowing = false;
++			lv_cell_session(false, 0, 0, 0, 0);
++			cell_go(CELL_NET);
++		}
++	} else if (port == PORT_WDSC && !ind) {
++		if (msg == 0xA2 && cell_step == CELL_BIND) {
++			LOG("t=%u ms: cell: %s to the IPA (error %u)", g_ms, ok ? "bound" : "NOT bound", error);
++			cell_go(CELL_FAMILY);
++		} else if (msg == 0x4D && cell_step == CELL_FAMILY) {
++			cell_go(CELL_NET);
++		} else if (msg == 0x20 && cell_step == CELL_START) {
++			if (ok) {
++				cell_handle = cell_word(d, len, 1);
++				cell_go(CELL_SETTINGS);
++			} else {
++				v = qm_find(d, len, 0x11, &l);
++				LOG("t=%u ms: cell: the data session is refused: error %u, reason %d type %d", g_ms, error,
++				    v != NULL && l >= 4 ? v[2] | v[3] << 8 : -1, v != NULL && l >= 4 ? v[0] | v[1] << 8 : -1);
++				cell_go(CELL_NET);
++			}
++		} else if (msg == 0x2D && cell_step == CELL_SETTINGS) {
++			uint32_t address = cell_word(d, len, 0x1E), mtu = cell_word(d, len, 0x29);
++			LOG("t=%u ms: cell: DATA SESSION UP: address %s, DNS %s, MTU %u (error %u)", g_ms, address != 0 ? "given" : "NONE",
++			    cell_word(d, len, 0x15) != 0 ? "given" : "none", mtu, error);
++			if (address == 0) {
++				cell_go(CELL_STOP);
++				return;
++			}
++			cell_step = CELL_UP;
++			ipa_flowing = true;
++			lv_cell_session(true, address, cell_word(d, len, 0x15), cell_word(d, len, 0x16), mtu);
++		} else if (msg == 0x21 && cell_step == CELL_STOP) {
++			cell_step = CELL_OFF;
++		}
++	}
++}
++
++/* a message to one of our ports PORT_IPAS.. */
++static void
++ipa_qmi_rx(uint32_t node, uint32_t from, uint32_t port, const uint8_t *d, uint32_t len)
++{
++	uint16_t txn, msg;
++
++	if (len < 7 || ipa_state != 1) {
++		return;
++	}
++	memcpy(&txn, d + 1, 2);
++	memcpy(&msg, d + 3, 2);
++	if (port == PORT_IPAS) {
++		if (d[0] == QMI_REQ) {
++			ipa_asked(node, from, txn, msg, d, len);
++		}
++	} else if (d[0] == QMI_RESP || d[0] == QMI_IND) {
++		ipa_answer(port, d[0] == QMI_IND, msg, d, len);
++	}
++}
++
++/* every turn of the modem thread */
++static void
++ipa_poll(void)
++{
++	static uint32_t reach_said;
++
++	if (ipa_state != 1 || !ipa_up) {
++		if (ipa_state == 1 && g_ms >= 60000 && reach_said == 0) {
++			reach_said = 1;
++			LOG("t=%u ms: ipa: no handshake after a minute: service %d, settings taken %d, its driver %d, asked to be told %d", g_ms,
++			    ipa_modem.port != 0, ipa_modem_ready, ipa_uc_ready, ipa_ind_wanted);
++		}
++		return;
++	}
++	const uint32_t gone = g_ms - cell_at_ms;
++	if (lv_cell_want == 0) {
++		if (cell_step == CELL_UP) {
++			cell_go(CELL_STOP);
++		} else if (cell_step != CELL_OFF && gone >= 10000) {
++			cell_step = CELL_OFF;
++		} else if (cell_step == CELL_NET) {
++			cell_step = CELL_OFF;
++		}
++	} else {
++		switch (cell_step) {
++		case CELL_OFF:
++			if (ipa_wds.port != 0 && ipa_nas.port != 0) {
++				cell_go(cell_mapped ? CELL_NET : ipa_dpm.port != 0 && ipa_wda.port != 0 ? CELL_DPM : CELL_BIND);
++			}
++			break;
++		case CELL_NET:                          /* asked every 5 s until the modem is on a network */
++			if (gone >= 5000) {
++				cell_go(CELL_NET);
++			}
++			break;
++		case CELL_START:
++			if (gone >= 90000) {
++				cell_go(CELL_NET);
++			}
++			break;
++		case CELL_UP:
++			break;
++		default:                                /* no answer: on to the next step */
++			if (gone >= 10000) {
++				LOG("t=%u ms: cell: no answer in step %u", g_ms, cell_step);
++				cell_go(cell_step == CELL_STOP || cell_step == CELL_SETTINGS ? CELL_NET : cell_step + 1);
++			}
++			break;
++		}
++	}
++	if (cell_step == CELL_UP && g_ms >= ipa_say_ms) {
++		ipa_say_ms = g_ms + 60000;
++		LOG("t=%u ms: ipa: to the modem %u (%u dropped), from it %u packets, %u bytes in %u buffers; LAN %u; statuses %u, skipped %u, "
++		    "dropped %u, bad %u, exceptions %u, QMAP commands %u, other mux %u; ring %u of %u", g_ms, ipa_n.tx, ipa_n.tx_drop, ipa_n.rx,
++		    ipa_n.rx_bytes, ipa_n.rx_bufs, ipa_n.lan_bufs, ipa_n.statuses, ipa_n.skipped, ipa_n.dropped, ipa_n.bad, ipa_n.exceptions,
++		    ipa_n.qmap_cmd, ipa_n.other_mux, ipa_pipe_at(&ipa_tx_p), ipa_tx_p.tail);
++	}
++}
++
++/* the services we offer: with svc_announce() */
++static void
++ipa_announce(void)
++{
++	if (ipa_state != 1) {
++		return;
++	}
++	struct qrtr_ctrl c = { QRTR_TYPE_NEW_SERVER, QMI_SVC_IPA, 0x101, QRTR_NODE_APPS, PORT_IPAS };
++	qrtr_send(QRTR_TYPE_NEW_SERVER, QRTR_PORT_CTRL, q_modem_node, QRTR_PORT_CTRL, &c, sizeof(c));
++	LOG("t=%u ms: ipa: announced our IPA service", g_ms);
++	thread_t thread;
++	if (kernel_thread_start(ipa_data_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_set_thread_name(thread, "ipa_data_thread");
++		thread_deallocate(thread);
++	}
++}
+diff --git a/iokit/Kernel/arm/TopazModem.cpp b/iokit/Kernel/arm/TopazModem.cpp
+index 89af5be..fb9b47a 100644
+--- a/iokit/Kernel/arm/TopazModem.cpp
++++ b/iokit/Kernel/arm/TopazModem.cpp
+@@ -983,6 +983,10 @@ static unsigned q_odd;
+ 
+ #define PORT_DMSC           0x4005              /* our QMI client port towards DMS (mk_modemmode.py) */
+ #define PORT_DIAG           0x4010              /* DIAG CNTL, DATA, DCI servers (mk_diagsrv.py) */
++/* the IPA (patch 2029): TopazIpa.h */
++static void ipa_server(uint32_t svc, uint32_t inst, uint32_t node, uint32_t port);
++static void ipa_announce(void);
++static void ipa_poll(void);
+ #define PORT_UIMC           0x4006              /* our QMI client port towards UIM (mk_uimprov.py) */
+ #define PORT_DIAGC          0x4013              /* our DIAG command client (mk_wlanmacnv.py) */
+ static bool nv_mac_asked, nv_mac_done;
+@@ -1124,6 +1128,7 @@ qrtr_rx(const uint8_t *p, uint32_t len)
+ 			q_srv[q_srv_count].port = c->d;
+ 			q_srv_count++;
+ 		}
++		ipa_server(c->a, c->b, c->c, c->d);
+ 		if (c->a == 0x10 && loc_node == ~0u) {      /* QMI LOC (mk_locprobe.py) */
+ 			loc_node = c->c;
+ 			loc_port = c->d;
+@@ -1409,6 +1414,7 @@ glink_poll(struct smem_part_hdr *part, unsigned ms)
+ 		qmux_pump();
+ 		loc_poll();
+ 		uim_poll();
++		ipa_poll();
+ 	}
+ 	if (chan_up() && !g_intents_sent) {
+ 		advertise_intents(OUR_INTENTS, OUR_INTENT_SIZE);
+@@ -1422,6 +1428,7 @@ glink_poll(struct smem_part_hdr *part, unsigned ms)
+ 		LOG("t=%u ms: sent qrtr HELLO to node %x", ms, q_modem_node);
+ 		if (q_hello_rx && !q_announced) {
+ 			svc_announce();
++			ipa_announce();
+ 			q_announced = true;
+ 		}
+ 	}
+@@ -7462,6 +7469,8 @@ qmux_pump(void)
+ 	}
+ }
+ 
++#include "TopazIpa.h"                           /* (patch 2029) */
++
+ /* ---- the SIM (patch 2028) */
+ static void
+ uim_ask(void)
+@@ -7711,6 +7720,10 @@ svc_rx(uint32_t src_node, uint32_t src_port, uint32_t dst_port, const uint8_t *d
+ 		uim_prov_rx(data, len);
+ 		return true;
+ 	}
++	if (dst_port >= PORT_IPAS && dst_port < PORT_IPAS + IPA_PORTS) {
++		ipa_qmi_rx(src_node, src_port, dst_port, data, len);
++		return true;
++	}
+ 	if (dst_port == PORT_DMSC) {
+ 		uint16_t msg = 0;
+ 		if (len >= 5) {
+@@ -7862,9 +7875,10 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
+ 		if (ipa_in != NULL && ipa_out != NULL && *ipa_in != ipa_last) {
+ 			uint32_t v = *ipa_in;
+ 			if ((v & 1) && !(ipa_last != ~0u && (ipa_last & 1))) {
+-				*ipa_out = 1;                   /* answer valid, AP IPA power off */
++				/* bit 0: the answer is valid; bit 1: our side holds the IPA's clock (patch 2029) */
++				*ipa_out = ipa_state == 1 ? 3 : 1;
+ 				smp2p_kick();
+-				LOG("t=%u ms: answered IPA power query (%08x)", ms, v);
++				LOG("t=%u ms: answered IPA power query (%08x) with %u", ms, v, *ipa_out);
+ 			}
+ 			ipa_last = v;
+ 		}
+@@ -8105,14 +8119,16 @@ a2w(uint32_t off, uint32_t v)
+ 	__asm__ volatile ("dsb sy\n\tstr %w0, [%1]\n\tdsb sy" :: "r"(v), "r"(a) : "memory");
+ }
+ 
+-static void
+-lv_wlan_smmu(const char *when, bool program)
++/* one stream through an identity bank of its own; first: no SMR and no bank below that one (patch 2029) */
++static bool
++lv_a2_program(const char *when, bool program, uint32_t sid, uint32_t mask, const char *name, uint32_t first)
+ {
++	const uint32_t low = first;
+ 	if (lv_a2 == NULL) {
+ 		lv_a2 = (volatile uint8_t *)ml_io_map(LV_ANOC2_SMMU_PA, LV_ANOC2_SMMU_SIZE);
+ 		if (lv_a2 == NULL) {
+ 			LOG("anoc2 smmu: map failed");
+-			return;
++			return false;
+ 		}
+ 	}
+ 	uint32_t cr0 = a2r(0x0), id0 = a2r(0x20), id1 = a2r(0x24);
+@@ -8128,10 +8144,10 @@ lv_wlan_smmu(const char *when, bool program)
+ 			LOG("anoc2 smmu %s: [%u] SMR %08x S2CR %08x", when, i, smr, s2cr);
+ 		}
+ 		uint32_t id = smr & 0xFFFF, m = (smr >> 16) & 0x7FFF;
+-		bool match = (smr >> 31) != 0 && ((id ^ LV_WLAN_SID) & ~(m | LV_WLAN_SID_MASK) & 0x7FFF) == 0;
++		bool match = (smr >> 31) != 0 && ((id ^ sid) & ~(m | mask) & 0x7FFF) == 0;
+ 		if (match) {
+ 			slot = i;
+-		} else if ((smr >> 31) == 0 && slot == ~0u) {
++		} else if ((smr >> 31) == 0 && slot == ~0u && i >= low) {
+ 			slot = i;
+ 		}
+ 		if ((smr >> 31) != 0 && ((s2cr >> 16) & 3) == 0) {
+@@ -8139,9 +8155,8 @@ lv_wlan_smmu(const char *when, bool program)
+ 		}
+ 	}
+ 	if (!program) {
+-		return;
++		return false;
+ 	}
+-	uint32_t first = 0;
+ 	(void)PE_parse_boot_argn("modem_smmu_cb", &first, sizeof(first));
+ 	for (uint32_t i = first; i < ncb && i < 64; i++) {      /* the lowest bank no valid stream uses, as Linux picks */
+ 		if ((used & (1ull << i)) == 0) {
+@@ -8151,7 +8166,7 @@ lv_wlan_smmu(const char *when, bool program)
+ 	}
+ 	if (slot == ~0u || cb == ~0u || (uint64_t)(npage + cb + 1) * psize > LV_ANOC2_SMMU_SIZE) {
+ 		LOG("anoc2 smmu: no free SMR/CB (slot %u cb %u)", slot, cb);
+-		return;
++		return false;
+ 	}
+ 	uint32_t gr1 = psize, cbp = npage * psize + cb * psize;
+ 	LOG("anoc2 smmu: CB%u at +%x, SMR%u; CBAR now %08x", cb, cbp, slot, a2r(gr1 + 4 * cb));
+@@ -8175,13 +8190,27 @@ lv_wlan_smmu(const char *when, bool program)
+ 	LOG("anoc2 smmu: SCTLR written");
+ 	IOSleep(30);
+ 	a2w(0xC00 + 4 * slot, cb);                      /* S2CR: translate through this bank */
+-	a2w(0x800 + 4 * slot, (1u << 31) | (LV_WLAN_SID_MASK << 16) | LV_WLAN_SID);
++	a2w(0x800 + 4 * slot, (1u << 31) | (mask << 16) | sid);
+ 	a2w(0x70, 0);                                   /* sTLBGSYNC */
+ 	for (uint32_t n = 0; n < 100000 && (a2r(0x74) & 1) != 0; n++) {
+ 		IODelay(1);
+ 	}
+-	LOG("anoc2 smmu: WLAN stream %x/%x -> CB%u in SMR%u: SMR %08x S2CR %08x CBAR %08x SCTLR %08x", LV_WLAN_SID, LV_WLAN_SID_MASK,
++	LOG("anoc2 smmu: %s stream %x/%x -> CB%u in SMR%u: SMR %08x S2CR %08x CBAR %08x SCTLR %08x", name, sid, mask,
+ 	    cb, slot, a2r(0x800 + 4 * slot), a2r(0xC00 + 4 * slot), a2r(gr1 + 4 * cb), a2r(cbp));
++	return true;
++}
++
++static void
++lv_wlan_smmu(const char *when, bool program)
++{
++	(void)lv_a2_program(when, program, LV_WLAN_SID, LV_WLAN_SID_MASK, "WLAN", 0);
++}
++
++/* (the first SMR and the first bank stay the WLAN's, as they were) */
++static bool
++lv_a2_stream(uint32_t sid, uint32_t mask, const char *name)
++{
++	return lv_a2_program(name, true, sid, mask, name, 1);
+ }
+ 
+ static bool
+@@ -8615,6 +8644,7 @@ topaz_modem_thread(void *arg __unused, wait_result_t wr __unused)
+ 		/* lavender: the WLAN stream sits on the anoc2 SMMU; programmed before the modem starts (lv_wlan_smmu) */
+ 		lv_wlan_smmu_mode = 2;
+ 	}
++	ipa_hw_init();                              /* before the modem: its driver finds the IPA's memory laid out (patch 2029) */
+ 	if (modem_boot()) {
+ 		modem_watch(smem_partition(0, 1), watch);
+ 	}
+diff --git a/iokit/Kernel/arm/TopazRpm.cpp b/iokit/Kernel/arm/TopazRpm.cpp
+index 53958fb..bf4a32c 100644
+--- a/iokit/Kernel/arm/TopazRpm.cpp
++++ b/iokit/Kernel/arm/TopazRpm.cpp
+@@ -1342,6 +1342,16 @@ lavender_fw(const char *name, uint32_t *size)
+ 
+ static volatile bool lv_ddr_scales;     /* tulip: the RPM's clock scaling is on, DRAM votes count */
+ 
++static volatile bool lv_scales;         /* the same, whatever lv_ddr_khz says (patch 2029) */
++
++/* the RPM takes clock votes: TopazIpa.h waits for it */
++extern "C" bool lv_rpm_scaling(void);
++extern "C" bool
++lv_rpm_scaling(void)
++{
++	return lv_scales;
++}
++
+ static void
+ lavender_perf_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+@@ -1377,6 +1387,7 @@ lavender_perf_thread(void *arg __unused, wait_result_t wr __unused)
+ 		    topaz_rpm_write(0, 0x306b6c63u /* clk0 */, 2, 0x62616e45u /* Enab */, 1);
+ 		LOG("LVDDR bus votes %s, RPM clock scaling %s", bok ? "ok" : "FAILED", sok ? "ON" : "not on");
+ 		lv_ddr_scales = sok && khz != 0;
++		lv_scales = sok;
+ 		if (khz == 0) {
+ 			IOSleep(100);
+ 			lavender_memcpy_speed("after scaling on");

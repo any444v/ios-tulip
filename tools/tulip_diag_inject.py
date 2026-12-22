@@ -137,4 +137,6 @@ assert '#include "TopazSae.h"' in modem and "sae_pwe_hunt" in Path("iokit/Kernel
 assert "w_down_poll();" in modem, "2028 clean network change missing!"
 assert "uim_swap_slots(f + 6, len, false);" in modem, "2028 SIM in slot 2 missing!"
 assert "REDWOOD_STA_WPA3_SAE" in Path("bsd/dev/redwood_apple80211.c").read_text(), "2028 WPA3 for iOS missing!"
-print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2028 (dual boot)")
+assert '#include "TopazIpa.h"' in modem and "ipa_hw_init();" in modem and "ipa_poll();" in modem, "2029 IPA missing!"
+assert "topaz_cell.c" in Path("bsd/conf/files").read_text() and "lv_cell_want" in Path("bsd/dev/topaz_cell.c").read_text(), "2029 en1 missing!"
+print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2029 (dual boot)")
