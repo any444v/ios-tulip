@@ -98,6 +98,31 @@ lv_capture_sum(const struct lvmtl_draw *d, NSArray *keep)
 	return s;
 }
 
+static NSMutableArray<NSString *> *blits;
+
+/* a line of JSON's inside on what filled a texture; the last 20000 are written with the pass */
+void
+lv_capture_note(const char *what, lvmtl_res *to, lvmtl_res *from, const void *bytes, size_t row, size_t len, unsigned rows, NSString *more)
+{
+	unsigned long sum = 0, some = 0;
+	for (unsigned y = 0; bytes != NULL && y < rows; y++) {
+		const uint8_t *p = (const uint8_t *)bytes + y * row;
+		for (size_t x = 0; x < len; x++) {
+			sum += p[x];
+			some += p[x] != 0;
+		}
+	}
+	NSString *s = [NSString stringWithFormat:@"{\"t\":\"blit\",\"at\":%.4f,\"what\":\"%s\",\"to\":\"%p\",\"from\":\"%p\",\"sum\":%lu,\"some\":%lu,%@}",
+	    CFAbsoluteTimeGetCurrent(), what, (void *)to, (void *)from, sum, some, more];
+	@synchronized ([LVBuffer class]) {
+		blits = blits ?: [NSMutableArray array];
+		if (blits.count >= 20000) {
+			[blits removeObjectsInRange:NSMakeRange(0, 5000)];
+		}
+		[blits addObject:s];
+	}
+}
+
 static NSString *
 tex_id(lvmtl_res *r)
 {
@@ -276,6 +301,11 @@ lv_capture(LVRenderEncoder *e, const struct lvmtl_pass *p, const struct lvmtl_ap
 		}
 		if (dt != nil && [(id)dt isKindOfClass:[LVTexture class]]) {
 			cap_texture((LVTexture *)dt, g, "depth");
+		}
+		@synchronized ([LVBuffer class]) {
+			for (NSString *s in blits) {
+				text(s);
+			}
 		}
 		const long size = ftell(out);
 		const BOOL bad = ferror(out) != 0;

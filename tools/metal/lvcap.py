@@ -4,6 +4,7 @@
 lvcap.py FILE                 the pass and one line for each draw
 lvcap.py FILE draw N          everything of draw N: states, vertices, indices, buffers
 lvcap.py FILE tex DIR         the textures and targets as PNG files (8-bit and depth/stencil ones)
+lvcap.py FILE blits [ID]      what filled the textures (or the one of that id) since the program began
 """
 import json
 import struct
@@ -30,7 +31,7 @@ SOP = ["keep", "zero", "replace", "incr", "decr", "invert", "incrw", "decrw"]
 
 class Cap:
     def __init__(self, path):
-        self.blobs, self.passes, self.draws, self.texs = [], [], [], []
+        self.blobs, self.passes, self.draws, self.texs, self.blits = [], [], [], [], []
         d = open(path, "rb").read()
         at = 0
         while at + 8 <= len(d):
@@ -41,7 +42,7 @@ class Cap:
                 self.blobs.append(body)
             else:
                 j = json.loads(body)
-                {"pass": self.passes, "draw": self.draws, "tex": self.texs}[j["t"]].append(j)
+                {"pass": self.passes, "draw": self.draws, "tex": self.texs, "blit": self.blits}[j["t"]].append(j)
 
     def attrs(self, dr):
         a = bytes(dr["attr"])
@@ -134,6 +135,14 @@ def main():
                     print("   +%-4d" % (r * 4), " ".join("%.5g" % x if 1e-6 < abs(x) < 1e7 or x == 0 else "#%x" % y
                                                          for x, y in zip(f[r:r + 8], u[r:r + 8])))
             print(st, "textures", dr[st]["tex"])
+        return
+    if cmd == "blits":
+        t0 = c.blits[0]["at"] if c.blits else 0
+        for b in c.blits:
+            if len(sys.argv) < 4 or sys.argv[3] in (b["to"], b["from"], b.get("tex")):
+                print("%9.4f %-7s -> %s <- %-12s %-32s of %-22s fmt %-3d sum %-9d nonzero %d" % (
+                    b["at"] - t0, b["what"], b["to"], b["from"], b["box"], b["size"], b["fmt"], b["sum"], b["some"]),
+                    " ".join("%s %s" % (k, b[k]) for k in ("level", "slice", "off", "row", "image", "len", "tex") if k in b))
         return
     if cmd == "tex":
         for n, t in enumerate(c.texs):

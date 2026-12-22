@@ -1,0 +1,41 @@
+name: metal-quick
+
+# tulip: what of the Metal driver needs no Mesa, in a minute: LVMetal (to try with the libOSMesa.8.dylib of the same
+# sources that is on the phone) and the tests that run over SSH. The image's own build is userland-lavender.yml.
+on:
+  workflow_dispatch:
+  push:
+    branches: [tulip-16k-mixed-dualboot]
+    paths:
+      - ".github/workflows/metal-quick.yml"
+      - "tools/metal/ab/**"
+      - "userland/lavender-metal/**"
+
+concurrency:
+  group: metal-quick-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: metal-quick
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          CC="$(xcrun --sdk iphoneos -f clang) -target arm64-apple-ios16.0 -isysroot $SDK -O1 -fobjc-arc -framework Foundation -framework Metal"
+          M=userland/lavender-metal
+          mkdir -p out
+          $CC -bundle -framework IOSurface -framework IOKit -o out/LVMetal $M/LVMetal.m $M/LVMetalObjects.m $M/LVMetalGPU.m $M/LVMetalAIR.m $M/LVMetalCapture.m
+          $CC -framework MetalPerformanceShaders -o out/lvcnn tools/metal/ab/lvcnn.m
+          $CC -o out/lvtex tools/metal/ab/lvtex.m
+          xcrun --sdk iphoneos metal -target air64-apple-ios16.0 -o out/lvtex.metallib tools/metal/ab/lvtex.metal
+          codesign -s - -f out/LVMetal out/lvcnn out/lvtex
+          ls -la out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: metal-quick
+          path: out/
+          retention-days: 14

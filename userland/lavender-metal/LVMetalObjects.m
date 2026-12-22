@@ -1026,6 +1026,12 @@ lv_diag_check(id enc, const struct lvmtl_api *g)
 	}
 	const BOOL solid = _textureType == MTLTextureType3D;
 	const NSUInteger first = solid ? region.origin.z : slice;
+	if (lv_capture_on() != 0) {
+		lv_capture_note("region", _gpu, NULL, NULL, 0, 0, 0, [NSString stringWithFormat:@"\"box\":[%lu,%lu,%lu,%lu],\"level\":%lu,\"slice\":%lu,"
+		    "\"fmt\":%lu,\"size\":[%lu,%lu],\"tex\":\"%p\"", (unsigned long)region.origin.x, (unsigned long)region.origin.y,
+		    (unsigned long)region.size.width, (unsigned long)region.size.height, (unsigned long)level, (unsigned long)slice,
+		    (unsigned long)_pixelFormat, (unsigned long)_width, (unsigned long)_height, (__bridge void *)self]);
+	}
 	if (bytes != NULL && level != 0 && level < _mipmapLevelCount && _iosurface == NULL && _memOwner == nil) {
 		/* (the CPU's copy has the first level only: the others go straight to the GPU's texture) */
 		lvmtl_res *r = [self lv_gpuRes];
@@ -2184,6 +2190,12 @@ lv_ssbo_slot(lvmtl_res **tab, unsigned *n, __unsafe_unretained id *ids, unsigned
 		if ([(id)dst isKindOfClass:[LVTexture class]]) {
 			[(LVTexture *)dst lv_gpuWillWrite];
 		}
+		if (lv_capture_on() != 0) {
+			lv_capture_note("texture", dr, sr, NULL, 0, 0, 0, [NSString stringWithFormat:@"\"box\":[%lu,%lu,%lu,%lu,%lu,%lu],\"fmt\":%lu,"
+			    "\"size\":[%lu,%lu,%lu,%lu]", (unsigned long)dor.x, (unsigned long)dor.y, (unsigned long)size.width, (unsigned long)size.height,
+			    (unsigned long)so.x, (unsigned long)so.y, (unsigned long)dst.pixelFormat, (unsigned long)dst.width, (unsigned long)dst.height,
+			    (unsigned long)src.width, (unsigned long)src.height]);
+		}
 		for (NSUInteger z = 0; z < MAX(size.depth, 1u); z++) {
 			g->texture_copy_box(dr, (unsigned)dl, (unsigned)(ds + dor.z + z), (unsigned)dor.x, (unsigned)dor.y, sr, (unsigned)sl,
 			    (unsigned)(ss + so.z + z), (unsigned)so.x, (unsigned)so.y, (unsigned)size.width, (unsigned)size.height);
@@ -2282,6 +2294,16 @@ lv_ssbo_slot(lvmtl_res **tab, unsigned *n, __unsafe_unretained id *ids, unsigned
 			return;
 		}
 		[t lv_gpuWillWrite];
+		if (lv_capture_on() != 0) {
+			const uint8_t *from = b.contents;
+			const bool in = from != NULL && so + image * MAX(size.depth, 1u) <= b.length;
+			lv_capture_note("buffer", dr, [b lv_gpuRes], in ? from + so : NULL, row, MIN((size.width + bw - 1) / bw * bb, row),
+			    (unsigned)((size.height + bh - 1) / bh), [NSString stringWithFormat:@"\"box\":[%lu,%lu,%lu,%lu],\"level\":%lu,\"slice\":%lu,"
+			    "\"fmt\":%lu,\"size\":[%lu,%lu],\"off\":%lu,\"row\":%lu,\"image\":%lu,\"len\":%lu", (unsigned long)o.x, (unsigned long)o.y,
+			    (unsigned long)size.width, (unsigned long)size.height, (unsigned long)dl, (unsigned long)ds, (unsigned long)t.pixelFormat,
+			    (unsigned long)t.width, (unsigned long)t.height, (unsigned long)so, (unsigned long)row, (unsigned long)image,
+			    (unsigned long)b.length]);
+		}
 		if (b->_surface != NULL) {
 			g->flush(1);
 			const uint8_t *from = b.contents;

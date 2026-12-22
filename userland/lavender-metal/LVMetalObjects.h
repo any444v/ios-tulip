@@ -231,3 +231,6 @@ NSUInteger lv_texture_bytes(MTLTextureDescriptor *d);
 int lv_capture_on(void);
 uint64_t lv_capture_sum(const struct lvmtl_draw *d, NSArray *keep);
 void lv_capture(LVRenderEncoder *e, const struct lvmtl_pass *p, const struct lvmtl_api *g);
+/* what fills a texture, for the same file: rows x len bytes at `bytes` (NULL: not known), more: JSON members */
+void lv_capture_note(const char *what, lvmtl_res *to, lvmtl_res *from, const void *bytes, size_t row, size_t len, unsigned rows,
+    NSString *more);
