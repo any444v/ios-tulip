@@ -233,7 +233,7 @@ lv_gpu(void)
 		SYM(res_destroy); SYM(pass_begin); SYM(draw); SYM(pass_end); SYM(flush); SYM(dispatch); SYM(texture_download); SYM(texture_view); SYM(texture_copy); SYM(texture_copy_box); SYM(shader_spirv2); SYM(spirv_nir);
 		SYM(velems_create); SYM(flush_fence); SYM(wait); SYM(air_nir); SYM(shader_create_fs);
 		SYM(shader_create_kept); SYM(texture_zero); SYM(texture_swizzle); SYM(texture_mips); SYM(texture_from_buffer);
-		SYM(shader_empty_fs); SYM(buffer_copy);
+		SYM(shader_empty_fs); SYM(buffer_copy); SYM(yuv);
 #undef SYM
 		if (api.init == NULL || api.flush == NULL || api.draw == NULL || api.shader_spirv == NULL) {
 			fprintf(stderr, "LVMetal: libOSMesa has no lvmtl entry points\n");

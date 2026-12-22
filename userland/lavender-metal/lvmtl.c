@@ -1819,7 +1819,7 @@ fb_copy_of(unsigned n)
    b.src.level = cb->u.tex.level;
    b.src.format = cb->format;
    u_box_3d(0, 0, cb->u.tex.first_layer, w, h, 1, &b.src.box);
-   b.mask = PIPE_MASK_RGBA;
+   b.mask = util_format_get_mask(cb->format);     /* (more than the format has: the 2D engine does not take it) */
    b.filter = PIPE_TEX_FILTER_NEAREST;
    pctx->blit(pctx, &b);
    return c;
@@ -2374,6 +2374,14 @@ lvmtl_dispatch(const struct lvmtl_dispatch *d)
       return;
    LOCK;
    dispatch_locked(d);
+   UNLOCK;
+}
+
+LVMTL_EXPORT void
+lvmtl_yuv(const struct lvmtl_yuv *u)
+{
+   LOCK;
+   yuv_locked(u);
    UNLOCK;
 }
 

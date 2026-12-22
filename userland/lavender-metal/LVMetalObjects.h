@@ -70,6 +70,8 @@ NSUInteger lv_bpp(MTLPixelFormat f);
 - (instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(MTLTextureDescriptor *)d memory:(uint8_t *)mem
                    bytesPerRow:(NSUInteger)bpr owner:(id)owner;
 - (void)lv_clear:(MTLClearColor)c;
+- (lvmtl_res *)lv_yuvOwn;
+- (BOOL)lv_yuv:(struct lvmtl_yuv *)u;
 - (void)lv_gpuWillWrite;        /* the command buffer being made writes it (a staged copy goes back after the commit) */
 + (void)lv_stagedBack:(NSMutableArray *)list;  /* after the commit's flush: staged copies its work wrote back into their surfaces */
 @end
@@ -88,6 +90,7 @@ NSUInteger lv_bpp(MTLPixelFormat f);
 @interface LVDepthState : LVState {
 @public
 	void *_cso;
+	struct lvmtl_depth_desc _dd;     /* (for a capture) */
 }
 
 - (instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(MTLDepthStencilDescriptor *)d;
@@ -117,6 +120,8 @@ NSUInteger lv_bpp(MTLPixelFormat f);
 	unsigned _nvb;
 	LVAirShader *_air[2];            /* both functions translated here (LVMetalAIR.m), or none: then _rec is theirs */
 	BOOL _toldNoShaders;             /* (one line when something draws with it and its functions are not cached) */
+	struct lvmtl_blend_desc _bd;     /* (these two for a capture) */
+	struct lvmtl_attr _at[LVMTL_MAX_ATTR];
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(MTLRenderPipelineDescriptor *)d;
 - (BOOL)lv_drawable;                     /* both shaders there */
@@ -143,6 +148,8 @@ NSUInteger lv_bpp(MTLPixelFormat f);
 	float _bias, _biasSlope, _biasClamp;
 	NSUInteger _baseVertex, _baseInstance;  /* of the draw being recorded */
 	LVBytes *_bytes;
+	NSMutableArray *_yuvs;           /* textures of pixel format 500 its draws sample: made RGB before the pass */
+	NSMutableArray *_sums;           /* (a capture: what each draw's vertices and indices were when it was encoded) */
 }
 @property (nonatomic, strong) MTLRenderPassDescriptor *pass;
 @property (nonatomic) NSUInteger draws, gpuDraws;
@@ -219,3 +226,8 @@ NSUInteger lv_texture_bytes(MTLTextureDescriptor *d);
 @property (nonatomic, readonly) MTLCommandBufferStatus status;
 - (instancetype)initWithQueue:(LVCommandQueue *)queue;
 @end
+
+/* one pass to a file (LVMetalCapture.m); lv_capture_on: from how many draws on, 0: this process has none to write */
+int lv_capture_on(void);
+uint64_t lv_capture_sum(const struct lvmtl_draw *d, NSArray *keep);
+void lv_capture(LVRenderEncoder *e, const struct lvmtl_pass *p, const struct lvmtl_api *g);

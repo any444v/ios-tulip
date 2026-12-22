@@ -516,6 +516,21 @@ static bool lv_heaplog(void);
 		_gpuShared = YES;
 	}
 }
+/* a picture of its own for a texture that draws sample (Photos: a pass may show several of one size) */
+- (lvmtl_res *)lv_yuvOwn
+{
+	@synchronized (self) {
+		if (_gpuShared) {
+			lvmtl_res *r = lv_gpu()->texture_create(MTLPixelFormatRGBA8Unorm, MTLTextureType2D, (unsigned)_width, (unsigned)_height, 1, 1, 1,
+			    (unsigned)(MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite));
+			if (r != NULL) {
+				_gpu = r;
+				_gpuShared = NO;
+			}
+		}
+		return _gpu;
+	}
+}
 - (BOOL)lv_yuv:(struct lvmtl_yuv *)u
 {
 	if (_yuv[0] == nil) {
@@ -1292,6 +1307,7 @@ lv_srgb_pair(MTLPixelFormat a, MTLPixelFormat b)
 				dd.st[i].write_mask = (uint8_t)s.writeMask;
 			}
 			_cso = g->depth_create(&dd);
+			_dd = dd;
 		}
 	}
 	return self;
@@ -1448,6 +1464,7 @@ lv_srgb_pair(MTLPixelFormat a, MTLPixelFormat b)
 			bd.rt[i].dst_a = (uint8_t)c.destinationAlphaBlendFactor;
 		}
 		_blend = g->blend_create(&bd);
+		_bd = bd;
 		/* [[stage_in]]: the vertex function's inputs come from the descriptor's attributes; each layout's buffer is one
 		 * of the draw's vertex buffers (setVertexBuffer:offset:atIndex: of that index) */
 		MTLVertexDescriptor *vd = d.vertexDescriptor;
@@ -1480,6 +1497,7 @@ lv_srgb_pair(MTLPixelFormat a, MTLPixelFormat b)
 				    _names.UTF8String, i, at[i].format, at[i].offset, (unsigned long)bi, at[i].stride, at[i].step);
 			}
 			_velems = g->velems_create(_shader[0], at, LVMTL_MAX_ATTR);
+			memcpy(_at, at, sizeof(_at));
 		}
 		fprintf(stderr, "LVMetal: pipeline %s: vs %p fs %p, vertex elements %p (%u buffers)\n", _names.UTF8String,
 		    _shader[0], _shader[1], _velems, _nvb);
@@ -1852,6 +1870,13 @@ lv_prof_add(NSString *name, void *shader, double seconds)
 			lvmtl_res *tr = [tx respondsToSelector:@selector(lv_gpuRes)] ? [tx lv_gpuRes] : NULL;
 			if (tx != nil) {
 				[_keep addObject:tx];
+				if ([tx isKindOfClass:[LVTexture class]] && ((LVTexture *)tx)->_yuv[0] != nil) {
+					tr = [(LVTexture *)tx lv_yuvOwn];
+					_yuvs = _yuvs ?: [NSMutableArray array];
+					if (![_yuvs containsObject:tx]) {
+						[_yuvs addObject:tx];
+					}
+				}
 			}
 			if (slot & 0x80) {          /* a written texture: an image */
 				slot &= 0x7f;
@@ -1907,7 +1932,11 @@ lv_prof_add(NSString *name, void *shader, double seconds)
 	}
 	[_keep addObject:_pipe];
 	d.blend = _pipe->_blend;
-	d.depth = _depth != nil && _depth->_cso != NULL ? _depth->_cso : lv_default_depth();
+	static int nozs = -1;
+	if (nozs < 0) {
+		nozs = lv_bootarg("lv_metal_nozs", 0);          /* (1: no depth and stencil tests, to see what they take away) */
+	}
+	d.depth = _depth != nil && _depth->_cso != NULL && !nozs ? _depth->_cso : lv_default_depth();
 	if (_depth != nil) {
 		[_keep addObject:_depth];
 	}
@@ -1950,6 +1979,11 @@ lv_prof_add(NSString *name, void *shader, double seconds)
 	}
 	[_records addObject:[NSData dataWithBytes:&d length:sizeof(d)]];
 	self.gpuDraws++;
+	if (lv_capture_on() != 0) {
+		const uint64_t sum = lv_capture_sum(&d, _keep);
+		_sums = _sums ?: [NSMutableArray array];
+		[_sums addObject:[NSData dataWithBytes:&sum length:sizeof(sum)]];
+	}
 	/* what the first draws are (boot-arg lv_metal_drawlog, default 0: how many to log) */
 	static int drawlog = -1, logged;
 	if (drawlog < 0) {
@@ -3067,6 +3101,12 @@ lv_finish_upto(LVCommandBuffer *cb)
 	if (!any) {
 		return all;
 	}
+	for (LVTexture *t in e->_yuvs) {
+		struct lvmtl_yuv u;
+		if (g->yuv != NULL && [t lv_yuv:&u]) {
+			g->yuv(&u);
+		}
+	}
 	/*
 	 * A photo-sized pass goes to the GPU in bands of about lv_metal_band kilopixels (0: whole), each a submission of its own:
 	 * the fusion of a 12 megapixel photo takes up to 1.2 s a pass, and with the passes before it the GPU looked hung (the
@@ -3110,6 +3150,9 @@ lv_finish_upto(LVCommandBuffer *cb)
 		if (area >= 3000000) {
 			g->flush(0);
 		}
+	}
+	if (lv_capture_on() != 0) {
+		lv_capture(e, &p, g);
 	}
 	/*
 	 * resolveTexture (storeAction MultisampleResolve / StoreAndMultisampleResolve): the pass draws into a memoryless

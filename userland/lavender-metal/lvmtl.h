@@ -190,6 +190,8 @@ struct lvmtl_dispatch {
 	uint8_t pyr7;                           /* ksepGP7x7 (kernels/): in two steps, see pyr7_locked */
 };
 void lvmtl_dispatch(const struct lvmtl_dispatch *d);
+/* the same for a texture that draws sample, before their pass begins */
+void lvmtl_yuv(const struct lvmtl_yuv *u);
 void lvmtl_shader_destroy(void *shader, int stage);
 void *lvmtl_sampler_create(const struct lvmtl_sampler_desc *d);
 void *lvmtl_blend_create(const struct lvmtl_blend_desc *d);

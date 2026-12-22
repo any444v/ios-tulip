@@ -44,6 +44,7 @@ struct lvmtl_api {
 	                            lvmtl_res *, size_t, size_t, size_t);
 	void *(*shader_empty_fs)(void);
 	void (*buffer_copy)(lvmtl_res *, size_t, lvmtl_res *, size_t, size_t);
+	void (*yuv)(const struct lvmtl_yuv *);
 };
 
 /* NULL: CPU-only (no libOSMesa entry points, no GPU in this process, or boot-arg lv_metal_gpu=0) */
