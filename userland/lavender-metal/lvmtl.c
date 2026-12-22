@@ -2219,7 +2219,7 @@ cs_end(nir_builder *b)
    nir_shader_gather_info(b->shader, nir_shader_get_entrypoint(b->shader));
    b->shader->info.num_ssbos = LVMTL_SSBO_SLOTS;
    b->shader->info.num_images = 8;
-   return make_cso(2, b->shader);
+   return make_cso(2, b->shader, NULL);
 }
 
 static unsigned cs_grid[3] = { 1, 1, 1 }, cs_block[3] = { 1, 1, 1 };
