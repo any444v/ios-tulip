@@ -262,6 +262,12 @@ struct air_resource {
    bool argbuf_whole;
 };
 
+/* (lavender) a vertex stage's clip distances are varyings at these slots (behind the others) with these link names: a vec4
+ * each, positive where there is no plane. The fragment stage has to drop what is below 0. */
+#define AIR_CLIP_VARYING0 (VARYING_SLOT_VAR0 + 30)
+#define AIR_CLIP_NAME0 "air.clip_distance0"
+#define AIR_CLIP_NAME1 "air.clip_distance1"
+
 struct air_varying {
    const char *name;  /* the AIR name that links vertex to fragment */
    unsigned slot;     /* gl_varying_slot assigned by the translator */

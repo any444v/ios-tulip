@@ -556,11 +556,31 @@ lv_air_link_in(nir_builder *b, nir_intrinsic_instr *in, void *data)
    return true;
 }
 
+/* [[clip_distance]]: a5xx clips nothing by itself, the fragment stage drops the pixels behind a plane */
+static void
+lv_air_clip(nir_shader *fs, unsigned slot)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(fs);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_def *at = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+   nir_def *d = nir_load_interpolated_input(&b, 4, 32, at, nir_imm_int(&b, 0), .base = fs->num_inputs++, .component = 0,
+                                            .dest_type = nir_type_float32,
+                                            .io_semantics = { .location = slot, .num_slots = 1 });
+   nir_def *low = nir_fmin(&b, nir_fmin(&b, nir_channel(&b, d, 0), nir_channel(&b, d, 1)),
+                           nir_fmin(&b, nir_channel(&b, d, 2), nir_channel(&b, d, 3)));
+   nir_demote_if(&b, nir_flt_imm(&b, low, 0.0));
+   nir_metadata_preserve(impl, nir_metadata_control_flow);
+}
+
 /* a fragment function's inputs at the slots where the vertex function it is used with writes them, by their link names */
 static void
 lv_air_link_stages(nir_shader *fs, const uint32_t *vs_vary, const uint32_t *fs_vary)
 {
    const struct lv_air_link l = { vs_vary, fs_vary };
    NIR_PASS_V(fs, nir_shader_intrinsics_pass, lv_air_link_in, nir_metadata_control_flow, (void *)&l);
+   for (unsigned k = 0; k < 2; k++) {
+      if (vs_vary[30 + k] == lv_air_name(k ? AIR_CLIP_NAME1 : AIR_CLIP_NAME0))
+         lv_air_clip(fs, AIR_CLIP_VARYING0 + k);
+   }
    nir_shader_gather_info(fs, nir_shader_get_entrypoint(fs));
 }

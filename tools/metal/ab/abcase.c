@@ -67,7 +67,8 @@ varyings(const struct air_module *m, bool fs, struct vary *v, unsigned max)
          }
          builtin = !strcmp(s, "air.point_size") ? VARYING_SLOT_PSIZ :
                    !strcmp(s, "air.render_target_array_index") ? VARYING_SLOT_LAYER :
-                   !strcmp(s, "air.viewport_array_index") ? VARYING_SLOT_VIEWPORT : builtin;
+                   !strcmp(s, "air.viewport_array_index") ? VARYING_SLOT_VIEWPORT :
+                   !strcmp(s, "air.clip_distance") ? AIR_CLIP_VARYING0 : builtin;
       }
       if (pos || (fs && !vary))
          continue;
@@ -134,7 +135,13 @@ tocs(nir_builder *b, nir_intrinsic_instr *in, void *data)
          for (unsigned c = 0; c < x->num_components; c++) {
             if (!(nir_intrinsic_write_mask(in) & (1u << c)))
                continue;
-            const unsigned at = 4 * (nir_intrinsic_component(in) + c) + 16 * s;
+            /* (a clip distance no plane has: only the new path writes it) */
+            const nir_scalar k = nir_scalar_chase_movs(nir_get_scalar(x, c));
+            if (sem.location == AIR_CLIP_VARYING0 && nir_scalar_is_const(k) && nir_scalar_as_float(k) == 1.0)
+               continue;
+            /* (the old path has clip distance n in the slot n further on, the new one four to a slot) */
+            const unsigned n = sem.num_slots > 1 && nir_src_is_const(in->src[1]) ? nir_src_as_uint(in->src[1]) : 0;
+            const unsigned at = 4 * (nir_intrinsic_component(in) + c + n) + 16 * s;
             nir_store_ssbo(b, nir_channel(b, x, c), t->slot, nir_iadd_imm(b, t->off, at), .write_mask = 1, .align_mul = 4,
                            .align_offset = 0);
          }
@@ -401,6 +408,8 @@ main(int argc, char **argv)
       for (unsigned i = 0; i < nv; i++) {
          if (v[i].loc < 32)
             ta.to[VARYING_SLOT_VAR0 + v[i].loc] = tb.to[v[i].b_slot] = 1 + v[i].loc;
+         if (v[i].b_slot == AIR_CLIP_VARYING0)
+            tb.to[AIR_CLIP_VARYING0 + 1] = 2 + v[i].loc;
       }
       vs_to_cs(a, nbuf, &ta);
       vs_to_cs(b, info.rec.nbuf, &tb);

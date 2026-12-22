@@ -3611,6 +3611,25 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
       return air_error(c, "interface: an output with no key this translator knows");
    }
 
+   /* (lavender) the distances to up to eight clip planes, as varyings of their own: the runtime joins them to a test at
+    * the head of the fragment stage. Components without a plane are far inside. */
+   if (location == VARYING_SLOT_CLIP_DIST0) {
+      const unsigned n = t->kind == AIR_TYPE_ARRAY ? (unsigned)t->count : 1;
+      const struct air_type *e = t->kind == AIR_TYPE_ARRAY ? t->elem : t;
+      if (n < 1 || n > 8 || e->kind == AIR_TYPE_VECTOR || !air_type_is_float(e) || *next_varying > 30)
+         return air_error(c, "interface: %u clip distances of a type or number this frontend has no varying for", n);
+      for (unsigned k = 0; k * 4 < n; k++) {
+         nir_variable *var = nir_variable_create(c->nir, nir_var_shader_out, glsl_vec4_type(), k ? "clip1" : "clip0");
+         var->data.location = AIR_CLIP_VARYING0 + k;
+         var->data.driver_location = c->nir->num_outputs++;
+         add_varying(c, k ? AIR_CLIP_NAME1 : AIR_CLIP_NAME0, var->data.location, 4, node);
+         c->outputs[field].clip[k] = var;
+      }
+      c->outputs[field].location = AIR_CLIP_VARYING0;
+      c->outputs[field].var = c->outputs[field].clip[0];
+      return true;
+   }
+
    /* An output whose type is not a number has no varying here, and until this
     * was checked it got one anyway: an `air.clip_distance` output arrives as
     * an ARRAY of float, and air_type_scalar has no answer for an array, so the
@@ -5149,6 +5168,21 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
       for (unsigned i = 0; i < v->num_elems; i++) {
          if (!c->outputs[i].var)
             return air_error(c, "interface: field %u of the result has no output", i);
+         if (c->outputs[i].clip[0]) {
+            const struct air_val *a = v->elems[i];
+            const unsigned n = a && a->kind == AIR_VAL_AGG ? a->num_elems : 1;
+            for (unsigned k = 0; k < 2 && c->outputs[i].clip[k]; k++) {
+               nir_def *d[4];
+               for (unsigned j = 0; j < 4; j++) {
+                  const struct air_val *e = a && a->kind == AIR_VAL_AGG ? (k * 4 + j < n ? a->elems[k * 4 + j] : NULL) :
+                                            k * 4 + j == 0 ? a : NULL;
+                  d[j] = e && e->kind == AIR_VAL_SSA && e->def->parent_instr->type != nir_instr_type_undef ?
+                         nir_f2f32(&c->b, e->def) : nir_imm_float(&c->b, 1.0f);
+               }
+               nir_store_var(&c->b, c->outputs[i].clip[k], nir_vec(&c->b, d, 4), 0xf);
+            }
+            continue;
+         }
          /* A POSITION left undefined: Metal's own specialiser makes such a vertex
           * function of VFX's custom_mesh_vert for a mesh with no positions
           * (has_vertex_position false) -- the 11 696 bytes it hands the driver

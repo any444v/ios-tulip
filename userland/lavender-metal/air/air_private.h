@@ -284,6 +284,7 @@ struct air_ctx {
       unsigned location;      /* gl_varying_slot or gl_frag_result */
       unsigned index;         /* dual-source index */
       nir_variable *var;
+      nir_variable *clip[2];   /* (lavender) the clip distances, four each */
    } *outputs;
 
    unsigned scratch_size;
