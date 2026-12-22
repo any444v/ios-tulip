@@ -1,0 +1,70 @@
+--- a/src/freedreno/registers/adreno/a5xx.xml
++++ b/src/freedreno/registers/adreno/a5xx.xml
+@@ -2658,6 +2658,10 @@
+ 	<reg32 offset="0xe760" name="TPL1_CS_TEX_CONST_LO"/>
+ 	<reg32 offset="0xe761" name="TPL1_CS_TEX_CONST_HI"/>
+ 
++	<!-- tulip: found in the vendor's OpenCL driver -->
++	<reg32 offset="0xe762" name="TPL1_TP_CS_BORDER_COLOR_BASE_ADDR_LO"/>
++	<reg32 offset="0xe763" name="TPL1_TP_CS_BORDER_COLOR_BASE_ADDR_HI"/>
++
+ 	<reg32 offset="0xe764" name="TPL1_TP_FS_ROTATION_CNTL"/>
+ 
+ 	<reg32 offset="0xe784" name="HLSQ_CONTROL_0_REG">
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
+@@ -282,8 +282,12 @@
+    }
+ }
+ 
++/* tulip: compute has a border colour table of its own, and its base is TPL1_TP_CS_BORDER_COLOR_BASE_ADDR (0xe762: the
++ * vendor's OpenCL driver writes only that one, its GL driver one or the other).  Without it the table is read from
++ * whatever address the register holds.
++ */
+ static void
+-emit_border_color(struct fd_context *ctx, struct fd_ringbuffer *ring) assert_dt
++emit_border_color(struct fd_context *ctx, struct fd_ringbuffer *ring, bool compute) assert_dt
+ {
+    struct fd5_context *fd5_ctx = fd5_context(ctx);
+    struct bcolor_entry *entries;
+@@ -299,12 +303,18 @@
+                   &off, &fd5_ctx->border_color_buf, &ptr);
+ 
+    entries = ptr;
++   memset(entries, 0, FD5_BORDER_COLOR_UPLOAD_SIZE);
+ 
+-   setup_border_colors(&ctx->tex[PIPE_SHADER_VERTEX], &entries[0]);
+-   setup_border_colors(&ctx->tex[PIPE_SHADER_FRAGMENT],
+-                       &entries[ctx->tex[PIPE_SHADER_VERTEX].num_samplers]);
++   if (compute) {
++      setup_border_colors(&ctx->tex[PIPE_SHADER_COMPUTE], &entries[0]);
++   } else {
++      setup_border_colors(&ctx->tex[PIPE_SHADER_VERTEX], &entries[0]);
++      setup_border_colors(&ctx->tex[PIPE_SHADER_FRAGMENT],
++                          &entries[ctx->tex[PIPE_SHADER_VERTEX].num_samplers]);
++   }
+ 
+-   OUT_PKT4(ring, REG_A5XX_TPL1_TP_BORDER_COLOR_BASE_ADDR_LO, 2);
++   OUT_PKT4(ring, compute ? REG_A5XX_TPL1_TP_CS_BORDER_COLOR_BASE_ADDR_LO
++                          : REG_A5XX_TPL1_TP_BORDER_COLOR_BASE_ADDR_LO, 2);
+    OUT_RELOC(ring, fd_resource(fd5_ctx->border_color_buf)->bo, off, 0, 0);
+ 
+    u_upload_unmap(fd5_ctx->border_color_uploader);
+@@ -874,7 +884,7 @@
+    OUT_RING(ring, 0);
+ 
+    if (needs_border)
+-      emit_border_color(ctx, ring);
++      emit_border_color(ctx, ring, false);
+ 
+    if (!emit->binning_pass) {
+       if (ctx->dirty_shader[PIPE_SHADER_FRAGMENT] & FD_DIRTY_SHADER_SSBO)
+@@ -898,7 +908,7 @@
+          emit_textures(ctx, ring, SB4_CS_TEX, &ctx->tex[PIPE_SHADER_COMPUTE]);
+ 
+       if (needs_border)
+-         emit_border_color(ctx, ring);
++         emit_border_color(ctx, ring, true);
+ 
+       OUT_PKT4(ring, REG_A5XX_TPL1_VS_TEX_COUNT, 1);
+       OUT_RING(ring, 0);

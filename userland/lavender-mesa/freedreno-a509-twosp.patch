@@ -1,0 +1,21 @@
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -250,7 +250,6 @@
+         GPUId(505),
+         GPUId(506),
+         GPUId(508),
+-        GPUId(509),
+     ], GPUInfo(
+         CHIP.A5XX,
+         gmem_align_w = 64,  gmem_align_h = 32,
+@@ -266,7 +265,10 @@
+         threadsize_base = 32,
+     ))
+ 
++# tulip: the 509 has two SPs (the kernel drivers give it the 512's clock gating table, with SP0/SP1 and TP0/TP1).  Taken
++# for a chip with one, the private memory was half of what it needs, and its second SP wrote behind it.
+ add_gpus([
++        GPUId(509),
+         GPUId(510),
+         GPUId(512),
+     ], GPUInfo(

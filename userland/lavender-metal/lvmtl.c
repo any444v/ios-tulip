@@ -674,18 +674,6 @@ lvmtl_velems_create(void *vs, const struct lvmtl_attr *attr, unsigned nattr)
 static const unsigned wrap[] = { PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE, PIPE_TEX_WRAP_REPEAT,
                                  PIPE_TEX_WRAP_MIRROR_REPEAT, PIPE_TEX_WRAP_CLAMP_TO_BORDER, PIPE_TEX_WRAP_CLAMP_TO_BORDER };
 
-/* border-colour samplers -> their clamp-to-edge twins for kernels (see lvmtl_sampler_create) */
-static struct { void *orig, *cs; } cs_samp_map[256];
-
-static void *
-cs_sampler(void *s)
-{
-   for (unsigned i = 0; i < ARRAY_SIZE(cs_samp_map) && s; i++)
-      if (cs_samp_map[i].orig == s)
-         return cs_samp_map[i].cs;
-   return s;
-}
-
 LVMTL_EXPORT void *
 lvmtl_sampler_create(const struct lvmtl_sampler_desc *d)
 {
@@ -711,29 +699,9 @@ lvmtl_sampler_create(const struct lvmtl_sampler_desc *d)
       s.border_color.f[3] = 1.0f;
    else if (d->border == 2)
       s.border_color.f[0] = s.border_color.f[1] = s.border_color.f[2] = s.border_color.f[3] = 1.0f;
+   s.border_color_format = PIPE_FORMAT_R32G32B32A32_FLOAT;     /* (none: only the first component is taken) */
    LOCK;
    void *cso = pctx->create_sampler_state(pctx, &s);
-   if (cso && (s.wrap_s == PIPE_TEX_WRAP_CLAMP_TO_BORDER || s.wrap_t == PIPE_TEX_WRAP_CLAMP_TO_BORDER ||
-               s.wrap_r == PIPE_TEX_WRAP_CLAMP_TO_BORDER)) {
-      /*
-       * a5xx compute: the border colour table of compute samplers is read from a base freedreno never sets (a4xx has
-       * TPL1_TP_CS_BORDER_COLOR_BASE_ADDR, a5xx's register is not known): a kernel sampling with ClampToZero/Border
-       * faulted at FAR 0x41a800 (MPS blur, T9 cstest=6). Kernels get this sampler with clamp-to-edge instead (only the
-       * texels past the edge differ: edge colour for border colour).
-       */
-      struct pipe_sampler_state e = s;
-      e.wrap_s = e.wrap_s == PIPE_TEX_WRAP_CLAMP_TO_BORDER ? PIPE_TEX_WRAP_CLAMP_TO_EDGE : e.wrap_s;
-      e.wrap_t = e.wrap_t == PIPE_TEX_WRAP_CLAMP_TO_BORDER ? PIPE_TEX_WRAP_CLAMP_TO_EDGE : e.wrap_t;
-      e.wrap_r = e.wrap_r == PIPE_TEX_WRAP_CLAMP_TO_BORDER ? PIPE_TEX_WRAP_CLAMP_TO_EDGE : e.wrap_r;
-      void *edge = pctx->create_sampler_state(pctx, &e);
-      for (unsigned i = 0; i < ARRAY_SIZE(cs_samp_map) && edge; i++) {
-         if (!cs_samp_map[i].orig) {
-            cs_samp_map[i].orig = cso;
-            cs_samp_map[i].cs = edge;
-            break;
-         }
-      }
-   }
    UNLOCK;
    return cso;
 }
@@ -796,12 +764,6 @@ lvmtl_state_destroy(void *state, int kind)
       pctx->bind_sampler_states(pctx, PIPE_SHADER_VERTEX, 0, LVMTL_MAX_TEX, none);
       pctx->bind_sampler_states(pctx, PIPE_SHADER_FRAGMENT, 0, LVMTL_MAX_TEX, none);
       pctx->bind_sampler_states(pctx, PIPE_SHADER_COMPUTE, 0, LVMTL_MAX_TEX, none);
-      for (unsigned i = 0; i < ARRAY_SIZE(cs_samp_map); i++) {
-         if (cs_samp_map[i].orig == state) {
-            pctx->delete_sampler_state(pctx, cs_samp_map[i].cs);
-            cs_samp_map[i].orig = cs_samp_map[i].cs = NULL;
-         }
-      }
       pctx->delete_sampler_state(pctx, state);
    }
    else if (kind == 1)
@@ -1860,8 +1822,6 @@ dispatch_locked(const struct lvmtl_dispatch *d)
    }
    pctx->set_shader_buffers(pctx, PIPE_SHADER_COMPUTE, 0, d->nssbo, sb, (1u << d->nssbo) - 1);
    struct lvmtl_stage cs = d->cs;
-   for (unsigned i = 0; i < cs.nsamp; i++)
-      cs.samp[i] = cs_sampler(cs.samp[i]);
    bind_stage(PIPE_SHADER_COMPUTE, &cs, params);
    params_written(d->cs.shader, &d->cs, d->ssbo, d->nssbo);
    u_upload_unmap(pctx->const_uploader);

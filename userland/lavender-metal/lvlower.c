@@ -446,35 +446,25 @@ tsize(const struct glsl_type *t, bool bindless)
 /* An access outside of an image does nothing in Metal, and a load there gives 0. ir3 works out the address of an image access
  * by itself for a5xx, and the hardware takes it as it comes: MPS writes its output three slices at a time, the sixth of four
  * into whatever is behind the texture (the kernel told of mediaserverd's wild writes, one a second while the camera
- * started). So the coordinate is looked at first; the size is read once, where the shader begins. */
-struct image_sizes {
-   nir_def *size[32];
-};
+ * started). So the coordinate is looked at first. The size is read where it is wanted (what is read twice is put together
+ * later): held from the shader's beginning on it cost a big kernel its registers. */
 
 static bool
 image_bounds(nir_builder *b, nir_intrinsic_instr *in, void *data)
 {
-   struct image_sizes *z = data;
    if (in->intrinsic != nir_intrinsic_image_load && in->intrinsic != nir_intrinsic_image_store &&
        in->intrinsic != nir_intrinsic_image_atomic && in->intrinsic != nir_intrinsic_image_atomic_swap)
       return false;
    const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(in);
    if (!nir_src_is_const(in->src[0]) || dim == GLSL_SAMPLER_DIM_BUF || dim == GLSL_SAMPLER_DIM_CUBE)
       return false;
-   const unsigned index = nir_src_as_uint(in->src[0]), nc = nir_image_intrinsic_coord_components(in);
-   if (index >= ARRAY_SIZE(z->size))
-      return false;
-   if (!z->size[index]) {
-      b->cursor = nir_before_impl(b->impl);
-      z->size[index] = nir_image_size(b, nc, 32, nir_imm_int(b, index), nir_imm_int(b, 0), .image_dim = dim,
-                                      .image_array = nir_intrinsic_image_array(in));
-   }
-   if (z->size[index]->num_components != nc)
-      return false;
+   const unsigned nc = nir_image_intrinsic_coord_components(in);
    b->cursor = nir_before_instr(&in->instr);
+   nir_def *size = nir_image_size(b, nc, 32, in->src[0].ssa, nir_imm_int(b, 0), .image_dim = dim,
+                                  .image_array = nir_intrinsic_image_array(in));
    const bool gives = nir_intrinsic_infos[in->intrinsic].has_dest;
    nir_def *none = gives ? nir_imm_zero(b, in->def.num_components, in->def.bit_size) : NULL, *got = NULL;
-   nir_push_if(b, nir_ball(b, nir_ult(b, nir_trim_vector(b, in->src[1].ssa, nc), z->size[index])));
+   nir_push_if(b, nir_ball(b, nir_ult(b, nir_trim_vector(b, in->src[1].ssa, nc), size)));
    {
       nir_instr *in_place = nir_instr_clone(b->shader, &in->instr);
       nir_builder_instr_insert(b, in_place);
@@ -558,10 +548,8 @@ mem:
    NIR_PASS_V(s, nir_shader_intrinsics_pass, unatomic, nir_metadata_control_flow, NULL);
    NIR_PASS_V(s, nir_lower_samplers);
    NIR_PASS_V(s, nir_shader_intrinsics_pass, lower_image, nir_metadata_control_flow, NULL);
-   if (all) {
-      struct image_sizes sizes = { { NULL } };
-      NIR_PASS_V(s, nir_shader_intrinsics_pass, image_bounds, nir_metadata_none, &sizes);
-   }
+   if (all)
+      NIR_PASS_V(s, nir_shader_intrinsics_pass, image_bounds, nir_metadata_none, NULL);
    s->info.num_images = 8;
    if (half32_on()) {
       NIR_PASS_V(s, nir_lower_bit_size, half32_size, NULL);
