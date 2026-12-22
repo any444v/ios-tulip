@@ -1,0 +1,27 @@
+tulip 2033: IPA: the modem is told that we are ready without waiting for its own word
+
+With 2032 the IPA takes its commands and the modem its settings, but the handshake stopped there: we sent
+INIT_COMPLETE only after the modem's DRIVER_INIT_COMPLETE, and this modem sends that after ours. The stock driver
+of this phone sends it as soon as the modem took INIT_DRIVER and asked for the indication; so do we now.
+
+diff --color -ruN a/iokit/Kernel/arm/TopazIpa.h b/iokit/Kernel/arm/TopazIpa.h
+--- a/iokit/Kernel/arm/TopazIpa.h
++++ b/iokit/Kernel/arm/TopazIpa.h
+@@ -994,11 +994,15 @@
+ 	return v != NULL && l >= 4 && v[0] == 0 && v[1] == 0;
+ }
+ 
+-/* both halves are set up: the modem may be told so (it asks to be), and the session may begin */
++/*
++ * Both halves are set up: the modem may be told so (it asks to be), and the session may begin. As the stock driver
++ * (ipa_qmi_service.c) has it: once the modem took INIT_DRIVER and asked, not after its DRIVER_INIT_COMPLETE - this
++ * modem waits for our word first, and never sent that one while we waited for it.
++ */
+ static void
+ ipa_maybe_up(void)
+ {
+-	if (!ipa_modem_ready || !ipa_uc_ready) {
++	if (!ipa_modem_ready) {
+ 		return;
+ 	}
+ 	if (ipa_ind_wanted && !ipa_ind_sent) {

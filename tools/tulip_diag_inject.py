@@ -142,4 +142,5 @@ assert '#include "TopazIpa.h"' in modem and "ipa_begin();" in modem and "ipa_pol
 assert "ipa_hw_init(void)" in Path("iokit/Kernel/arm/TopazIpa.h").read_text(), "2029 IPA init missing!"
 assert "topaz_cell.c" in Path("bsd/conf/files").read_text() and "lv_cell_want" in Path("bsd/dev/topaz_cell.c").read_text(), "2029 en1 missing!"
 assert "IPA_SID_UC" in Path("iokit/Kernel/arm/TopazIpa.h").read_text() and "lv_a2_faults(const char *name)" in modem, "2032 IPA memory missing!"
-print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2032 (dual boot)")
+assert "if (!ipa_modem_ready) {" in Path("iokit/Kernel/arm/TopazIpa.h").read_text(), "2033 IPA ready word missing!"
+print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2033 (dual boot)")
