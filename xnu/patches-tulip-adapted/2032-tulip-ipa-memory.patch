@@ -1,0 +1,409 @@
+tulip 2032: IPA: no crash without the hardware path, and the SMMU entries the hypervisor takes
+
+Three faults of 2029, found with the last boot's log (lv_stall):
+- lv_ipa=1: the modem's INSTALL_FILTER_RULE wrote to tables that only the hardware path allocates (kernel data
+  abort in ipa_rules_install, address 0x4000), DRIVER_INIT_COMPLETE read the unmapped shared memory. The phone
+  restarted about a second after the modem came up. The rules are now read and answered, no more.
+- lv_ipa=2: one SMMU entry for both streams (0x19C0, mask 2) is dropped by the hypervisor: it reads back as 0,
+  so the BAM's first read failed (HRESP error) and no command was ever taken. Two entries without a mask, as
+  Android has them, and each is read back.
+- lv_ipa=2: the handshake began while the core was still being reset, and the data thread could start before the
+  registers were mapped. Now the modem hears of us once the hardware is up, or has failed (then as lv_ipa=1).
+The modem is told that we hold the IPA's clock only when we do. A command that is not taken says why.
+
+diff --color -ruN a/iokit/Kernel/arm/TopazIpa.h b/iokit/Kernel/arm/TopazIpa.h
+--- a/iokit/Kernel/arm/TopazIpa.h
++++ b/iokit/Kernel/arm/TopazIpa.h
+@@ -25,8 +25,9 @@
+ #define IPA_REG_SIZE        0x2000u
+ #define IPA_SRAM_SIZE       0x2000u
+ #define IPA_BAM_SIZE        0x27000u
+-#define IPA_SID             0x19C0u             /* the core and its BAM; 0x19C2: the microcontroller */
+-#define IPA_SID_MASK        0x2u
++/* an entry each: the hypervisor drops one that takes both with a mask (it reads back as 0, and the BAM's reads fail) */
++#define IPA_SID             0x19C0u             /* the core and its BAM */
++#define IPA_SID_UC          0x19C2u             /* the microcontroller */
+ #define IPA_RPM_TYPE        0x00617069u         /* "ipa" */
+ #define IPA_RPM_KHZ         0x007a484bu         /* "KHz" */
+ 
+@@ -75,6 +76,9 @@
+ #define BAM_CNFG_BITS       0x7Cu
+ #define BAM_REVISION        0x1000u
+ #define BAM_NUM_PIPES       0x1008u
++#define BAM_ERR_CTRLS       0x1024u
++#define BAM_ERR_ADDR        0x1028u
++#define BAM_ERR_DATA        0x102Cu
+ #define BAM_SRCS_MSK_EE     0x3004u
+ #define BAM_P(n, r)         (0x13000u + 0x1000u * (n) + (r))
+ #define BAM_P_CTRL          0x0u
+@@ -123,8 +127,8 @@
+ static volatile uint8_t *ipa_regs, *ipa_sram, *ipa_bam;
+ static struct ipa_pipe ipa_cmd_p, ipa_lan_p, ipa_tx_p, ipa_rx_p;
+ static uint32_t ipa_mem_base;                   /* of our part of the shared memory */
+-static int ipa_state;                           /* 0 off, 1 the QMI handshake is live, 2 the hardware data path is up, -1 failed */
+-static int ipa_want;                            /* lv_ipa: 0 off, 1 QMI handshake only, 2 QMI + the hardware data path */
++static volatile int ipa_state;                  /* 0 off or not ready yet, 1 the QMI handshake only, 2 the hardware data path is up too */
++static volatile int ipa_want;                   /* lv_ipa: 0 off, 1 QMI handshake only, 2 QMI + the hardware data path */
+ static uint8_t *ipa_cmd_va, *ipa_tab_va;
+ static uint64_t ipa_cmd_pa, ipa_tab_pa;
+ static uint32_t ipa_cmd_n;
+@@ -241,25 +245,33 @@
+ 	ipa_pipe_ring(p);
+ }
+ 
++static bool lv_a2_stream(uint32_t sid, uint32_t mask, const char *name);
++static void lv_a2_faults(const char *name);
++
+ /* ---- immediate commands: one descriptor each, waited for */
+ 
+ static bool
+ ipa_command(uint32_t op, const uint32_t w[4])
+ {
+-	uint32_t slot = ipa_cmd_n++ % IPA_CMD_SLOTS;
++	const uint32_t slot = ipa_cmd_n++ % IPA_CMD_SLOTS, trace = ipa_trace;
+ 	memcpy(ipa_cmd_va + slot * 16, w, 16);
+ 	mb();
+ 	ipa_pipe_put(&ipa_cmd_p, ipa_cmd_pa + slot * 16, op, BAM_D_IMM | BAM_D_EOT);
+ 	ipa_pipe_ring(&ipa_cmd_p);
++	ipa_trace = 0;                                  /* (not a line for every look) */
+ 	for (unsigned n = 0; n < 20000; n++) {
+ 		if (ipa_pipe_at(&ipa_cmd_p) == ipa_cmd_p.tail) {
+ 			ipa_cmd_p.head = ipa_cmd_p.tail;
++			ipa_trace = trace;
+ 			return true;
+ 		}
+ 		IODelay(5);
+ 	}
+ 	LOG("ipa: command %#x is not taken: ring at %u, ours %u; BAM %08x, pipe %08x", op, ipa_pipe_at(&ipa_cmd_p), ipa_cmd_p.tail,
+ 	    bam_r(BAM_IRQ_STTS), bam_r(BAM_P(IPA_P_CMD, BAM_P_CTRL)));
++	LOG("ipa: the BAM's bus error: control %08x address %08x data %08x", bam_r(BAM_ERR_CTRLS), bam_r(BAM_ERR_ADDR), bam_r(BAM_ERR_DATA));
++	lv_a2_faults("IPA");
++	ipa_trace = trace;
+ 	return false;
+ }
+ 
+@@ -505,6 +517,7 @@
+ /*
+  * The rules of one request, for IPv4 and IPv6, onto our uplink pipe; behind them a rule for everything else,
+  * to the modem's route entry 2. ids: the rules' names, for the answer. Returns how many rules there were.
++ * Without the hardware data path (lv_ipa=1) there are no tables: the rules are read and answered, no more.
+  */
+ static uint32_t
+ ipa_rules_install(const uint8_t *tlv, uint32_t len, uint32_t ids[IPA_FLT_MAX])
+@@ -512,13 +525,14 @@
+ 	static struct ipa_spec s;                   /* (the modem thread only) */
+ 	struct ipa_reader r = { tlv, len, false };
+ 	uint32_t count = ipa_take(&r, 1), taken[2] = { 0, 0 }, skipped = 0;
+-	uint8_t *set[2];
++	uint8_t *set[2] = { NULL, NULL };
+ 	uint32_t at[2] = { 0, 0 };
++	const bool hw = ipa_state >= 2;
+ 
+ 	if (count > IPA_FLT_MAX) {
+ 		count = IPA_FLT_MAX;
+ 	}
+-	for (unsigned v = 0; v < 2; v++) {
++	for (unsigned v = 0; hw && v < 2; v++) {
+ 		set[v] = ipa_tab_va + IPA_T_RULES + (2 * ipa_bank + v) * IPA_RULES_SIZE;
+ 		bzero(set[v], IPA_RULES_SIZE);
+ 	}
+@@ -530,7 +544,7 @@
+ 			break;
+ 		}
+ 		ids[i] = s.id;
+-		if (s.ip > 1 || !s.route_has || s.route >= IPA_MODEM_ROUTES || (s.mux_has && s.mux > 1)) {
++		if (!hw || s.ip > 1 || !s.route_has || s.route >= IPA_MODEM_ROUTES || (s.mux_has && s.mux > 1)) {
+ 			skipped++;
+ 			continue;
+ 		}
+@@ -552,6 +566,10 @@
+ 	if (taken[0] != 0 || taken[1] != 0) {
+ 		ipa_bank ^= 1;
+ 	}
++	if (!hw) {
++		LOG("ipa: %u uplink rules of the modem read, not installed (no hardware data path)", count);
++		return count;
++	}
+ 	LOG("ipa: %u uplink rules of the modem: %u IPv4 and %u IPv6 installed, %u left out", count, taken[0], taken[1], skipped);
+ 	return count;
+ }
+@@ -566,7 +584,6 @@
+ 	}
+ }
+ 
+-static bool lv_a2_stream(uint32_t sid, uint32_t mask, const char *name);
+ extern "C" bool lv_rpm_scaling(void);           /* TopazRpm.cpp: the RPM takes clock votes */
+ extern "C" bool topaz_rpm_write(uint32_t set, uint32_t type, uint32_t id, uint32_t key, uint32_t value);
+ 
+@@ -633,37 +650,43 @@
+ 	ipa_w(0x4C0 + 4 * n, status);
+ }
+ 
+-static void ipa_hw_init(void);
++static bool ipa_hw_init(void);
+ 
+ static void
+ ipa_hw_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+-	ipa_hw_init();
++	if (!ipa_hw_init()) {
++		LOG("ipa: no hardware data path: the QMI handshake only");
++		ipa_want = 1;
++		mb();
++		ipa_state = 1;
++	}
+ 	thread_terminate(current_thread());
+ }
+ 
+ /* before the modem is started: it finds the core reset, clocked and with its tables */
+-static void
++static bool
+ ipa_hw_init(void)
+ {
+-	/* reached only for lv_ipa>=2, on its own thread: a stall here can wedge the fabric, but the QMI
+-	 * handshake (ipa_state 1, set in ipa_begin) is already live so the modem will not assert either way */
++	/* lv_ipa>=2 only, on its own thread. The modem hears of us (ipa_late()) once this is over, either way:
++	 * a reset of the core after the modem has begun to set up its half would take that away */
+ 	LOG("ipa: hardware data path begins (trace %u)", ipa_trace);
+ 	/* until the RPM's clock scaling is on (TopazRpm.cpp, 2 s after the start) a vote may do nothing, and a read hangs */
+ 	for (unsigned i = 0; !lv_rpm_scaling(); i++) {
+ 		if (i == 1000) {
+ 			LOG("ipa: the RPM's clock scaling did not come on: left alone");
+-			return;
++			return false;
+ 		}
+ 		IOSleep(10);
+ 	}
+ 	if (!topaz_rpm_write(0, IPA_RPM_TYPE, 0, IPA_RPM_KHZ, 200000)) {
+ 		LOG("ipa: no clock from the RPM");
+-		return;
++		return false;
+ 	}
+ 	IOSleep(5);
+-	if (!lv_a2_stream(IPA_SID, IPA_SID_MASK, "IPA")) {
+-		return;
++	if (!lv_a2_stream(IPA_SID, 0, "IPA") || !lv_a2_stream(IPA_SID_UC, 0, "IPA microcontroller")) {
++		LOG("ipa: no way to memory: left alone");
++		return false;
+ 	}
+ 	IOMemoryMap *r = map_phys(IPA_REG_PA, IPA_REG_SIZE, false), *s = map_phys(IPA_SRAM_PA, IPA_SRAM_SIZE, false);
+ 	IOMemoryMap *b = map_phys(IPA_BAM_PA, IPA_BAM_SIZE, false);
+@@ -672,7 +695,7 @@
+ 	ipa_tab_va = (uint8_t *)pool_alloc(IPA_T_SIZE, &ipa_tab_pa);
+ 	if (r == NULL || s == NULL || b == NULL || ipa_tx_lock == NULL || ipa_cmd_va == NULL || ipa_tab_va == NULL) {
+ 		LOG("ipa: no memory (registers %d %d %d, pool %d %d)", r != NULL, s != NULL, b != NULL, ipa_cmd_va != NULL, ipa_tab_va != NULL);
+-		return;
++		return false;
+ 	}
+ 	ipa_regs = (volatile uint8_t *)r->getVirtualAddress();
+ 	ipa_sram = (volatile uint8_t *)s->getVirtualAddress();
+@@ -702,7 +725,7 @@
+ 	LOG("ipa: core config %08x, %u pipes, shared memory %x+%x", ipa_r(0x38), ipa_r(0x5DC), ipa_mem_base, mem & 0xFFFF);
+ 	if (ipa_mem_base + IPA_M_MODEM + IPA_M_MODEM_SIZE > IPA_SRAM_SIZE) {
+ 		LOG("ipa: the shared memory does not fit");
+-		return;
++		return false;
+ 	}
+ 	LOG("ipa: core reset done, writing canaries");
+ 	ipa_canary(IPA_M_V4_FILTER, 2);
+@@ -729,20 +752,22 @@
+ 	    !ipa_pipe_init(&ipa_tx_p, IPA_P_TX, false, IPA_TX_SLOTS, IPA_TX_SLOT_SIZE, IPA_TX_SLOT_SIZE) ||
+ 	    !ipa_pipe_init(&ipa_rx_p, IPA_P_RX, true, IPA_WAN_BUFS, IPA_WAN_BUF_SIZE, IPA_WAN_BUF_STEP)) {
+ 		LOG("ipa: no memory for the pipes");
+-		return;
++		return false;
+ 	}
+ 	LOG("ipa: BAM pipes up, laying down the tables");
+ 	if (!ipa_tables()) {
+ 		LOG("ipa: the tables could not be laid down");
+-		return;
++		return false;
+ 	}
+ 	ipa_w(0x370 + 4 * IPA_P_TX, IPA_MODEM_ROUTES);
+ 	ipa_pipe_fill(&ipa_lan_p);
+ 	ipa_pipe_fill(&ipa_rx_p);
+ 	/* what no rule takes goes to our LAN pipe; fragments to the uplink pipe, as the stock driver has it */
+ 	ipa_w(0x44, IPA_P_LAN_RX << 1 | 1u << 6 | IPA_P_TX << 17);
++	mb();
+ 	ipa_state = 2;
+ 	LOG("ipa: hardware data path set up, %u commands taken; BAM status %08x, IPA interrupts %08x", ipa_cmd_n, bam_r(BAM_IRQ_STTS), ipa_r(0x1008));
++	return true;
+ }
+ 
+ /* the entry from the modem thread: the QMI handshake (state 1) is cheap and safe and keeps the modem
+@@ -763,13 +788,16 @@
+ 	}
+ 	ipa_want = (int)on;
+ 	ipa_mem_base = 0;                               /* the static SRAM layout; the hardware read refines it */
+-	ipa_state = 1;                                  /* the QMI handshake is live: the modem will not assert */
++	ipa_state = on >= 2 ? 0 : 1;                    /* 1: the handshake may begin; with the hardware, once that is up */
+ 	LOG("ipa: on, lv_ipa %u (%s)", on, on >= 2 ? "QMI + hardware data path" : "QMI handshake only");
+ 	if (on >= 2) {
+ 		thread_t thread;
+ 		if (kernel_thread_start(ipa_hw_thread, NULL, &thread) == KERN_SUCCESS) {
+ 			thread_set_thread_name(thread, "ipa_hw");
+ 			thread_deallocate(thread);
++		} else {
++			ipa_want = 1;
++			ipa_state = 1;
+ 		}
+ 	}
+ }
+@@ -862,7 +890,7 @@
+ extern "C" bool
+ lv_ipa_transmit(const uint8_t *packet, size_t length)
+ {
+-	if (ipa_state <= 0 || !ipa_flowing || length == 0 || length > IPA_TX_SLOT_SIZE - 4) {
++	if (ipa_state < 2 || !ipa_flowing || length == 0 || length > IPA_TX_SLOT_SIZE - 4) {
+ 		return false;
+ 	}
+ 	IOLockLock(ipa_tx_lock);
+@@ -922,6 +950,7 @@
+ static struct ipa_peer ipa_modem, ipa_client, ipa_dpm, ipa_wda, ipa_wds, ipa_nas;
+ static uint16_t ipa_txn;
+ static bool ipa_modem_ready, ipa_uc_ready, ipa_ind_wanted, ipa_ind_sent, ipa_up;
++static bool ipa_hello, ipa_announced, ipa_told; /* the modem listens; our service is announced; INIT_DRIVER is sent */
+ static uint32_t ipa_say_ms;
+ 
+ /* the session's steps; each waits for its answer or for its time to run out */
+@@ -995,7 +1024,7 @@
+ {
+ 	const struct ipa_peer p = { node, port };
+ 
+-	if (ipa_state < 1) {
++	if (ipa_want == 0) {
+ 		return;
+ 	}
+ 	switch (svc) {
+@@ -1010,6 +1039,13 @@
+ 		return;                                 /* (our own, told back to us) */
+ 	}
+ 	ipa_modem = p;
++	ipa_told = false;                               /* (the rest: ipa_late(), from the next ipa_poll()) */
++}
++
++/* the modem is told where its part of the shared memory is */
++static void
++ipa_init_driver(void)
++{
+ 	struct qmsg m;
+ 	const uint32_t b = ipa_mem_base;
+ 	const uint8_t loaded = (ipa_state >= 2 && ipa_sram != NULL) ? (ipa_sram[b + 8] == 1) : 0;  /* SRAM only exists with the hardware path */
+@@ -1098,7 +1134,7 @@
+ 		break;
+ 	case 0x35:                                      /* DRIVER_INIT_COMPLETE */
+ 		ipa_uc_ready = true;
+-		LOG("t=%u ms: ipa: the modem's driver is set up; microcontroller %s", g_ms,
++		LOG("t=%u ms: ipa: the modem's driver is set up; microcontroller %s", g_ms, ipa_state < 2 ? "not looked at" :
+ 		    ipa_sram[ipa_mem_base + 8] == 1 ? "runs" : "has not answered");
+ 		break;
+ 	default:
+@@ -1290,14 +1326,40 @@
+ 	}
+ }
+ 
++/* the handshake's first steps: as soon as the modem listens and our half is ready */
++static void
++ipa_late(void)
++{
++	if (ipa_want == 0 || ipa_state < 1) {
++		return;
++	}
++	if (ipa_hello && !ipa_announced) {
++		ipa_announced = true;
++		struct qrtr_ctrl c = { QRTR_TYPE_NEW_SERVER, QMI_SVC_IPA, 0x101, QRTR_NODE_APPS, PORT_IPAS };
++		qrtr_send(QRTR_TYPE_NEW_SERVER, QRTR_PORT_CTRL, q_modem_node, QRTR_PORT_CTRL, &c, sizeof(c));
++		LOG("t=%u ms: ipa: announced our IPA service", g_ms);
++		thread_t thread;
++		/* (QMI handshake only: no data thread, no en1) */
++		if (ipa_state >= 2 && kernel_thread_start(ipa_data_thread, NULL, &thread) == KERN_SUCCESS) {
++			thread_set_thread_name(thread, "ipa_data_thread");
++			thread_deallocate(thread);
++		}
++	}
++	if (ipa_modem.port != 0 && !ipa_told) {
++		ipa_told = true;
++		ipa_init_driver();
++	}
++}
++
+ /* every turn of the modem thread */
+ static void
+ ipa_poll(void)
+ {
+ 	static uint32_t reach_said;
+ 
++	ipa_late();
+ 	if (ipa_state < 1 || !ipa_up || ipa_want < 2) {
+-		if (ipa_state >= 1 && g_ms >= 60000 && reach_said == 0) {
++		if (ipa_state >= 1 && !ipa_up && g_ms >= 60000 && reach_said == 0) {
+ 			reach_said = 1;
+ 			LOG("t=%u ms: ipa: no handshake after a minute: service %d, settings taken %d, its driver %d, asked to be told %d", g_ms,
+ 			    ipa_modem.port != 0, ipa_modem_ready, ipa_uc_ready, ipa_ind_wanted);
+@@ -1349,22 +1411,10 @@
+ 	}
+ }
+ 
+-/* the services we offer: with svc_announce() */
++/* the modem said hello: with svc_announce() */
+ static void
+ ipa_announce(void)
+ {
+-	if (ipa_state < 1) {
+-		return;
+-	}
+-	struct qrtr_ctrl c = { QRTR_TYPE_NEW_SERVER, QMI_SVC_IPA, 0x101, QRTR_NODE_APPS, PORT_IPAS };
+-	qrtr_send(QRTR_TYPE_NEW_SERVER, QRTR_PORT_CTRL, q_modem_node, QRTR_PORT_CTRL, &c, sizeof(c));
+-	LOG("t=%u ms: ipa: announced our IPA service", g_ms);
+-	if (ipa_want < 2) {
+-		return;                                 /* QMI handshake only: no data thread, no en1 */
+-	}
+-	thread_t thread;
+-	if (kernel_thread_start(ipa_data_thread, NULL, &thread) == KERN_SUCCESS) {
+-		thread_set_thread_name(thread, "ipa_data_thread");
+-		thread_deallocate(thread);
+-	}
++	ipa_hello = true;
++	ipa_late();
+ }
+diff --color -ruN a/iokit/Kernel/arm/TopazModem.cpp b/iokit/Kernel/arm/TopazModem.cpp
+--- a/iokit/Kernel/arm/TopazModem.cpp
++++ b/iokit/Kernel/arm/TopazModem.cpp
+@@ -7877,7 +7877,7 @@
+ 			uint32_t v = *ipa_in;
+ 			if ((v & 1) && !(ipa_last != ~0u && (ipa_last & 1))) {
+ 				/* bit 0: the answer is valid; bit 1: our side holds the IPA's clock (patch 2029) */
+-				*ipa_out = ipa_state >= 1 ? 3 : 1;
++				*ipa_out = ipa_state >= 2 ? 3 : 1;
+ 				smp2p_kick();
+ 				LOG("t=%u ms: answered IPA power query (%08x) with %u", ms, v, *ipa_out);
+ 			}
+@@ -8198,9 +8198,28 @@
+ 	}
+ 	LOG("anoc2 smmu: %s stream %x/%x -> CB%u in SMR%u: SMR %08x S2CR %08x CBAR %08x SCTLR %08x", name, sid, mask,
+ 	    cb, slot, a2r(0x800 + 4 * slot), a2r(0xC00 + 4 * slot), a2r(gr1 + 4 * cb), a2r(cbp));
++	if ((a2r(0x800 + 4 * slot) >> 31) == 0) {
++		LOG("anoc2 smmu: the entry for %s was NOT taken (the hypervisor's answer to a stream or a mask it does not want)", name);
++		return false;
++	}
+ 	return true;
+ }
+ 
++/* what the SMMU has against somebody: the global fault and those of the first banks (patch 2032) */
++static void
++lv_a2_faults(const char *name)
++{
++	if (lv_a2 == NULL) {
++		return;
++	}
++	const uint32_t id1 = a2r(0x24), psize = (id1 & (1u << 31)) ? 0x10000 : 0x1000, npage = 1u << (((id1 >> 28) & 7) + 1);
++	LOG("anoc2 smmu faults, %s: GFSR %08x GFAR %08x GFSYNR0 %08x GFSYNR1 %08x", name, a2r(0x48), a2r(0x40), a2r(0x50), a2r(0x54));
++	for (uint32_t cb = 0; cb < 3; cb++) {
++		const uint32_t cbp = (npage + cb) * psize;
++		LOG("anoc2 smmu faults, %s: CB%u FSR %08x FAR %08x FSYNR0 %08x", name, cb, a2r(cbp + 0x58), a2r(cbp + 0x60), a2r(cbp + 0x68));
++	}
++}
++
+ static void
+ lv_wlan_smmu(const char *when, bool program)
+ {
