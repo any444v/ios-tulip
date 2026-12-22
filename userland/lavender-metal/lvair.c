@@ -176,19 +176,6 @@ lv_air_intrin(nir_builder *b, nir_intrinsic_instr *in, void *data)
       nir_def_replace(&in->def, nir_load_var(b, pc));
       return true;
    }
-   case nir_intrinsic_ddx: case nir_intrinsic_ddx_fine: case nir_intrinsic_ddx_coarse:
-   case nir_intrinsic_ddy: case nir_intrinsic_ddy_fine: case nir_intrinsic_ddy_coarse: {
-      /* (hakios: a half's x derivative came out as its y derivative on an A635) */
-      if (in->def.bit_size != 16)
-         return false;
-      nir_intrinsic_instr *d = nir_intrinsic_instr_create(b->shader, in->intrinsic);
-      d->num_components = in->num_components;
-      d->src[0] = nir_src_for_ssa(nir_f2f32(b, in->src[0].ssa));
-      nir_def_init(&d->instr, &d->def, in->num_components, 32);
-      nir_builder_instr_insert(b, &d->instr);
-      nir_def_replace(&in->def, nir_f2f16(b, &d->def));
-      return true;
-   }
    case nir_intrinsic_image_load:
       nir_intrinsic_set_access(in, nir_intrinsic_access(in) | ACCESS_CAN_REORDER);      /* (see lower_image) */
       if (in->def.bit_size == 16) {
@@ -214,6 +201,15 @@ lv_air_intrin(nir_builder *b, nir_intrinsic_instr *in, void *data)
    default:
       return false;
    }
+}
+
+/* after the lowering: an image whose number is not known (a5xx's code has it in the instruction) */
+static bool
+lv_air_chosen(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   if (nir_intrinsic_has_image_dim(in) && !nir_src_is_const(in->src[0]))
+      lv_air_fail(data, "an image or its level picked at run time, block", in->instr.block->index);
+   return false;
 }
 
 /* what ir3 has no code for, and the null texture */
@@ -500,6 +496,7 @@ lv_air_lower(const void *bitcode, size_t size, const struct lvmtl_spec *spec, un
       s->info.shared_memory_explicit_layout = true;      /* (offsets already: load_shared) */
    }
    s->info.num_ubos = s->info.num_ssbos = 0;
+   NIR_PASS_V(s, nir_lower_returns);         /* (a kernel that returns early and calls nothing: the front end leaves it) */
    NIR_PASS_V(s, nir_lower_reg_intrinsics_to_ssa);
    lv_air_scratch(s);
    NIR_PASS_V(s, nir_split_var_copies);
@@ -520,7 +517,8 @@ lv_air_lower(const void *bitcode, size_t size, const struct lvmtl_spec *spec, un
       goto fail;
    struct lv_slotmap map;
    lv_lower_tail(s, stage, &map, true);
-   if (!lv_air_record(&a, &map, out))
+   nir_shader_intrinsics_pass(s, lv_air_chosen, nir_metadata_all, &a);
+   if (a.err[0] || !lv_air_record(&a, &map, out))
       goto fail;
    ralloc_steal(NULL, s);
    ralloc_free(mem);

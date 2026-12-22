@@ -339,6 +339,32 @@ lower_image(nir_builder *b, nir_intrinsic_instr *in, void *data)
  * caller binds only those), and LVMetal skips a dispatch that has an empty texture or image slot below its highest
  * (Iridium's slots start past the buffers' binding 0, so an unpacked kernel with a buffer argument always has one).
  */
+/*
+ * Derivatives of 16-bit values, taken in 32 bits: a5xx's dsx/dsy on half registers gives something else (NanoUniverse's
+ * globe, fwidth of a half: half of the picture was transparent; hakios saw the same on an Adreno 635).
+ */
+static bool
+wide_deriv(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   switch (in->intrinsic) {
+   case nir_intrinsic_ddx: case nir_intrinsic_ddx_fine: case nir_intrinsic_ddx_coarse:
+   case nir_intrinsic_ddy: case nir_intrinsic_ddy_fine: case nir_intrinsic_ddy_coarse:
+      break;
+   default:
+      return false;
+   }
+   if (in->def.bit_size != 16)
+      return false;
+   b->cursor = nir_before_instr(&in->instr);
+   nir_intrinsic_instr *d = nir_intrinsic_instr_create(b->shader, in->intrinsic);
+   d->num_components = in->num_components;
+   d->src[0] = nir_src_for_ssa(nir_f2f32(b, in->src[0].ssa));
+   nir_def_init(&d->instr, &d->def, in->num_components, 32);
+   nir_builder_instr_insert(b, &d->instr);
+   nir_def_replace(&in->def, nir_f2f16(b, &d->def));
+   return true;
+}
+
 struct lv_slotmap {
    uint8_t tex[128], samp[128], img[128];
 };
@@ -457,6 +483,7 @@ lv_lower_tail(nir_shader *s, gl_shader_stage stage, struct lv_slotmap *map, bool
 
 mem:
 
+   NIR_PASS_V(s, nir_shader_intrinsics_pass, wide_deriv, nir_metadata_control_flow, NULL);
    NIR_PASS_V(s, nir_lower_explicit_io, nir_var_mem_push_const, nir_address_format_32bit_offset);
    NIR_PASS_V(s, nir_lower_explicit_io, nir_var_mem_ubo | nir_var_mem_ssbo, nir_address_format_32bit_index_offset);
    NIR_PASS_V(s, nir_lower_explicit_io, nir_var_mem_global, nir_address_format_64bit_global);

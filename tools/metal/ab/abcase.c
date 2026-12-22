@@ -172,6 +172,47 @@ vs_to_cs(nir_shader *s, unsigned nbuf, struct tocs *t)
    nir_shader_gather_info(s, impl);
 }
 
+/* lvab reads four attachments back: what the function leaves alone would be whatever was in memory */
+static void
+fill_outputs(nir_shader *s)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   nir_builder b = nir_builder_at(nir_after_impl(impl));
+   uint8_t has[4] = { 0 };
+   nir_foreach_block_safe(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         nir_intrinsic_instr *in = instr->type == nir_instr_type_intrinsic ? nir_instr_as_intrinsic(instr) : NULL;
+         if (!in || in->intrinsic != nir_intrinsic_store_output)
+            continue;
+         const unsigned l = nir_intrinsic_io_semantics(in).location;
+         const unsigned n = l == FRAG_RESULT_COLOR ? 0 : l - FRAG_RESULT_DATA0;
+         if (n >= 4)
+            continue;
+         nir_def *v = in->src[0].ssa;
+         has[n] = 15;
+         if (nir_intrinsic_component(in) != 0 || nir_intrinsic_write_mask(in) != BITFIELD_MASK(v->num_components)) {
+            fprintf(stderr, "abcase: a colour written in parts\n");
+            exit(1);
+         }
+         if (v->num_components < 4) {
+            b.cursor = nir_before_instr(instr);
+            nir_src_rewrite(&in->src[0], nir_pad_vector_imm_int(&b, v, 0, 4));
+            in->num_components = 4;
+            nir_intrinsic_set_write_mask(in, 15);
+         }
+      }
+   }
+   b.cursor = nir_after_impl(impl);
+   for (unsigned i = 0; i < 4; i++) {
+      if (has[i])
+         continue;
+      const nir_io_semantics sem = { .location = FRAG_RESULT_DATA0 + i, .num_slots = 1 };
+      nir_store_output(&b, nir_imm_zero(&b, 4, 32), nir_imm_int(&b, 0), .base = s->num_outputs++, .write_mask = 15,
+                       .src_type = nir_type_float32, .io_semantics = sem);
+   }
+   nir_shader_gather_info(s, impl);
+}
+
 struct reads {
    uint32_t locs, ints;
 };
@@ -361,6 +402,8 @@ main(int argc, char **argv)
       struct reads r = { 0 };
       nir_shader_intrinsics_pass(a, reads, nir_metadata_all, &r);
       nir_shader_intrinsics_pass(b, reads, nir_metadata_all, &r);
+      fill_outputs(a);
+      fill_outputs(b);
       finish(quad(&r, strtof(argv[6], NULL)), out, "q");
    }
    finish(a, out, "a");

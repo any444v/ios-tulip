@@ -5,12 +5,15 @@
  *   constant (a picture of one colour proves nothing: FLAT)
  * Everything a case binds is in the file; textures are filled here from their numbers. */
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <math.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include "../../../userland/lavender-metal/lvmtl.h"
 
@@ -136,13 +139,18 @@ fill(uint8_t *p, unsigned fmt, unsigned w, unsigned h, unsigned seed)
 
 static uint8_t *out[2];
 static size_t out_n[2], out_cap[2];
+static size_t wrote[2];                 /* words of the outputs that are not what was there before */
+static unsigned took[2];                /* ms, from the draw to the last byte read back */
 static uint8_t kinds[4096];             /* of each output block: 0 raw words, 1 floats, 2 halves, 3 integers */
 static size_t kind_end[4096];
 static unsigned nkinds;
 
 static void
-emit(int side, const void *p, size_t n, unsigned kind)
+emit(int side, const void *p, const void *was, size_t n, unsigned kind)
 {
+	for (size_t i = 0; i + 4 <= n; i += 4) {
+		wrote[side] += memcmp((const uint8_t *)p + i, (const uint8_t *)was + i, 4) != 0;
+	}
 	if (out_n[side] + n > out_cap[side]) {
 		out_cap[side] = (out_n[side] + n) * 2;
 		out[side] = realloc(out[side], out_cap[side]);
@@ -153,6 +161,38 @@ emit(int side, const void *p, size_t n, unsigned kind)
 		kinds[nkinds] = (uint8_t)kind;
 		kind_end[nkinds++] = out_n[0];
 	}
+}
+
+static int real_err = 2, err_fd = -1;
+
+/* what Mesa said since the last call: passed on (the start of it), and whether the kernel refused the work */
+static bool
+refused(void)
+{
+	static char t[65536];
+	fflush(stderr);
+	const ssize_t n = err_fd >= 0 ? pread(err_fd, t, sizeof(t) - 1, 0) : 0;
+	if (n <= 0) {
+		return false;
+	}
+	t[n] = 0;
+	ftruncate(err_fd, 0);
+	write(real_err, t, (size_t)(n < 400 ? n : 400));
+	return strstr(t, "submit failed") != NULL;
+}
+
+static void
+last_words(void)
+{
+	refused();
+}
+
+static double
+now_ms(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (double)t.tv_sec * 1e3 + (double)t.tv_nsec / 1e6;
 }
 
 struct bound {
@@ -235,6 +275,8 @@ run(int side, unsigned st, const struct prog *vs, const struct prog *fs, const s
 	struct bound r;
 	memset(&r, 0, sizeof(r));
 	const char *why = NULL;
+	double t0 = 0;
+	wrote[side] = 0;
 	void *csov = st == 1 ? g.shader_create(0, vs->nir, vs->size) : NULL;
 	void *cso = g.shader_create(st == 1 ? 1 : 2, fs->nir, fs->size);
 	lvmtl_res *rt[LVMTL_MAX_COLOR] = { NULL };
@@ -292,15 +334,21 @@ run(int side, unsigned st, const struct prog *vs, const struct prog *fs, const s
 		d.viewport[5] = 1;
 		d.count = 3;
 		d.instances = 1;
+		t0 = now_ms();
 		g.pass_begin(&p);
 		g.draw(&d);
 		g.pass_end();
 		g.flush(1);
 		uint8_t *px = malloc(W * H * 16);
+		float *was = malloc(W * H * 16);
 		for (unsigned i = 0; i < LVMTL_MAX_COLOR; i++) {
 			g.texture_download(rt[i], 0, 0, 0, 0, W, H, px, W * 16);
-			emit(side, px, W * H * 16, 1);
+			for (unsigned c = 0; c < W * H * 4; c++) {
+				was[c] = p.clear[i][c & 3];
+			}
+			emit(side, px, was, W * H * 16, 1);
 		}
+		free(was);
 		free(px);
 	} else {
 		struct lvmtl_dispatch d;
@@ -310,23 +358,37 @@ run(int side, unsigned st, const struct prog *vs, const struct prog *fs, const s
 			d.grid[i] = grid[i];
 			d.block[i] = block[i];
 		}
+		t0 = now_ms();
 		g.dispatch(&d);
 		g.flush(1);
 	}
 	for (unsigned i = 0; i < nb; i++) {
-		emit(side, r.map[b[i].metal & 31], b[i].size, 0);
+		uint8_t *was = calloc(1, b[i].size);
+		for (uint32_t at = 0; b[i].n != 0 && at < b[i].size; at += b[i].n) {
+			memcpy(was + at, b[i].data, b[i].size - at < b[i].n ? b[i].size - at : b[i].n);
+		}
+		emit(side, r.map[b[i].metal & 31], was, b[i].size, 0);
+		free(was);
 	}
 	for (unsigned i = 0; i < nt; i++) {
 		const struct tex *x = &t[i];
 		if (!x->written) {
 			continue;
 		}
-		uint8_t *px = malloc((size_t)x->w * x->h * 16);
+		uint8_t *px = malloc((size_t)x->w * x->h * 16), *was = malloc((size_t)x->w * x->h * 16);
 		for (unsigned s = 0; s < x->layers; s++) {
+			fill(was, x->fmt, x->w, x->h, x->metal * 64 + s * 8);
 			g.texture_download(r.t[x->metal & 31], 0, s, 0, 0, x->w, x->h, px, (size_t)x->w * bpp(x->fmt));
-			emit(side, px, (size_t)x->w * x->h * bpp(x->fmt), x->fmt == 115 ? 2 : x->fmt == 125 || x->fmt == 55 ? 1 : 3);
+			emit(side, px, was, (size_t)x->w * x->h * bpp(x->fmt), x->fmt == 115 ? 2 : x->fmt == 125 || x->fmt == 55 ? 1 : 3);
 		}
+		free(was);
 		free(px);
+	}
+	took[side] = (unsigned)(now_ms() - t0);
+	if (refused()) {
+		why = "the kernel took no work (the GPU hangs)";
+	} else if (took[side] > 1900) {
+		why = "the GPU hung";           /* (the kernel gives it 2 s) */
 	}
 done:
 	for (unsigned i = 0; i < LVMTL_MAX_COLOR; i++) {
@@ -445,21 +507,65 @@ compare(const char *name)
 		start = kind_end[k];
 	}
 	const bool flat = changed * 50 < total && changed < 64;
-	printf("%s %s: %zu of %zu differ, worst %.3g (%g / %g at output %u byte %zu), %.0f%% varies%s\n", differ ? "DIFF" : "SAME", name,
-	    differ, total, worst, wa, wb, wblock, wat, 100.0 * (double)changed / (double)(total ? total : 1), flat ? " FLAT" : "");
+	printf("%s %s: %zu of %zu differ, worst %.3g (%g / %g at output %u byte %zu), %zu / %zu written, %.0f%% varies, %u / %u ms%s\n",
+	    differ ? "DIFF" : "SAME", name, differ, total, worst, wa, wb, wblock, wat, wrote[0], wrote[1],
+	    100.0 * (double)changed / (double)(total ? total : 1), took[0], took[1],
+	    wrote[0] + wrote[1] == 0 ? " NOTHING" : flat ? " FLAT" : "");
 	return differ != 0;
+}
+
+#define WATCHDOG 12
+static char **args;
+static uint32_t at;
+static const char *at_name;
+static int at_side;
+
+static void
+stuck(int sig)
+{
+	(void)sig;
+	char num[12], *p = num + sizeof(num) - 1;
+	*p = 0;
+	for (uint32_t v = at + 1; v != 0; v /= 10) {
+		*--p = (char)('0' + v % 10);
+	}
+	write(1, at_side ? "HANG (b) " : "HANG (a) ", 9);
+	write(1, at_name, strlen(at_name));
+	write(1, "\n", 1);
+	setenv("LVAB_FROM", p, 1);
+	sigset_t none;
+	sigemptyset(&none);
+	sigprocmask(SIG_SETMASK, &none, NULL);
+	dup2(real_err, 2);
+	execv(args[0], args);
+	_exit(3);
 }
 
 int
 main(int argc, char **argv)
 {
+	/* (a case that does not come back within WATCHDOG seconds: said, and the rest goes on in a new process) */
+	const char *av = getenv("LVAB_FROM");
+	const uint32_t from = av != NULL ? (uint32_t)strtoul(av, NULL, 10) : 0;
 	if (argc < 3) {
 		fprintf(stderr, "usage: lvab libOSMesa.8.dylib CASES [name ...]\n");
 		return 2;
 	}
+	args = argv;
+	char tmp[] = "/tmp/lvab.XXXXXX";
+	real_err = dup(2);
+	err_fd = mkstemp(tmp);
+	if (err_fd >= 0) {
+		unlink(tmp);
+		fcntl(real_err, F_SETFD, 0);
+		fcntl(err_fd, F_SETFL, O_APPEND);
+		dup2(err_fd, 2);
+		atexit(last_words);
+	}
+	signal(SIGALRM, stuck);
 	void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
 	if (h == NULL) {
-		fprintf(stderr, "lvab: %s\n", dlerror());
+		dprintf(real_err, "lvab: %s\n", dlerror());
 		return 2;
 	}
 #define SYM(f) if ((g.f = dlsym(h, "lvmtl_" #f)) == NULL) { fprintf(stderr, "lvab: no lvmtl_" #f "\n"); return 2; }
@@ -467,7 +573,8 @@ main(int argc, char **argv)
 	SYM(state_destroy); SYM(buffer_create); SYM(texture_create); SYM(texture_upload); SYM(texture_download); SYM(res_destroy);
 	SYM(pass_begin); SYM(draw); SYM(pass_end); SYM(flush); SYM(dispatch);
 	if (!g.init()) {
-		fprintf(stderr, "lvab: no GPU\n");
+		refused();
+		dprintf(real_err, "lvab: no GPU\n");
 		return 2;
 	}
 	FILE *f = fopen(argv[2], "rb");
@@ -539,19 +646,24 @@ main(int argc, char **argv)
 		for (int i = 3; i < argc; i++) {
 			want |= strstr(name, argv[i]) != NULL;
 		}
-		if (!want) {
+		if (!want || c < from) {
 			continue;
 		}
+		at = c;
+		at_name = name;
+		alarm(WATCHDOG);
 		/* (said before it runs: if the GPU or the phone goes, the last name is the one that did it) */
-		fprintf(stderr, "> %s\n", name);
+		dprintf(real_err, "> %s\n", name);
 		out_n[0] = out_n[1] = 0;
 		nkinds = 0;
 		const char *why = NULL;
 		for (int side = 0; side < 2 && why == NULL; side++) {
+			at_side = side;
 			why = run(side, st, &p[side * 2], &p[side * 2 + 1], b, nb, t, nt, grid, block, smp, blend, depth);
 		}
+		alarm(0);
 		if (why != NULL) {
-			printf("FAIL %s: %s\n", name, why);
+			printf("FAIL %s: side %c: %s\n", name, 'a' + at_side, why);
 			bad++;
 		} else if (compare(name)) {
 			diff++;

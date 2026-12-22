@@ -173,7 +173,7 @@ def case(a, mc, tmp, i, lib, spv, key, info):
         for t, members in args:
             if t[0] == "A":
                 raise ValueError("argument buffer")
-            if t[0] == "B" and int(t[1]) in used:
+            if t[0] == "B" and int(t[1]) in used and t[7] != "3":   # (3: the threadgroup's memory)
                 size = int(t[5]) or 16
                 e = b""
                 while len(e) < min(64 * size, 16384):
@@ -184,7 +184,7 @@ def case(a, mc, tmp, i, lib, spv, key, info):
                 for k in range(max(int(t[2]), 1)):
                     texs.append(texture(int(t[1]) + k, t[6], int(t[3])))
         if stage == 0:
-            bufs.append(struct.pack("<3I", 31, 48 * 34 * 16, 0))
+            bufs.append(struct.pack("<4I", 31, 48 * 34 * 16, 4, 0))
         if len(bufs) > 32 or len(texs) > 32:
             raise ValueError("too many arguments")
     except (ValueError, SystemExit) as e:
@@ -209,6 +209,7 @@ def main():
     p.add_argument("--abcase", required=True)
     p.add_argument("--metalcache", required=True)
     p.add_argument("--only", default="")
+    p.add_argument("--skip", default="", help="names to leave out")
     p.add_argument("--scale", type=float, default=1)
     p.add_argument("--const", type=int)
     p.add_argument("--jobs", type=int, default=8)
@@ -221,7 +222,8 @@ def main():
     for l in a.libs:
         lib, spv = l.split("=")
         for key, info in json.load(open(spv + ".json"))["function-infos"].items():
-            if key[0] in "vfk" and (not a.only or key.split("@", 1)[1] in a.only.split(",")):
+            if key[0] in "vfk" and (not a.only or key.split("@", 1)[1] in a.only.split(",")) \
+                    and key.split("@", 1)[1] not in a.skip.split(","):
                 todo.append((lib, spv, key, info))
     with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(a.jobs) as ex:
         res = list(ex.map(lambda x: case(a, mc, tmp, x[0], *x[1]), enumerate(todo)))
