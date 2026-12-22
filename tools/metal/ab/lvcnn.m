@@ -2,6 +2,8 @@
  * usage: lvcnn [text]          only the cases whose line has the text
  * The reference translator (Iridium) cannot make MPS' cnnConvArray kernels: their texture slots hang on function constants.
  * A convolution is easy to do by hand instead, and this way MPS' own choice of kernel, weights and constants is tested too.
+ * "clamp" asks for MPSImageEdgeModeClamp and expects the zero edge all the same: the cnnConvArray kernels have one sampler of their
+ * own, clamp_to_zero, and neither their constants nor their parameters (cnnConvArrayParams) tell of an edge mode.
  * To get a Metal device the program must have a name of boot-arg lv_metal_procs: copy it as "nebulad". */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -100,8 +102,8 @@ one(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *only, int k, int in, i
 						both[m] = 1 / (1 + exp(-both[m]));
 					}
 				}
-				const double got = (double)rp[(y * dw + x) * out + o], v = both[clamp], e = fabs(v - got);
-				other += !(fabs(both[!clamp] - got) < 0.03);
+				const double got = (double)rp[(y * dw + x) * out + o], v = both[0], e = fabs(v - got);
+				other += !(fabs(both[1] - got) < 0.03);
 				sum += fabs(v);
 				bad += !(e < 0.03);
 				if (!(e <= worst)) {
@@ -113,7 +115,7 @@ one(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *only, int k, int in, i
 	}
 	printf("%s %s: %d of %d wrong, worst %.4f at %d,%d channel %d, mean %.3f, %.1f ms%s%s\n", bad ? "BAD " : "OK  ", line, bad, dw * dh * out,
 	    worst, wx, wy, wo, sum / (dw * dh * out), ms, cb.error != nil ? " (command buffer error)" : "",
-	    bad && !other ? (clamp ? ", all as with a zero edge" : ", all as with a clamped edge") : "");
+	    bad && !other ? ", all as with a clamped edge" : "");
 	fflush(stdout);
 	return bad == 0;
 }

@@ -5,24 +5,25 @@ Subject: [PATCH] lavender: mediaserverd has room for the GPU driver that lives
  in it
 
 ---
- bsd/kern/kern_memorystatus.c | 18 ++++++++++++++++++
+ bsd/kern/kern_memorystatus.c | 19 +++++++++++++++++++
  osfmk/kern/task.c            | 19 +++++++++++++++++++
- 2 files changed, 37 insertions(+)
+ 2 files changed, 38 insertions(+)
 
 diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
 index 24ecbf3..b1dcfb3 100644
 --- a/bsd/kern/kern_memorystatus.c
 +++ b/bsd/kern/kern_memorystatus.c
-@@ -2358,6 +2358,16 @@ current_task_can_use_entitled_range()
+@@ -2358,6 +2358,17 @@ current_task_can_use_entitled_range()
   *		non-0	Failure
   */
  
-+/* lavender (mk_msdlimit.py): the GPU driver's memory is in mediaserverd here: no limit under 75 + lv_msd_extra (60) MB */
++/* lavender (mk_msdlimit.py): the GPU driver's memory is in mediaserverd here: no limit under 75 + lv_msd_extra (225) MB;
++ * tulip: the camera's kernels are prepared at its first start, 250 MB with their textures, and iOS calls that inactive */
 +int32_t lv_msd_limit(int32_t mb);
 +int32_t
 +lv_msd_limit(int32_t mb)
 +{
-+	uint32_t extra = 60;
++	uint32_t extra = 225;
 +	(void)PE_parse_boot_argn("lv_msd_extra", &extra, sizeof(extra));
 +	return mb > 0 && mb < 75 + (int32_t)extra ? 75 + (int32_t)extra : mb;
 +}
@@ -30,7 +31,7 @@ index 24ecbf3..b1dcfb3 100644
  int
  memorystatus_update(proc_t p, int priority, uint64_t user_data, boolean_t is_assertion, boolean_t effective, boolean_t update_memlimit,
      int32_t memlimit_active, boolean_t memlimit_active_is_fatal,
-@@ -2375,6 +2385,10 @@ memorystatus_update(proc_t p, int priority, uint64_t user_data, boolean_t is_ass
+@@ -2375,6 +2386,10 @@ memorystatus_update(proc_t p, int priority, uint64_t user_data, boolean_t is_ass
  		memlimit_active = memlimit_inactive = -1;
  		memlimit_active_is_fatal = memlimit_inactive_is_fatal = FALSE;
  	}
@@ -41,7 +42,7 @@ index 24ecbf3..b1dcfb3 100644
  #endif
  
  	memorystatus_log_info("memorystatus_update: changing (%s) pid %d: priority %d, user_data 0x%llx\n",
-@@ -7699,6 +7713,10 @@ memorystatus_set_memlimit_properties_internal(proc_t p, memorystatus_memlimit_pr
+@@ -7699,6 +7714,10 @@ memorystatus_set_memlimit_properties_internal(proc_t p, memorystatus_memlimit_pr
  		p_entry->memlimit_active = p_entry->memlimit_inactive = -1;
  		p_entry->memlimit_active_attr = p_entry->memlimit_inactive_attr = 0;
  	}
