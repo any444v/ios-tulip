@@ -474,6 +474,7 @@ struct air_constant_value {
     * "nothing was supplied", which is the truth about it.
     */
    bool supplied;
+   char type[16];      /* tulip: its MSL type ("half3"), for a runtime that has the components one by one */
 };
 
 /* -- function stitching ----------------------------------------------------

@@ -13,6 +13,7 @@ struct lv_air {
    const struct air_shader_info *info;
    int8_t slot_of[32];                 /* Metal buffer index -> pointer slot, -1: none yet */
    uint8_t nbuf;
+   uint16_t nullcmp;
    int8_t buf[16];
    unsigned fb_base;                   /* texture slots fb_base + n: colour attachment n (before packing) */
    uint8_t fb_used;
@@ -148,9 +149,10 @@ lv_air_intrin(nir_builder *b, nir_intrinsic_instr *in, void *data)
       return true;
    }
    case nir_intrinsic_get_ssbo_size:
-      /* (asked only to compare a buffer with nullptr: LVMetal gives an unbound one the pointer ~0) */
+      /* (asked only to compare a buffer with nullptr: LVMTL_NULL_PTR) */
       if (!lv_air_ptr(b, a, &in->src[0], &slot, &off))
          return false;
+      a->nullcmp |= 1u << a->slot_of[nir_src_as_uint(in->src[0])];
       nir_def_replace(&in->def, nir_bcsel(b, nir_ieq_imm(b, slot, 0xffffffffu), nir_imm_int(b, 0), nir_imm_int(b, 0x7ffffff0)));
       return true;
    case nir_intrinsic_load_output: {
@@ -351,6 +353,7 @@ lv_air_record(struct lv_air *a, const struct lv_slotmap *map, struct lvmtl_air_i
 {
    struct lvmc_rec *r = &out->rec;
    r->nbuf = a->nbuf;
+   out->nullcmp = a->nullcmp;
    memcpy(r->buf, a->buf, sizeof(r->buf));
    for (unsigned i = 0; i < a->info->num_resources; i++) {
       const struct air_resource *s = &a->info->resources[i];
@@ -411,6 +414,21 @@ lv_air_record(struct lv_air *a, const struct lv_slotmap *map, struct lvmtl_air_i
    return true;
 }
 
+/* the bits of one component of an MSL type */
+static unsigned
+lv_air_width(const char *type)
+{
+   static const struct { const char *name; unsigned bits; } t[] = {
+      { "half", 16 }, { "short", 16 }, { "ushort", 16 }, { "bool", 8 }, { "char", 8 }, { "uchar", 8 },
+      { "long", 64 }, { "ulong", 64 }, { "size_t", 64 },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(t); i++) {
+      if (!strncmp(type, t[i].name, strlen(t[i].name)))
+         return t[i].bits;
+   }
+   return 32;
+}
+
 /*
  * bitcode: one function's module, as it is in the metallib. spec: its constants (LVMetal's ids: 3 + index, vectors'
  * components 0x40000 + 4 * index + n), for a kernel also its threadgroup size (0-2) and memory lengths (LVMTL_SPEC_TGMEM).
@@ -430,12 +448,15 @@ lv_air_lower(const void *bitcode, size_t size, const struct lvmtl_spec *spec, un
    for (unsigned i = 0; i < nfc; i++) {
       for (unsigned k = 0; k < nspec; k++) {
          if (spec[k].id == 3 + fc[i].index) {
-            fc[i].bits = spec[k].bits;
+            const unsigned bits = lv_air_width(fc[i].type);
+            const uint64_t mask = bits == 64 ? ~0ull : (1ull << bits) - 1;
+            fc[i].bits = (fc[i].bits & ~mask) | (spec[k].bits & mask);
             fc[i].supplied = true;
          } else if (spec[k].id >= 0x40000 && spec[k].id < LVMTL_SPEC_TGMEM && (spec[k].id - 0x40000) / 4 == fc[i].index) {
-            const unsigned c = (spec[k].id - 0x40000) % 4;      /* (32-bit components) */
-            uint64_t *w = c < 2 ? &fc[i].bits : &fc[i].more[0];
-            *w = c & 1 ? (*w & 0xffffffffull) | spec[k].bits << 32 : (*w & ~0xffffffffull) | (uint32_t)spec[k].bits;
+            const unsigned c = (spec[k].id - 0x40000) % 4, bits = lv_air_width(fc[i].type), at = c * bits;
+            const uint64_t mask = bits == 64 ? ~0ull : (1ull << bits) - 1;
+            uint64_t *w = at < 64 ? &fc[i].bits : &fc[i].more[at / 64 - 1];
+            *w = (*w & ~(mask << at % 64)) | (spec[k].bits & mask) << at % 64;
             fc[i].supplied = true;
          }
       }

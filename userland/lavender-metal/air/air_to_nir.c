@@ -1695,6 +1695,9 @@ air_module_function_constants(void *mem_ctx, const void *bitcode, size_t size,
          const struct air_md *node = n->ops[i];
          for (unsigned k = 1; k < (node ? node->num_ops : 0); k++) {
             uint64_t idx;
+            const char *type = md_str(node, k);
+            if (k == 1 && type)
+               snprintf((*out)[num].type, sizeof((*out)[num].type), "%s", type);
             if (md_int(node, k, &idx)) {
                (*out)[num++].index = idx;
                break;

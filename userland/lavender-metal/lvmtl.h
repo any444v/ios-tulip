@@ -127,11 +127,13 @@ struct lvmc_rec {
  * AIR -> NIR on the phone (lvair.c): a function's bitcode as it is in its metallib, with its constants. The NIR is
  * serialized (for lvmtl_shader_create, and to keep on disk); info: what it binds and the link names of its varyings.
  */
+#define LVMTL_NULL_PTR (0xffffffffull << 32)
 struct lvmtl_air_info {
 	struct lvmc_rec rec;                    /* (nir_off, nir_size, lib: not used; the slots are final: no slot map) */
 	uint32_t vary[32];                      /* of user varying n: its name's hash, 0: none */
+	uint16_t nullcmp;                       /* pointer slots compared with nullptr: an unbound one is LVMTL_NULL_PTR */
 	uint8_t tgargs;                         /* how many [[threadgroup(n)]] arguments: their lengths are needed */
-	char error[163];                        /* why there is no NIR */
+	char error[161];                        /* why there is no NIR */
 };
 /* malloc'd, *size bytes; NULL: see info->error */
 void *lvmtl_air_nir(const void *bitcode, size_t bitcode_size, const struct lvmtl_spec *spec, unsigned nspec,

@@ -34,6 +34,8 @@ struct lvmtl_api {
 	void (*texture_copy_box)(lvmtl_res *, unsigned, unsigned, unsigned, unsigned, lvmtl_res *, unsigned, unsigned, unsigned,
 	    unsigned, unsigned, unsigned);
 	void *(*velems_create)(void *, const struct lvmtl_attr *, unsigned);
+	void *(*air_nir)(const void *, size_t, const struct lvmtl_spec *, unsigned, struct lvmtl_air_info *, size_t *);
+	void *(*shader_create_fs)(const void *, size_t, const uint32_t *, const uint32_t *);
 };
 
 /* NULL: CPU-only (no libOSMesa entry points, no GPU in this process, or boot-arg lv_metal_gpu=0) */
@@ -55,8 +57,30 @@ NSData *lv_function_specs(id<MTLFunction> f);
 void lv_metal_hooks(void);
 /* the constants of functions specialized by the compiler service (see LVMetalGPU.m) */
 void lv_spec_hooks(void);
-/* a metallib handed to the device: the AIR reflection of its visible ([[stitchable]]) functions is kept (any thread) */
-void lv_library_note(const void *bytes, size_t size);
+/* a metallib handed to the device: the AIR reflection of its visible ([[stitchable]]) functions is kept, and where its
+ * functions' bitcode is (LVMetalAIR.m; owner keeps the bytes) (any thread) */
+void lv_library_note(const void *bytes, size_t size, id owner);
+/* checksum of the kept shader files; the Mesa build they are for */
+uint64_t lv_sum64(const void *p, size_t n);
+uint64_t lv_mesa_id(void);
+
+/* a function translated on the phone from its AIR (LVMetalAIR.m): what the shader cache has not got */
+@interface LVAirShader : NSObject {
+@public
+	struct lvmtl_air_info _info;
+	NSData *_nir;
+	uint64_t _key;
+	void *_emb[32];                  /* its own samplers (lv_air_cso makes them; kept for ever) */
+}
+@end
+void lv_air_note(const void *bytes, size_t size, id owner);
+/* `made` is `base` specialized: its bitcode is base's */
+void lv_air_base(id made, id base);
+/* specs: lv_function_specs's, a kernel's threadgroup size and memory lengths before them. nil: no bitcode of it, or
+ * not translated (the reason is logged once) */
+LVAirShader *lv_air_shader(id<MTLFunction> f, NSData *specs);
+/* the gallium shader; a fragment function's is made for the vertex function it is drawn with (kept for ever) */
+void *lv_air_cso(LVAirShader *s, LVAirShader *vs);
 /* -arguments / -returnType of visible functions from that reflection (Metal asks the compiler service, we have none) */
 void lv_stitch_hooks(void);
 /* uncaught ObjC exceptions: reason and the whole stack to stderr (allowed processes only) */

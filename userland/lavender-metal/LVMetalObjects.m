@@ -1242,7 +1242,32 @@ lv_integer(MTLPixelFormat f)
 			NSData *mp = nil;
 			_shader[st] = lv_shader_map(_rec[st], _fspecs[st], &mp);
 			_map[st] = mp;
-			for (unsigned e = 0; e < _rec[st]->nemb && e < 32; e++) {
+		}
+		/* functions the cache has not got: both stages are translated here (they are joined by their varyings' names,
+		 * which a function of the cache does not have) */
+		static int air = -1;
+		if (air < 0) {
+			air = lv_bootarg("lv_metal_air", 1);
+		}
+		if (d.vertexFunction != nil && d.fragmentFunction != nil && (_shader[0] == NULL || _shader[1] == NULL || air == 2)) {
+			LVAirShader *v = lv_air_shader(d.vertexFunction, lv_function_specs(d.vertexFunction));
+			LVAirShader *f = v != nil ? lv_air_shader(d.fragmentFunction, lv_function_specs(d.fragmentFunction)) : nil;
+			void *vs = f != nil && v->_info.rec.stage == 0 && f->_info.rec.stage == 1 ? lv_air_cso(v, nil) : NULL;
+			void *fs = vs != NULL ? lv_air_cso(f, v) : NULL;
+			if (fs != NULL) {
+				_air[0] = v;
+				_air[1] = f;
+				_shader[0] = vs;
+				_shader[1] = fs;
+				for (int st = 0; st < 2; st++) {
+					_rec[st] = &_air[st]->_info.rec;
+					_map[st] = _fspecs[st] = nil;
+					memcpy(_emb[st], _air[st]->_emb, sizeof(_emb[st]));
+				}
+			}
+		}
+		for (int st = 0; st < 2; st++) {
+			for (unsigned e = 0; _rec[st] != NULL && _air[st] == nil && e < _rec[st]->nemb && e < 32; e++) {
 				struct lvmtl_sampler_desc sd = { .s = _rec[st]->emb[e].s, .t = _rec[st]->emb[e].t, .r = _rec[st]->emb[e].r,
 					.mag = _rec[st]->emb[e].mag, .min = _rec[st]->emb[e].min, .mip = _rec[st]->emb[e].mip,
 					.normalized = _rec[st]->emb[e].norm, .compare = _rec[st]->emb[e].compare,
@@ -1312,7 +1337,7 @@ lv_integer(MTLPixelFormat f)
 		return;
 	}
 	for (int st = 0; st < 2; st++) {
-		for (int e = 0; e < 32; e++) {
+		for (int e = 0; e < 32 && _air[st] == nil; e++) {
 			if (_emb[st][e] != NULL) {
 				g->state_destroy(_emb[st][e], 0);
 			}
@@ -1563,6 +1588,9 @@ lv_prof_add(NSString *name, void *shader, double seconds)
 			id b = m < 31 ? _buf[st][m] : nil;
 			lvmtl_res *r = [b respondsToSelector:@selector(lv_gpuRes)] ? [b lv_gpuRes] : NULL;
 			if (r == NULL) {
+				if (_pipe->_air[st] != nil && (_pipe->_air[st]->_info.nullcmp & (1u << i))) {
+					sg->ptr[i] = LVMTL_NULL_PTR;
+				}
 				continue;
 			}
 			unsigned j = 0;
@@ -1881,9 +1909,42 @@ lv_prof_add(NSString *name, void *shader, double seconds)
 				_emb[e] = g->sampler_create(&sd);
 			}
 		}
+		if (_rec == NULL || lv_bootarg("lv_metal_air", 1) == 2) {
+			_fn = f;
+			_airByBlock = [NSMutableDictionary dictionary];
+		}
 		fprintf(stderr, "LVMetal: compute pipeline %s: %s\n", _name.UTF8String, _rec != NULL ? "cached" : "not in the cache");
 	}
 	return self;
+}
+- (LVAirShader *)lv_airForBlock:(MTLSize)b memory:(const uint32_t *)lengths
+{
+	if (_fn == nil) {
+		return nil;
+	}
+	struct lvmtl_spec one[11];
+	memset(one, 0, sizeof(one));
+	const NSUInteger dims[3] = { MAX(b.width, 1u), MAX(b.height, 1u), MAX(b.depth, 1u) };
+	for (uint32_t i = 0; i < 11; i++) {
+		one[i].id = i < 3 ? i : LVMTL_SPEC_TGMEM + i - 3;
+		one[i].bits = i < 3 ? dims[i] : MAX(lengths[i - 3], 16u);
+	}
+	NSMutableData *sp = [NSMutableData dataWithBytes:one length:sizeof(one)];
+	@synchronized (self) {
+		id s = _airByBlock[sp];
+		if (s == nil) {
+			NSData *key = [sp copy];
+			if (_specs != nil) {
+				[sp appendData:_specs];
+			}
+			s = lv_air_shader(_fn, sp);
+			if (s != nil && lv_air_cso(s, nil) == NULL) {
+				s = nil;
+			}
+			_airByBlock[key] = s ?: [NSNull null];
+		}
+		return [s isKindOfClass:[LVAirShader class]] ? s : nil;
+	}
 }
 - (void *)lv_shaderForBlock:(MTLSize)b
 {
@@ -2069,7 +2130,12 @@ lv_tt_texture(LVComputePipeline *p, id<MTLTexture> t, NSUInteger i)
 	(void)a; (void)b;
 	[self setSamplerState:st atIndex:i];
 }
-- (void)setThreadgroupMemoryLength:(NSUInteger)l atIndex:(NSUInteger)i { (void)l; (void)i; }
+- (void)setThreadgroupMemoryLength:(NSUInteger)l atIndex:(NSUInteger)i
+{
+	if (i < 8) {
+		_tgmem[i] = (uint32_t)l;
+	}
+}
 - (void)pushDebugGroup:(NSString *)s { (void)s; }
 - (void)popDebugGroup { }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)s { (void)s; }
@@ -2079,27 +2145,28 @@ lv_tt_texture(LVComputePipeline *p, id<MTLTexture> t, NSUInteger i)
 - (void)lv_record:(MTLSize)groups block:(MTLSize)block
 {
 	self.dispatches++;
-	if (_pipe != nil && _pipe->_rec == NULL && !_pipe->_toldNoKernel) {
+	LVAirShader *air = _pipe != nil && lv_gpu() != NULL ? [_pipe lv_airForBlock:block memory:_tgmem] : nil;
+	if (_pipe != nil && _pipe->_rec == NULL && air == nil && !_pipe->_toldNoKernel) {
 		_pipe->_toldNoKernel = YES;
 		fprintf(stderr, "LVMetal: dispatch of kernel %s: not run, it is not in the cache\n", _pipe->_name.UTF8String);
 	}
-	if (_pipe == nil || _pipe->_rec == NULL || lv_gpu() == NULL) {
+	if (_pipe == nil || (_pipe->_rec == NULL && air == nil) || lv_gpu() == NULL) {
 		return;
 	}
-	if ([_pipe->_name isEqualToString:@"kernelNccMatch"]) {
+	if (air == nil && [_pipe->_name isEqualToString:@"kernelNccMatch"]) {
 		/* (ours, kernels/kernelNccMatch.comp: only the first row of a group works; 16 x 7 threads, a wave and three
 		 * quarters, stopped the GPU now and then) */
 		groups.height = block.height = 1;
 	}
-	if ([_pipe->_name isEqualToString:@"ksepGP7x7_4cf_0_1_half_half4"] && block.width > 32 && block.width % 32 == 0) {
+	if (air == nil && [_pipe->_name isEqualToString:@"ksepGP7x7_4cf_0_1_half_half4"] && block.width > 32 && block.width % 32 == 0) {
 		/* (ours too: no memory or barrier of the group, so a wave at a time; in groups of 128 it stopped the GPU) */
 		groups.width *= block.width / 32;
 		block.width = 32;
 	}
-	const struct lvmc_rec *rec = _pipe->_rec;
+	const struct lvmc_rec *rec = air != nil ? &air->_info.rec : _pipe->_rec;
 	struct lvmtl_dispatch d;
 	memset(&d, 0, sizeof(d));
-	d.cs.shader = [_pipe lv_shaderForBlock:block];
+	d.cs.shader = air != nil ? lv_air_cso(air, nil) : [_pipe lv_shaderForBlock:block];
 	if (d.cs.shader == NULL) {
 		return;
 	}
@@ -2110,6 +2177,9 @@ lv_tt_texture(LVComputePipeline *p, id<MTLTexture> t, NSUInteger i)
 		id b = m < 31 ? _buf[m] : nil;
 		lvmtl_res *r = [b respondsToSelector:@selector(lv_gpuRes)] ? [b lv_gpuRes] : NULL;
 		if (r == NULL) {
+			if (air != nil && (air->_info.nullcmp & (1u << i))) {
+				d.cs.ptr[i] = LVMTL_NULL_PTR;
+			}
 			continue;
 		}
 		unsigned j = 0;
@@ -2126,7 +2196,7 @@ lv_tt_texture(LVComputePipeline *p, id<MTLTexture> t, NSUInteger i)
 		}
 		d.cs.ptr[i] = ((uint64_t)j << 32) | (uint32_t)_off[m];
 	}
-	NSData *mapData = [_pipe lv_mapForBlock:block];
+	NSData *mapData = air != nil ? nil : [_pipe lv_mapForBlock:block];
 	const uint8_t *map = mapData.length >= LVMTL_SLOTMAP_SIZE ? mapData.bytes : NULL;
 	for (unsigned i = 0; i < rec->ntex && i < 64; i++) {
 		int mi = lv_tex_index(rec, i, _pipe->_specs);
@@ -2175,7 +2245,7 @@ lv_tt_texture(LVComputePipeline *p, id<MTLTexture> t, NSUInteger i)
 		}
 		void *cso = NULL;
 		if (m < 0) {
-			cso = _pipe->_emb[rec->samp[i].emb & 31];
+			cso = air != nil ? air->_emb[rec->samp[i].emb & 31] : _pipe->_emb[rec->samp[i].emb & 31];
 		} else if (m < 16 && [_samp[m] isKindOfClass:[LVSampler class]]) {
 			cso = ((LVSampler *)_samp[m])->_cso;
 			[_keep addObject:_samp[m]];
@@ -2215,7 +2285,7 @@ lv_tt_texture(LVComputePipeline *p, id<MTLTexture> t, NSUInteger i)
 	d.block[0] = (unsigned)block.width;
 	d.block[1] = (unsigned)block.height;
 	d.block[2] = (unsigned)block.depth;
-	d.pyr7 = [_pipe->_name isEqualToString:@"ksepGP7x7_4cf_0_1_half_half4"];
+	d.pyr7 = air == nil && [_pipe->_name isEqualToString:@"ksepGP7x7_4cf_0_1_half_half4"];
 	[_keep addObject:_pipe];
 	[_records addObject:[NSData dataWithBytes:&d length:sizeof(d)]];
 	if (lv_prof() != 0) {

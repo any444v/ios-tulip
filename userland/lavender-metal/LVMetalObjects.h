@@ -99,6 +99,7 @@ NSUInteger lv_bpp(MTLPixelFormat f);
 	void *_velems;
 	uint8_t _vbidx[LVMTL_MAX_VB];
 	unsigned _nvb;
+	LVAirShader *_air[2];            /* both functions translated here (LVMetalAIR.m), or none: then _rec is theirs */
 	BOOL _toldNoShaders;             /* (one line when something draws with it and its functions are not cached) */
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(MTLRenderPipelineDescriptor *)d;
@@ -142,11 +143,15 @@ NSUInteger lv_bpp(MTLPixelFormat f);
 	void *_emb[32];
 	NSString *_name;
 	NSData *_specs;
+	id<MTLFunction> _fn;             /* not in the cache: translated here for each threadgroup size */
+	NSMutableDictionary *_airByBlock;
 	BOOL _toldNoKernel, _toldUnbound;
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)device function:(id<MTLFunction>)f;
 - (void *)lv_shaderForBlock:(MTLSize)b;
 - (NSData *)lv_mapForBlock:(MTLSize)b;   /* the slot map of that shader (nil: identity) */
+/* the same made here, for these lengths of the threadgroup's memory */
+- (LVAirShader *)lv_airForBlock:(MTLSize)b memory:(const uint32_t *)lengths;
 @end
 
 /* (MPS binds the second half of its arrays of textures from index 48 on) */
@@ -159,6 +164,7 @@ NSUInteger lv_bpp(MTLPixelFormat f);
 	id _buf[31];
 	NSUInteger _off[31];
 	id _tex[LV_KERNEL_TEXTURES], _samp[16];
+	uint32_t _tgmem[8];
 	LVComputePipeline *_pipe;
 }
 @property (nonatomic) NSUInteger dispatches;

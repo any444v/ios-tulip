@@ -231,7 +231,7 @@ lv_gpu(void)
 		SYM(init); SYM(shader_create); SYM(shader_spirv); SYM(sampler_create); SYM(blend_create); SYM(depth_create);
 		SYM(state_destroy); SYM(buffer_create); SYM(texture_create); SYM(texture_iosurface); SYM(texture_iosurface_plane); SYM(texture_buffer); SYM(texture_upload);
 		SYM(res_destroy); SYM(pass_begin); SYM(draw); SYM(pass_end); SYM(flush); SYM(dispatch); SYM(texture_download); SYM(texture_view); SYM(texture_copy); SYM(texture_copy_box); SYM(shader_spirv2); SYM(spirv_nir);
-		SYM(velems_create); SYM(flush_fence); SYM(wait);
+		SYM(velems_create); SYM(flush_fence); SYM(wait); SYM(air_nir); SYM(shader_create_fs);
 #undef SYM
 		if (api.init == NULL || api.flush == NULL || api.draw == NULL || api.shader_spirv == NULL) {
 			fprintf(stderr, "LVMetal: libOSMesa has no lvmtl entry points\n");
@@ -414,7 +414,7 @@ lv_tex_index(const struct lvmc_rec *rec, unsigned i, NSData *specs)
 }
 
 /* FNV-1a over 64-bit words (the rest byte by byte): the kept shader files' checksum */
-static uint64_t
+uint64_t
 lv_sum64(const void *p, size_t n)
 {
 	const uint8_t *b = p;
@@ -429,6 +429,37 @@ lv_sum64(const void *p, size_t n)
 		h = (h ^ *b) * 1099511628211ull;
 	}
 	return h;
+}
+
+/*
+ * The kept NIR is Mesa's serialization of this very build: a file from an older libOSMesa read by a newer one
+ * aborted mediaserverd in nir_deserialize at boot (runs nr1216c-af1216a). Its name carries libOSMesa's LC_UUID.
+ */
+uint64_t
+lv_mesa_id(void)
+{
+	static uint64_t mesa_id;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		Dl_info di;
+		mesa_id = 1;
+		if (api.shader_create != NULL && dladdr((const void *)api.shader_create, &di) != 0 && di.dli_fbase != NULL) {
+			const struct mach_header_64 *mh = (const struct mach_header_64 *)di.dli_fbase;
+			const uint8_t *lc = (const uint8_t *)(mh + 1);
+			for (uint32_t c = 0; c < mh->ncmds; c++) {
+				const struct load_command *l = (const struct load_command *)lc;
+				if (l->cmd == LC_UUID) {
+					const uint8_t *u = ((const struct uuid_command *)l)->uuid;
+					for (int k = 0; k < 16; k++) {
+						mesa_id = (mesa_id ^ u[k]) * 1099511628211ull;
+					}
+					break;
+				}
+				lc += l->cmdsize;
+			}
+		}
+	});
+	return mesa_id;
 }
 
 void *
@@ -472,30 +503,7 @@ lv_shader_map(const struct lvmc_rec *rec, NSData *specs, NSData **mapOut)
 	 * only the next start can use it - from the file, at once (runs vtg-vti).
 	 */
 	NSString *file = nil;
-	/*
-	 * The kept NIR is Mesa's serialization of this very build: a file from an older libOSMesa read by a newer one
-	 * aborted mediaserverd in nir_deserialize at boot (runs nr1216c-af1216a). Its name carries libOSMesa's LC_UUID.
-	 */
-	static uint64_t mesa_id;
-	if (mesa_id == 0) {
-		Dl_info di;
-		mesa_id = 1;
-		if (api.shader_create != NULL && dladdr((const void *)api.shader_create, &di) != 0 && di.dli_fbase != NULL) {
-			const struct mach_header_64 *mh = (const struct mach_header_64 *)di.dli_fbase;
-			const uint8_t *lc = (const uint8_t *)(mh + 1);
-			for (uint32_t c = 0; c < mh->ncmds; c++) {
-				const struct load_command *l = (const struct load_command *)lc;
-				if (l->cmd == LC_UUID) {
-					const uint8_t *u = ((const struct uuid_command *)l)->uuid;
-					for (int k = 0; k < 16; k++) {
-						mesa_id = (mesa_id ^ u[k]) * 1099511628211ull;
-					}
-					break;
-				}
-				lc += l->cmdsize;
-			}
-		}
-	}
+	const uint64_t mesa_id = lv_mesa_id();
 	if (v == nil && nspecs != 0 && rec->lib < nlibs && lib_size[rec->lib] > (1u << 20) && api.spirv_nir != NULL) {
 		uint64_t h = 1469598103934665603ull ^ 3;     /* (3: since the file ends with its checksum) */
 		h = (h ^ mesa_id) * 1099511628211ull;        /* (the Mesa build that wrote it) */
@@ -844,6 +852,7 @@ lv_spec_hooks(void)
 			if (sp != nil) {
 				objc_setAssociatedObject(r, &kSpecs, sp, OBJC_ASSOCIATION_RETAIN);
 			}
+			lv_air_base(r, me);
 			return r;
 		}));
 	}
@@ -856,6 +865,7 @@ lv_spec_hooks(void)
 				if (fn != nil && sp != nil) {
 					objc_setAssociatedObject(fn, &kSpecs, sp, OBJC_ASSOCIATION_RETAIN);
 				}
+				lv_air_base(fn, me);
 				if (h != nil) {
 					h(fn, e);
 				}
@@ -1082,9 +1092,10 @@ lv_air_payload(const uint8_t *e, size_t avail)
 }
 
 void
-lv_library_note(const void *bytes, size_t size)
+lv_library_note(const void *bytes, size_t size, id owner)
 {
 	const uint8_t *d = bytes;
+	lv_air_note(bytes, size, owner);
 	if (d == NULL || size < 0x58 || memcmp(d, "MTLB", 4) != 0 || !lv_bootarg("lv_metal_stitchrefl", 1)) {
 		return;
 	}

@@ -1130,7 +1130,7 @@ lv_mtl_new_library(id self, SEL cmd, id arg, NSError **error)
 	/* (the map holds p: kept to the end of the scope) */
 	__attribute__((objc_precise_lifetime)) dispatch_data_t map = data != nil ? dispatch_data_create_map(data, &p, &n) : nil;
 	if (map != nil) {
-		lv_library_note(p, n);
+		lv_library_note(p, n, map);
 	}
 	return lv_mtl_new_library(self, _cmd, data, error);
 }
@@ -1138,15 +1138,28 @@ lv_mtl_new_library(id self, SEL cmd, id arg, NSError **error)
 - (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)error
 {
 	NSData *d = url != nil ? [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:NULL] : nil;
-	lv_library_note(d.bytes, d.length);
+	lv_library_note(d.bytes, d.length, d);
 	return lv_mtl_new_library(self, _cmd, url, error);
 }
 
 - (id<MTLLibrary>)newLibraryWithFile:(NSString *)path error:(NSError **)error
 {
 	NSData *d = path != nil ? [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:NULL] : nil;
-	lv_library_note(d.bytes, d.length);
+	lv_library_note(d.bytes, d.length, d);
 	return lv_mtl_new_library(self, _cmd, path, error);
+}
+
+- (id<MTLLibrary>)newDefaultLibraryWithBundle:(NSBundle *)bundle error:(NSError **)error
+{
+	NSString *path = [bundle pathForResource:@"default" ofType:@"metallib"];
+	NSData *d = path != nil ? [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:NULL] : nil;
+	lv_library_note(d.bytes, d.length, d);
+	return lv_mtl_new_library(self, _cmd, bundle, error);
+}
+
+- (id<MTLLibrary>)newDefaultLibrary
+{
+	return [self newDefaultLibraryWithBundle:[NSBundle mainBundle] error:NULL];
 }
 
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)error
