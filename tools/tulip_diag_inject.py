@@ -105,7 +105,8 @@ assert "libchromatix_tulip_s5k2l7_ofilm_global_i_default_preview_3a.so" in Path(
 assert "lv_vfe_tint" in cam, "1542 vfetint missing!"
 assert "tulip_fs_blocks" in Path("bsd/dev/sweet_ufs.c").read_text(), "2007 HFS missing!"
 assert "tulip_s5k2l7" in cam, "2004 tulip camera missing!"
-assert "libactuator_tulip_s5k2l7_ofilm_i_ak7374.so" in cam and "s_isp_platform = 0xc0" in isp, "2005 tulip AF/Bayer missing!"
+assert "libactuator_tulip_s5k2l7_ofilm_i_ak7374.so" in cam and "s_isp_platform = 0x" in isp, "2005 tulip AF/Bayer missing!"
+assert "s_isp_platform = 0xa0" in isp, "2031 camera motion data missing!"
 print("[+] PATCH CHECK OK: 1512-1543 + 2004-2007")
 
 # 6. Dual-boot patches (build.sh skips a patch that does not apply; a kernel without 2010 cannot find its root)

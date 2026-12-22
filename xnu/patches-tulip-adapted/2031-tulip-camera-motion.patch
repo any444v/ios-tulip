@@ -1,0 +1,21 @@
+tulip 2031: the camera gives iOS motion data; Time-lapse works
+
+H10ISP picks its device table by the "sensor-type" property. 2005 had set it back to 0xc0, an entry without
+motion data, because mediaserverd hung with lavender's 0xa0 while tulip had no sensors yet. Without motion data
+the source has no ISPMotionData attribute, and CMCapture throws while it builds Time-lapse's still pipeline
+(BWMotionAttachmentsNode refuses motion source 0): mediaserverd crashed every 5 s and the preview stayed black.
+The sensors work now, so 0xa0 is the default again: the gyroscope's samples reach the frame metadata.
+lv_isp_platform=0xc0 is the old state.
+
+diff --git a/iokit/Kernel/arm/LavenderIsp.cpp b/iokit/Kernel/arm/LavenderIsp.cpp
+--- a/iokit/Kernel/arm/LavenderIsp.cpp
++++ b/iokit/Kernel/arm/LavenderIsp.cpp
+@@ -30,7 +30,7 @@
+ 	return (unsigned)(ns / 1000000);
+ }
+ 
+-static uint32_t s_isp_platform = 0xc0;	/* tulip: H10ISP platform */
++static uint32_t s_isp_platform = 0xa0;	/* tulip 2031: the H10ISP platform with motion data (0xc0: without) */
+ 
+ class AppleH10CamIn : public IOService {
+ 	OSDeclareDefaultStructors(AppleH10CamIn);

@@ -1,7 +1,8 @@
 # Tulip Camera Bring-up (S5K2L7 + S5K3T1)
 
 ## Fixes
-1. boot-arg lv_isp_platform=0xc0 (1442 switched default to 0xa0, blocking mediaserverd sel 58).
+1. lv_isp_platform: 0xc0 at first (1442 switched the default to 0xa0, blocking mediaserverd sel 58 while there were
+   no sensors); 0xa0 again since 2031, now that the sensors work: Time-lapse needs the motion data.
 2. Commented out adapt_lavender_for_tulip.py in .github/workflows/xnu-tulip-mixed.yml (was wiping 1455..1476 and 2004-tulip-camera.patch).
 3. Updated init table offset in 2004-tulip-camera.patch from 0x9f58 (init[0] sw-reset) to 0xfd28 (init[1]: 94 entries S5K2L7, 581 entries S5K3T1).
 
