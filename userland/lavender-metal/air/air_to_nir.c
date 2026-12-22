@@ -6942,6 +6942,25 @@ undef_operand(const struct air_value *v)
    return k == AIR_CONST_UNDEF || k == AIR_CONST_POISON;
 }
 
+/* (lavender) Can the path into this phi's block over operand k's edge be taken? Asked while the blocks are walked, in reverse
+ * post order: a block that was not come to yet (EDGE_LATER) is the end of a loop, and its edge counts. It used to be passed
+ * over as dead -- `live` is set by the branches before a block -- so in a loop of more than one block a pointer stepped
+ * round it stayed where it began: every round of cnnConvArray read the same weights, and nothing was said. */
+#define EDGE_ANY    (-1)        /* taken_succ: the block goes to every one of its successors */
+#define EDGE_LATER  (-2)        /* not translated yet */
+#define EDGE_DEAD   (-3)        /* never entered */
+static bool
+edge_in(const struct air_inst *phi, unsigned k, const bool *live, const int *taken_succ)
+{
+   if (!phi->targets[k])
+      return false;
+   const unsigned from = phi->targets[k]->index;
+   const int taken = taken_succ[from];
+   if (taken == EDGE_LATER)
+      return true;
+   return live[from] && taken != EDGE_DEAD && (taken == EDGE_ANY || taken == (int)phi->parent->index);
+}
+
 /* A phi between pointers to DIFFERENT resources (TexCube_FaceColor: one of six
  * constant buffers by the cube face a switch picked): which of them, and at
  * what offset, are two registers each edge stores, and the phi is the choice
@@ -6967,21 +6986,18 @@ same_place(const struct air_ptr *a, const struct air_ptr *b)
 
 static bool
 resolve_pointer_phi_places(struct air_ctx *c, const struct air_inst *in, const bool *live,
-                           const int *taken_succ, unsigned my_block)
+                           const int *taken_succ)
 {
    struct ptr_phi *pp = rzalloc(c->mem_ctx, struct ptr_phi);
    for (unsigned k = 0; k < in->num_operands; k++) {
-      if (!in->targets[k] || !live[in->targets[k]->index])
-         continue;
-      int taken = taken_succ[in->targets[k]->index];
-      if (taken >= 0 && taken != (int)my_block)
-         continue;
-      if (undef_operand(in->operands[k]))
+      if (!edge_in(in, k, live, taken_succ) || undef_operand(in->operands[k]))
          continue;
       struct hash_entry *e = _mesa_hash_table_search(c->values, in->operands[k]);
+      if (!e && in->targets[k] && taken_succ[in->targets[k]->index] == EDGE_LATER)
+         continue;   /* over a loop edge: it must name one of the others (store_pointer_phi_places) */
       if (!e)
          return air_error(c, "instruction: a phi between pointers that name different "
-                             "places, one of them over a loop edge");
+                             "places, one of them not known yet");
       const struct air_val *v = e->data;
       if (!v || v->kind != AIR_VAL_PTR)
          return air_error(c, "instruction: a phi between places one of which is not a pointer");
@@ -7040,11 +7056,19 @@ store_pointer_phi_places(struct air_ctx *c, const struct ptr_phi *pp, const stru
                        "none of them");
 }
 
+/* memory, whose place is a number */
+static bool
+pointer_has_offset(const struct air_ptr *p)
+{
+   return !p->is_image && (p->class == AIR_PTR_UBO || p->class == AIR_PTR_SSBO || p->class == AIR_PTR_SHARED ||
+                           p->class == AIR_PTR_SCRATCH || p->class == AIR_PTR_CONSTANT_DATA);
+}
+
 /* (lavender) Is this pointer null on every path that exists? Through the phis it comes from (over live edges only), what is
  * added to it and casts. MPS' cnnConvArray keeps four weight pointers going round its loops, one for each way the weights
  * may be stored, null but for the one its constants pick: at the loop's head such a phi has null and itself. */
 static bool
-null_everywhere(const struct air_value *v, const bool *live, const int *taken_succ, struct set *seen)
+null_everywhere(struct air_ctx *c, const struct air_value *v, const bool *live, const int *taken_succ, struct set *seen)
 {
    if (!v)
       return false;
@@ -7052,44 +7076,81 @@ null_everywhere(const struct air_value *v, const bool *live, const int *taken_su
       return undef_operand(v) || ((const struct air_constant *)v)->ckind == AIR_CONST_NULL;
    if (v->kind != AIR_VALUE_INSTRUCTION)
       return false;
+   struct hash_entry *e = _mesa_hash_table_search(c->values, v);
+   if (e) {
+      const struct air_val *known = e->data;
+      return known && known->kind == AIR_VAL_PTR && known->ptr.class == AIR_PTR_NONE;
+   }
    const struct air_inst *in = (const struct air_inst *)v;
    if (_mesa_set_search(seen, in))
       return true;
    if (in->op == AIR_OP_GEP || (in->op == AIR_OP_CAST && in->sub == AIR_CAST_BITCAST))
-      return null_everywhere(in->operands[0], live, taken_succ, seen);
+      return null_everywhere(c, in->operands[0], live, taken_succ, seen);
+   if (in->op == AIR_OP_SELECT)
+      return null_everywhere(c, in->operands[1], live, taken_succ, seen) &&
+             null_everywhere(c, in->operands[2], live, taken_succ, seen);
    if (in->op != AIR_OP_PHI)
       return false;
    _mesa_set_add(seen, in);
-   for (unsigned k = 0; k < in->num_operands; k++) {
-      if (!in->targets[k] || !live[in->targets[k]->index])
-         continue;
-      const int taken = taken_succ[in->targets[k]->index];
-      if (taken >= 0 && taken != (int)in->parent->index)
-         continue;
-      if (!null_everywhere(in->operands[k], live, taken_succ, seen))
+   for (unsigned k = 0; k < in->num_operands; k++)
+      if (edge_in(in, k, live, taken_succ) && !null_everywhere(c, in->operands[k], live, taken_succ, seen))
          return false;
-   }
    return true;
+}
+
+/* (lavender) Does an operand over a loop edge, not translated yet, name `first` again whatever the way round the loop?
+ * Then the phi is no choice. Through phis and casts; *null: a null was among what it may be. */
+static bool
+same_round(struct air_ctx *c, const struct air_value *v, const struct air_ptr *first, const bool *live, const int *taken_succ,
+           struct set *seen, bool *null)
+{
+   if (!v)
+      return false;
+   if (undef_operand(v))
+      return true;
+   if (v->kind == AIR_VALUE_CONSTANT && ((const struct air_constant *)v)->ckind == AIR_CONST_NULL) {
+      *null = true;
+      return false;
+   }
+   if (_mesa_set_search(seen, v))
+      return true;
+   struct hash_entry *e = _mesa_hash_table_search(c->values, v);
+   if (e) {
+      const struct air_val *known = e->data;
+      return known && known->kind == AIR_VAL_PTR && same_ptr(&known->ptr, first);
+   }
+   if (v->kind != AIR_VALUE_INSTRUCTION)
+      return false;
+   const struct air_inst *in = (const struct air_inst *)v;
+   if (in->op == AIR_OP_CAST && in->sub == AIR_CAST_BITCAST)
+      return same_round(c, in->operands[0], first, live, taken_succ, seen, null);
+   if (in->op != AIR_OP_PHI)
+      return false;
+   _mesa_set_add(seen, in);
+   bool same = true;
+   for (unsigned k = 0; k < in->num_operands; k++)
+      if (edge_in(in, k, live, taken_succ))
+         same &= same_round(c, in->operands[k], first, live, taken_succ, seen, null);
+   return same;
 }
 
 static bool
 resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *live,
-                    const int *taken_succ, unsigned my_block)
+                    const int *taken_succ)
 {
    struct air_val *first = NULL;
    bool carried = false;   /* an operand over a loop edge, or offsets same_ptr cannot equate */
    bool nullable = false;  /* an operand that is `null` */
    struct set *seen = _mesa_pointer_set_create(NULL);
-   const bool null = null_everywhere(&in->base, live, taken_succ, seen);
+   const bool null = null_everywhere(c, &in->base, live, taken_succ, seen);
    _mesa_set_destroy(seen, NULL);
    if (null) {
       struct air_ptr np = { .class = AIR_PTR_NONE, .pointee = in->base.type->elem };
       air_set(c, &in->base, air_val_ptr(c, np));
       return true;
    }
+   bool later = false;     /* (lavender) an operand over a loop edge that is not known yet */
    for (unsigned k = 0; k < in->num_operands; k++) {
-      if (!in->targets[k] || !live[in->targets[k]->index])
-         continue;
       /* AND THE EDGE, not just the block. A block whose branch folded still
        * EXECUTES -- it is live -- but one of its two edges does not exist, and
        * a phi on the far side of the one that does not must not count the
@@ -7100,8 +7161,7 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *li
        * refusal then said "a phi between pointers that name different places"
        * about a shader that names one.
        */
-      int taken = taken_succ[in->targets[k]->index];
-      if (taken >= 0 && taken != (int)my_block)
+      if (!edge_in(in, k, live, taken_succ))
          continue;
       if (undef_operand(in->operands[k]))
          continue;
@@ -7118,7 +7178,7 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *li
       }
       struct hash_entry *e = _mesa_hash_table_search(c->values, in->operands[k]);
       if (!e && !nk) {
-         carried = true;   /* over a loop edge: stored, and checked, when the edge is */
+         later = true;   /* over a loop edge: stored, and checked, when the edge is */
          continue;
       }
       /* (lavender: a constant -- one of the module's samplers, MetalFilter's colorCubeFragment2D -- is no value until it is
@@ -7133,19 +7193,35 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *li
          first = v;
       else if (first->ptr.class != v->ptr.class || first->ptr.binding != v->ptr.binding ||
                first->ptr.is_image != v->ptr.is_image)
-         return resolve_pointer_phi_places(c, in, live, taken_succ, my_block);
+         return resolve_pointer_phi_places(c, in, live, taken_succ);
       else if (!same_ptr(&first->ptr, &v->ptr))
          carried = true;
    }
-   if (!first && carried)
+   if (!first && later)
       return air_error(c, "instruction: a phi of pointers whose operand comes in over "
                           "a loop edge, so which resource it is depends on the "
                           "iteration");   /* every live operand over a back edge: nothing to name the resource by */
    if (!first)
       return air_error(c, "instruction: a phi of pointers with no reachable operand%s",
                        nullable ? " but null" : "");
+   if (later) {
+      /* (each operand on its own: every one of them has to be `first`) */
+      struct set *round = _mesa_pointer_set_create(NULL);
+      _mesa_set_add(round, in);
+      for (unsigned k = 0; k < in->num_operands; k++)
+         if (edge_in(in, k, live, taken_succ) && !_mesa_hash_table_search(c->values, in->operands[k]) &&
+             !same_round(c, in->operands[k], &first->ptr, live, taken_succ, round, &nullable))
+            carried = true;
+      _mesa_set_destroy(round, NULL);
+   }
    if (nullable)
       carried = true;
+   if (carried && later && !pointer_has_offset(&first->ptr)) {
+      /* a texture or a sampler has no offset a register can carry. The loop edge may yet turn out never to be taken: the
+       * phi is `first`, and refused at the end if another one comes over a live edge (translate_body) */
+      air_set(c, &in->base, first);
+      return true;
+   }
    if (!carried) {
       air_set(c, &in->base, first);
       return true;
@@ -7154,11 +7230,9 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *li
     * slot is a handle, and an argument buffer's offset is resolved to a member
     * while translating, which a value known only at run time cannot be
     */
-   const enum air_ptr_class cl = first->ptr.class;
-   if (first->ptr.is_image || (cl != AIR_PTR_UBO && cl != AIR_PTR_SSBO && cl != AIR_PTR_SHARED &&
-                               cl != AIR_PTR_SCRATCH && cl != AIR_PTR_CONSTANT_DATA))
+   if (!pointer_has_offset(&first->ptr))
       return air_error(c, "instruction: a phi of a pointer that is not into memory (class %u) "
-                          "and changes round a loop or is computed twice", (unsigned)cl);
+                          "and changes round a loop or is computed twice", (unsigned)first->ptr.class);
    nir_builder entry = nir_builder_at(nir_before_impl(c->b.impl));
    nir_def *reg = nir_decl_reg(&entry, 1, 32, 0);
    _mesa_hash_table_insert(c->phi_regs, in, reg);
@@ -7344,12 +7418,16 @@ translate_body(struct air_ctx *c)
     */
    int *taken_succ = rzalloc_array(c->mem_ctx, int, MAX2(f->num_blocks, 1));
    for (unsigned i = 0; i < f->num_blocks; i++)
-      taken_succ[i] = -1;
+      taken_succ[i] = EDGE_DEAD;
+   for (unsigned oi = 0; oi < num_order; oi++)
+      taken_succ[order[oi]] = EDGE_LATER;
 
    for (unsigned oi = 0; oi < num_order; oi++) {
       unsigned bi = order[oi];
-      if (!live[bi])
+      if (!live[bi]) {
+         taken_succ[bi] = EDGE_DEAD;
          continue;
+      }
       const struct air_block *blk = &f->blocks[bi];
       nir_block *nb = nir_block_of(c, blk);
       c->b.cursor = nir_after_block(nb);
@@ -7360,7 +7438,7 @@ translate_body(struct air_ctx *c)
          if (in->op != AIR_OP_PHI)
             continue;
          if (in->base.type->kind == AIR_TYPE_POINTER) {
-            if (!resolve_pointer_phi(c, in, live, taken_succ, bi))
+            if (!resolve_pointer_phi(c, in, live, taken_succ))
                return false;
             continue;
          }
@@ -7405,6 +7483,7 @@ translate_body(struct air_ctx *c)
       _mesa_hash_table_insert(c->phi_cursors, blk,
                               ralloc_memdup(c->mem_ctx, &at_end, sizeof(at_end)));
 
+      taken_succ[bi] = EDGE_ANY;   /* until its branch turns out to be decided */
       const struct air_inst *term = blk->insts[blk->num_insts - 1];
       switch (term->op) {
       case AIR_OP_RET:
@@ -7568,7 +7647,7 @@ translate_body(struct air_ctx *c)
          if (pe2) {
             for (unsigned k = 0; k < in->num_operands; k++) {
                struct hash_entry *ce = _mesa_hash_table_search(c->phi_cursors, in->targets[k]);
-               if (!ce || undef_operand(in->operands[k]))
+               if (!ce || undef_operand(in->operands[k]) || !edge_in(in, k, live, taken_succ))
                   continue;
                struct hash_entry *oe = _mesa_hash_table_search(c->values, in->operands[k]);
                c->b.cursor = *(nir_cursor *)ce->data;
@@ -7579,8 +7658,25 @@ translate_body(struct air_ctx *c)
             continue;
          }
          struct hash_entry *re = _mesa_hash_table_search(c->phi_regs, in);
+         if (!re && in->base.type->kind == AIR_TYPE_POINTER) {
+            /* a phi that was answered with one pointer: now that every edge is known, is that the one over each of them? */
+            struct hash_entry *pe = _mesa_hash_table_search(c->values, in);
+            const struct air_val *pv = pe ? pe->data : NULL;
+            if (!pv || pv->kind != AIR_VAL_PTR || pv->ptr.class == AIR_PTR_NONE)
+               continue;
+            for (unsigned k = 0; k < in->num_operands; k++) {
+               if (!edge_in(in, k, live, taken_succ) || undef_operand(in->operands[k]))
+                  continue;
+               const struct air_val *ov = air_get(c, in->operands[k]);
+               if (!ov || ov->kind != AIR_VAL_PTR || !same_ptr(&pv->ptr, &ov->ptr))
+                  return air_error(c, "instruction: a phi of pointers whose operand over a loop edge names another "
+                                      "resource (class %u), so which one it is depends on the iteration",
+                                   (unsigned)pv->ptr.class);
+            }
+            continue;
+         }
          if (!re)
-            continue; /* a phi in an unreachable block, or one of pointers */
+            continue; /* a phi in an unreachable block */
          for (unsigned k = 0; k < in->num_operands; k++) {
             struct hash_entry *ce = _mesa_hash_table_search(c->phi_cursors, in->targets[k]);
             if (!ce)
@@ -7597,7 +7693,8 @@ translate_body(struct air_ctx *c)
                *(nir_cursor *)ce->data = c->b.cursor;
                continue;
             }
-            if (in->base.type->kind == AIR_TYPE_POINTER && undef_operand(in->operands[k]))
+            if (in->base.type->kind == AIR_TYPE_POINTER &&
+                (undef_operand(in->operands[k]) || !edge_in(in, k, live, taken_succ)))
                continue;   /* the register holds whatever it held: undef over this edge */
             const struct air_constant *nk = in->base.type->kind == AIR_TYPE_POINTER
                                                ? air_value_as_constant(in->operands[k]) : NULL;
