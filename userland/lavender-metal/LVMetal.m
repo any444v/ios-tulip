@@ -61,8 +61,9 @@ lv_metal_allowed(void)
 	char list[256];
 	strlcpy(list, lv_procs, sizeof(list));
 	for (char *save = NULL, *t = strtok_r(list, ",", &save); t != NULL; t = strtok_r(NULL, ",", &save)) {
+		/* (*: all but backboardd, which draws the screen with OpenGL ES and must be named to get a device) */
 		/* (~text: every process whose name has it, e.g. ~Poster: the posters and PosterBoard; boot-args stop at 608) */
-		if (strcmp(t, me) == 0 || strcmp(t, "*") == 0 || (t[0] == '~' && t[1] != 0 && strstr(me, t + 1) != NULL)) {
+		if (strcmp(t, me) == 0 || (strcmp(t, "*") == 0 && strcmp(me, "backboardd") != 0) || (t[0] == '~' && t[1] != 0 && strstr(me, t + 1) != NULL)) {
 			known = 1;
 		}
 	}
