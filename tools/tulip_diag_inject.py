@@ -149,4 +149,5 @@ assert "topaz_surface_drawn(s.s, 100)" in Path("iokit/Kernel/arm/LavenderM2Scale
 assert "sweet_drawable_eligible(s, props)" in Path("iokit/Kernel/arm/SweetSurface.cpp").read_text(), "2038 app drawables missing!"
 assert "bool readOnly, bool avoidSync)" in Path("iokit/Kernel/arm/SweetSurface.cpp").read_text(), "2039 surface lock wait missing!"
 assert "lv_sandbox_vnode_check_access," in Path("bsd/kern/sweet_amfi.c").read_text(), "2040 container root missing!"
-print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2040 (dual boot)")
+assert "_security_mac_sandbox, OID_AUTO, sentinel" in Path("bsd/kern/sweet_amfi.c").read_text(), "2041 sandbox sentinel missing!"
+print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2041 (dual boot)")

@@ -1,0 +1,49 @@
+tulip 2041: security.mac.sandbox.sentinel
+
+_amkrtemp() of libsystem_sandbox makes the names of temporary files with this word in them, which Sandbox.kext has on a device. Here
+the sysctl was not there, so there was no name, and replacing a folder or file that is already there with another one failed in
+every program that does it with -[NSFileManager replaceItemAtURL:withItemAtURL:...] without a backup name: "The file doesn't
+exist". Notes lost each drawing that way: the empty one was written, the later ones never.
+
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index 207031a..01f1965 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -33,6 +33,7 @@
+ #include <sys/mount.h>
+ #include <sys/priv.h>
+ #include <sys/proc.h>
++#include <sys/random.h>
+ #include <sys/systm.h>
+ #include <sys/ubc_internal.h>
+ #include <sys/vnode.h>
+@@ -526,6 +527,17 @@ lv_sandbox_vnode_check_access(kauth_cred_t cred, struct vnode *vp, struct label
+ 	return no ? EPERM : 0;
+ }
+ 
++/*
++ * tulip (2041): security.mac.sandbox.sentinel, which Sandbox.kext has on a device: the word that libsystem_sandbox's _amkrtemp()
++ * puts into the names of its temporary files ("Name.sb-1a2b3c4d-XXXXXX"). Without it there is no name, and with no name
++ * -[NSFileManager replaceItemAtURL:...] and CoreGraphics' file writer cannot replace what is there ("The file doesn't exist"):
++ * a drawing in Notes was never written over the empty one. Another word at each boot, as there.
++ */
++SYSCTL_NODE(_security_mac, OID_AUTO, sandbox, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "Sandbox");
++static char lv_sandbox_sentinel[16] = ".sb-00000000";
++SYSCTL_STRING(_security_mac_sandbox, OID_AUTO, sentinel, CTLFLAG_RD | CTLFLAG_LOCKED,
++    lv_sandbox_sentinel, sizeof(lv_sandbox_sentinel), "what names of temporary files have in them");
++
+ static const struct mac_policy_ops sweet_sandbox_mac_ops = {
+ 	.mpo_policy_syscall = sweet_sandbox_syscall,
+ 	.mpo_priv_grant = sweet_sandbox_priv_grant,
+@@ -554,6 +566,11 @@ void sweet_amfi_policy_register(void);
+ void
+ sweet_amfi_policy_register(void)
+ {
++	uint32_t word;
++
++	read_random(&word, sizeof(word));
++	snprintf(lv_sandbox_sentinel, sizeof(lv_sandbox_sentinel), ".sb-%08x", word);
++
+ 	int error = mac_policy_register(&sweet_amfi_mac_conf, &sweet_amfi_mac_handle, NULL);
+ 	printf("SWEET AMFI: platform binary policy %s (%d)\n",
+ 	    error ? "NOT registered" : "registered", error);
