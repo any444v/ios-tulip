@@ -1,0 +1,20 @@
+The size of a cube image: ir3 wrote three values into an array made for the two NIR has, 8 bytes past its end in the heap.
+Seen as a crash of a random later malloc ("free_list_checksum_botch") when SceneKit's kernels were compiled; found by
+AddressSanitizer in air2rec.
+
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -1847,10 +1847,11 @@
+ 
+    ir3_split_dest(b, tmp, sam, 0, 4);
+ 
+-   for (unsigned i = 0; i < ncoords; i++)
++   /* (a cube image has three coordinates but only two sizes, and dst has room for what NIR asked for) */
++   for (unsigned i = 0; i < MIN2(ncoords, intr->def.num_components); i++)
+       dst[i] = tmp[i];
+ 
+-   if (flags & IR3_INSTR_A) {
++   if ((flags & IR3_INSTR_A) && ncoords <= intr->def.num_components) {
+       if (ctx->compiler->levels_add_one) {
+          dst[ncoords - 1] = ir3_ADD_U(b, tmp[3], 0, create_immed(b, 1), 0);
+       } else {

@@ -1,0 +1,23 @@
+tulip: no second copy of every draw for the binning pass when there will not be one (FD_MESA_DEBUG=sysmem): it was
+written, a third of a draw's work on the CPU, and thrown away with the batch.
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
+@@ -137,11 +137,13 @@
+    draw_impl(ctx, ctx->batch->draw, &emit, index_offset);
+ 
+    /* and now binning pass: */
+-   emit.binning_pass = true;
+-   emit.dirty = dirty & ~(FD_DIRTY_BLEND);
+-   emit.vs = NULL; /* we changed key so need to refetch vp */
+-   emit.fs = NULL;
+-   draw_impl(ctx, ctx->batch->binning, &emit, index_offset);
++   if (!FD_DBG(SYSMEM)) {
++      emit.binning_pass = true;
++      emit.dirty = dirty & ~(FD_DIRTY_BLEND);
++      emit.vs = NULL; /* we changed key so need to refetch vp */
++      emit.fs = NULL;
++      draw_impl(ctx, ctx->batch->binning, &emit, index_offset);
++   }
+ 
+    if (emit.streamout_mask) {
+       struct fd_ringbuffer *ring = ctx->batch->draw;
