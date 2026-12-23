@@ -3184,7 +3184,7 @@ lvmtl_draw_sum(const struct lvmtl_draw *d, lvmtl_res *const *made, const uint64_
    const struct lv_velems *ve = d->velems;
    uint64_t sum = 0;
    sum_why = "its kind";
-   if (!d->vs.shader || !d->fs.shader || !d->blend || !d->depth || !d->count || d->args || d->visible || d->count > 512 || d->fbtex[0] || d->fbtex[1] || d->fbtex[2] || d->fbtex[3])
+   if (!d->vs.shader || !d->fs.shader || !d->blend || !d->depth || !d->count || d->args || d->visible || d->count > 512 || lvmtl_reads_target(d))
       return 0;
    struct {
       uint64_t vs, fs, velems;

@@ -125,6 +125,17 @@ struct lvmtl_draw {
 	unsigned visible_offset;
 };
 
+static inline bool
+lvmtl_reads_target(const struct lvmtl_draw *d)
+{
+	for (unsigned n = 0; n < LVMTL_MAX_COLOR; n++) {
+		if (d->fbtex[n] != 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
 /* one attribute of a MTLVertexDescriptor, by Metal attribute index */
 struct lvmtl_attr {
 	uint8_t format;                         /* MTLVertexFormat; 0: not described */

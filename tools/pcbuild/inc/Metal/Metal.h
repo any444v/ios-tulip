@@ -261,6 +261,7 @@ typedef void (^MTLDrawablePresentedHandler)(id<MTLDrawable> d);
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)p; - (void)setTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i; - (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i;
 - (void)setBytes:(const void *)b length:(NSUInteger)n atIndex:(NSUInteger)i;
 - (void)dispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)t;
+- (void)dispatchThreads:(MTLSize)n threadsPerThreadgroup:(MTLSize)t;
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)b indirectBufferOffset:(NSUInteger)o threadsPerThreadgroup:(MTLSize)t; - (void)useResource:(id)r usage:(MTLResourceUsage)u;
 - (void)setSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i;
 @end

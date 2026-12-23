@@ -1,0 +1,45 @@
+tulip: a colour attachment the fragment shader has no output for keeps what it holds (it got what a register held).
+diff --color '--color=never' -ruN a/src/gallium/drivers/freedreno/a5xx/fd5_emit.c b/src/gallium/drivers/freedreno/a5xx/fd5_emit.c
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_emit.c	2026-12-24 02:29:42.516949021 +0500
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_emit.c	2026-12-24 02:29:42.526232524 +0500
+@@ -548,11 +548,12 @@
+ 
+    emit_marker5(ring, 5);
+ 
+-   if ((dirty & FD_DIRTY_FRAMEBUFFER) && !emit->binning_pass) {
++   if ((dirty & (FD_DIRTY_FRAMEBUFFER | FD_DIRTY_PROG)) && !emit->binning_pass) {
++      const uint32_t written = fd5_mrt_components(fp);
+       unsigned char mrt_comp[A5XX_MAX_RENDER_TARGETS] = {0};
+ 
+       for (unsigned i = 0; i < A5XX_MAX_RENDER_TARGETS; i++) {
+-         mrt_comp[i] = ((i < pfb->nr_cbufs) && pfb->cbufs[i]) ? 0xf : 0;
++         mrt_comp[i] = ((i < pfb->nr_cbufs) && pfb->cbufs[i]) ? (written >> (4 * i)) & 0xf : 0;
+       }
+ 
+       OUT_PKT4(ring, REG_A5XX_RB_RENDER_COMPONENTS, 1);
+diff --color '--color=never' -ruN a/src/gallium/drivers/freedreno/a5xx/fd5_program.h b/src/gallium/drivers/freedreno/a5xx/fd5_program.h
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_program.h	2026-12-24 02:29:42.516987781 +0500
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_program.h	2026-12-24 02:29:42.526294224 +0500
+@@ -30,6 +30,22 @@
+    return (struct fd5_program_state *)state;
+ }
+ 
++/* tulip (freedreno-lvunwritten.patch): RB_RENDER_COMPONENTS of what the fragment shader writes, four bits a target. A target
++ * it has no output for got whatever a register held; as on a6xx (fd6_program_state::mrt_components) it is left alone. */
++static inline uint32_t
++fd5_mrt_components(const struct ir3_shader_variant *fs)
++{
++   uint32_t comp = 0;
++
++   if (fs->color0_mrt)
++      return ~0u;
++   for (unsigned i = 0; i < 8; i++) {
++      if (VALIDREG(ir3_find_output_regid(fs, FRAG_RESULT_DATA0 + i)))
++         comp |= 0xfu << (4 * i);
++   }
++   return comp;
++}
++
+ void fd5_emit_shader(struct fd_ringbuffer *ring,
+                      const struct ir3_shader_variant *so);
+ 

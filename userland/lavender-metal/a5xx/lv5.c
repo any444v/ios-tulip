@@ -140,6 +140,7 @@ struct lv5_prog {
    } c[2];
    uint32_t reads[2];                           /* the textures they read */
    unsigned const_dw;
+   uint32_t comp;                               /* RB_RENDER_COMPONENTS of what the fragment shader writes */
    int dp_dst;                                  /* vec4 of the vertex shader's driver parameters, -1: none */
    unsigned dp_size;
 };
@@ -227,8 +228,10 @@ prog_make(struct fd_context *ctx, void *vs, void *fs) assert_dt
          g->const_dw += 4 + g->dp_size;
       }
    }
-   if (g->v[0])
+   if (g->v[0]) {
+      g->comp = fd5_mrt_components(g->v[1]);
       prog_write(ctx, g);
+   }
    struct lv5_prog **at = &progs[prog_at(vs, fs)];
    g->next = *at;
    *at = g;
@@ -326,6 +329,7 @@ static struct {
       unsigned up_offset;
    } st[2];
    uint32_t dp[4];
+   uint32_t bound, comp;                        /* RB_RENDER_COMPONENTS: of the targets there are; as it was sent */
 } was;
 
 void
@@ -703,8 +707,7 @@ lv5_draw(struct pipe_context *pctx, const struct lv5_draw *d) in_dt
              fd_resource_ubwc_enabled(fd_resource(pfb->cbufs[i]->texture), pfb->cbufs[i]->u.tex.level))
             flags |= BIT(i);
       }
-      P4(REG_A5XX_RB_RENDER_COMPONENTS, 1);
-      *p++ = comp;
+      was.bound = comp;
       P4(REG_A5XX_RB_RENDER_CNTL, 1);
       *p++ = 0x8 | A5XX_RB_RENDER_CNTL_FLAG_MRTS(flags) | A5XX_RB_RENDER_CNTL_FLAG_MRTS2(flags);
       P4(REG_A5XX_GRAS_SC_CNTL, 1);
@@ -712,6 +715,8 @@ lv5_draw(struct pipe_context *pctx, const struct lv5_draw *d) in_dt
       P4(REG_A5XX_TPL1_CS_TEX_COUNT, 1);
       *p++ = 0;
    }
+
+   P1(REG_A5XX_RB_RENDER_COMPONENTS, was.comp, was.bound & g->comp);
 
    if (all || was.zsa != zsa) {
       uint32_t alpha = zsa->rb_alpha_control;

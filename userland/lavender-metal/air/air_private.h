@@ -284,6 +284,7 @@ struct air_ctx {
       unsigned location;      /* gl_varying_slot or gl_frag_result */
       unsigned index;         /* dual-source index */
       nir_variable *var;
+      bool absent;            /* its air.function_constant predicate is false */
       nir_variable *clip[2];   /* (lavender) the clip distances, four each */
    } *outputs;
 
@@ -307,6 +308,17 @@ struct air_ctx {
       unsigned resource;     /* c->info->resources[resource] */
    } computed_locations[192];  /* (VideoToolbox's VTMTSComputeFunction has more than 32) */
    unsigned num_computed_locations;
+
+   /* The same for colour attachments: an output or a [[color(n)]] input whose
+    * air.render_target is computed by an air.static_init, or that exists only
+    * when a predicate of function constants holds (PencilKit's six channel
+    * blending has both). */
+   struct air_computed_target {
+      int global, predicate;       /* -1: a number; always there */
+      int output;                  /* the result's field, or -1 */
+      nir_intrinsic_instr *fetch;  /* the input's read of the attachment */
+   } computed_targets[32];
+   unsigned num_computed_targets;
    nir_load_const_instr *tg_bases_block;   /* the bases' UBO index, set once the bindings are all known */
    /* a post-tessellation vertex function's control points (translate_input): the
     * function the module declares to read one, and an input array a location */

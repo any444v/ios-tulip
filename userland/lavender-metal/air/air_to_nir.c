@@ -1311,6 +1311,37 @@ note_computed_location(struct air_ctx *c, const struct air_md *node, unsigned pa
    return true;
 }
 
+static void
+note_fetched_target(struct air_ctx *c, unsigned n)
+{
+   c->nir->info.outputs_read |= BITFIELD64_BIT(FRAG_RESULT_DATA0 + n);
+   c->nir->info.fs.uses_fbfetch_output = true;
+   c->nir->info.fs.fbfetch_coherent = true;
+   c->info->fbfetch_targets |= 1u << n;
+}
+
+/* Remember that an output (its FIELD of the result) or a [[color(n)]] input (its
+ * FETCH) has its attachment from a global, or a predicate, or both: whether that
+ * is so. NODE's air.render_target is at operand RT. */
+static bool
+note_computed_target(struct air_ctx *c, const struct air_md *node, int rt, int field,
+                     nir_intrinsic_instr *fetch)
+{
+   const int g = md_op_global(c->m, node, (unsigned)rt + 1);
+   const int pred = md_op_global(c->m, md_key_node(node, "air.function_constant"), 0);
+   if (g < 0 && pred < 0)
+      return false;
+   if (c->num_computed_targets >= ARRAY_SIZE(c->computed_targets)) {
+      air_error(c, "interface: more than %u colour attachments that depend on function constants",
+                (unsigned)ARRAY_SIZE(c->computed_targets));
+      return false;
+   }
+   c->computed_targets[c->num_computed_targets++] = (struct air_computed_target) {
+      .global = g, .predicate = pred, .output = field, .fetch = fetch,
+   };
+   return true;
+}
+
 /* the operand after the key, when it is a nested node: the shape Apple uses for
  * a key whose value is itself a list, as `air.function_constant` is
  * (`!{ptr @__metal_implicit_fc_pred_6, !"bool", !"vtx_attr_has_texcoords"}`)
@@ -3483,7 +3514,7 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
          return true;
       }
       uint64_t n = 0;
-      if (!md_int(node, rt_in + 1, &n))
+      if (!md_int(node, rt_in + 1, &n) && md_op_global(c->m, node, (unsigned)rt_in + 1) < 0)
          return air_error(c, "interface: an air.render_target input without a target");
       if (n >= MAX_DRAW_BUFFERS)
          return air_error(c, "interface: air.render_target input %u", (unsigned)n);
@@ -3515,6 +3546,10 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       nir_def *fetched = nir_load_output(&c->b, 4, 32, nir_imm_int(&c->b, 0),
                                          .dest_type = nir_type_float32,
                                          .io_semantics = sem);
+      const bool computed = note_computed_target(c, node, rt_in, -1,
+                                                 nir_instr_as_intrinsic(fetched->parent_instr));
+      if (c->error[0])
+         return false;
       unsigned want = air_nir_components(t);
       if (want < 4)
          fetched = nir_trim_vector(&c->b, fetched, want);
@@ -3526,10 +3561,8 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
        * (nir_gather_info.c) is set here. Without uses_fbfetch_output the draw gets no
        * flush at all and the read returns whatever the tile buffer happened to hold.
        */
-      c->nir->info.outputs_read |= BITFIELD64_BIT(sem.location);
-      c->nir->info.fs.uses_fbfetch_output = true;
-      c->nir->info.fs.fbfetch_coherent = true;
-      c->info->fbfetch_targets |= 1u << n;
+      if (!computed)       /* (else resolve_computed_targets says it) */
+         note_fetched_target(c, n);
 
       /* The layer the fetch reads is not this frontend's to choose, and it is
        * not safe by default, so it goes in the log rather than only in a
@@ -3650,7 +3683,10 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
       md_int(node, rt + 2, &dual);
       location = FRAG_RESULT_DATA0 + n;
       index = dual;
-      c->info->num_render_targets = MAX2(c->info->num_render_targets, n + 1);
+      if (!note_computed_target(c, node, rt, (int)field, NULL))
+         c->info->num_render_targets = MAX2(c->info->num_render_targets, n + 1);
+      if (c->error[0])
+         return false;
    } else if (md_key(node, "air.depth") >= 0) {
       location = FRAG_RESULT_DEPTH;
       const char *q = md_key_str(node, "air.depth_qualifier");
@@ -5472,6 +5508,8 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
       if (v->kind != AIR_VAL_AGG || v->num_elems != rt->num_members)
          return air_error(c, "instruction: a returned struct that was never built");
       for (unsigned i = 0; i < v->num_elems; i++) {
+         if (c->outputs[i].absent)
+            continue;
          if (!c->outputs[i].var)
             return air_error(c, "interface: field %u of the result has no output", i);
          if (c->outputs[i].clip[0]) {
@@ -5522,6 +5560,8 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
    }
    if (v->kind != AIR_VAL_SSA)
       return air_error(c, "instruction: a returned value that is not a number");
+   if (c->num_outputs && c->outputs[0].absent)
+      return true;
    if (!c->num_outputs || !c->outputs[0].var)
       return air_error(c, "interface: a returned value with no output");
    nir_store_var(&c->b, c->outputs[0].var, v->def, BITFIELD_MASK(v->def->num_components));
@@ -8707,6 +8747,59 @@ resolve_computed_locations(struct air_ctx *c)
    return true;
 }
 
+/* The same for the colour attachments note_computed_target found: an output goes
+ * to the attachment its constant names -- until this was read it went to the
+ * first -- and one whose predicate is false is not there at all, so nothing is
+ * written to the attachment (what stood in the result's field is undefined). */
+static bool
+resolve_computed_targets(struct air_ctx *c)
+{
+   for (unsigned i = 0; i < c->num_computed_targets; i++) {
+      const struct air_computed_target *l = &c->computed_targets[i];
+      const struct air_global_plan *pred = folded_global(c, l->predicate);
+      nir_variable *var = l->output >= 0 ? c->outputs[l->output].var : NULL;
+
+      if (pred && pred->bits == 0) {
+         if (var) {
+            exec_node_remove(&var->node);
+            c->outputs[l->output].var = NULL;
+            c->outputs[l->output].absent = true;
+         } else if (l->fetch) {
+            nir_builder b = nir_builder_at(nir_before_instr(&l->fetch->instr));
+            nir_def_rewrite_uses(&l->fetch->def, nir_undef(&b, 4, 32));
+            nir_instr_remove(&l->fetch->instr);
+         }
+         continue;
+      }
+      unsigned n = var ? var->data.location - FRAG_RESULT_DATA0 :
+                         nir_intrinsic_io_semantics(l->fetch).location - FRAG_RESULT_DATA0;
+      if (l->global >= 0) {
+         const struct air_global_plan *gpl = folded_global(c, l->global);
+         if (!gpl) {
+            const char *gname = c->m->globals[l->global]->base.name;
+            air_note(c, "a colour attachment's number is the value of %s, which is not known: "
+                        "the first", gname ? gname : "a global");
+         } else if (gpl->bits >= MAX_DRAW_BUFFERS) {
+            return air_error(c, "interface: air.render_target comes to %llu",
+                             (unsigned long long)gpl->bits);
+         } else {
+            n = (unsigned)gpl->bits;
+         }
+      }
+      if (var) {
+         var->data.location = FRAG_RESULT_DATA0 + n;
+         c->outputs[l->output].location = FRAG_RESULT_DATA0 + n;
+         c->info->num_render_targets = MAX2(c->info->num_render_targets, n + 1);
+      } else {
+         nir_io_semantics sem = nir_intrinsic_io_semantics(l->fetch);
+         sem.location = FRAG_RESULT_DATA0 + n;
+         nir_intrinsic_set_io_semantics(l->fetch, sem);
+         note_fetched_target(c, n);
+      }
+   }
+   return true;
+}
+
 static void
 run_static_initializers(struct air_ctx *c)
 {
@@ -9112,6 +9205,8 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
       run_static_initializers(&c);
    if (!c.error[0])
       resolve_computed_locations(&c);
+   if (!c.error[0])
+      resolve_computed_targets(&c);
 
    if (!c.error[0]) {
       if (stitch) {
