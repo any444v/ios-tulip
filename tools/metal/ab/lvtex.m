@@ -625,6 +625,76 @@ draws(const char *name, bool plain, int rounds)
 	free(us);
 }
 
+/*
+ * "fill": no test, how long the GPU takes for layers as large as the screen (ms for a million pixels): of one colour or a
+ * texture, written over or blended, with a content that compresses well or not at all.
+ */
+static void
+fill(MTLPixelFormat format)
+{
+	const NSUInteger w = 828, h = 1792, n = 24;
+	static const float all[12] = { -1, -1, 0, 1, -1, 3, 0, 1, 3, -1, 0, 1 };
+	MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+	pd.vertexFunction = [lib newFunctionWithName:@"side_v"];
+	pd.colorAttachments[0].pixelFormat = format;
+	pd.colorAttachments[0].sourceRGBBlendFactor = pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+	pd.colorAttachments[0].destinationRGBBlendFactor = pd.colorAttachments[0].destinationAlphaBlendFactor = (MTLBlendFactor)5; /* 1 - source alpha */
+	id<MTLRenderPipelineState> state[2][2];
+	for (int k = 0; k < 4; k++) {
+		pd.fragmentFunction = [lib newFunctionWithName:k & 1 ? @"tex_f" : @"side_f"];
+		pd.colorAttachments[0].blendingEnabled = k >> 1;
+		state[k >> 1][k & 1] = [dev newRenderPipelineStateWithDescriptor:pd error:nil];
+	}
+	id<MTLTexture> t = tex(format, w, h, 1, MTLTextureType2D), from[3];
+	uint32_t *px = malloc(w * h * 4);
+	for (int k = 0; k < 3; k++) {
+		for (NSUInteger i = 0; i < w * h; i++) {
+			const uint32_t x = (uint32_t)(i % w), y = (uint32_t)(i / w);
+			px[i] = k == 0 ? 0xff804020u : k == 1 ? 0xff000000u | (x / 5) << 16 | (y / 8) << 8 | (x + y) / 11 : (uint32_t)i * 2654435769u;
+		}
+		from[k] = tex(format, w, h, 1, MTLTextureType2D);
+		[from[k] replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:px bytesPerRow:w * 4];
+	}
+	free(px);
+	static const char *const what[] = { "one colour", "a texture of one colour", "a texture, a slope", "a texture, noise" };
+	for (int k = 0; k < 8; k++) {
+		double ms[7];
+		for (int r = 0; r < 7; r++) {
+			@autoreleasepool {
+				id<MTLCommandBuffer> cb = [q commandBuffer];
+				id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(t, nil, 0)];
+				[e setRenderPipelineState:state[k >> 2][(k & 3) != 0]];
+				[e setVertexBytes:all length:48 atIndex:0];
+				if ((k & 3) != 0) {
+					[e setFragmentTexture:from[(k & 3) - 1] atIndex:0];
+				}
+				for (NSUInteger i = 0; i < n; i++) {
+					[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+				}
+				[e endEncoding];
+				const CFAbsoluteTime at = CFAbsoluteTimeGetCurrent();
+				[cb commit];
+				[cb waitUntilCompleted];
+				ms[r] = (CFAbsoluteTimeGetCurrent() - at) * 1e3 / ((double)(w * h * n) / 1e6);
+			}
+		}
+		qsort(ms, 7, sizeof(double), by_size);
+		/* (what is there after it: all these are opaque, the last layer is what is seen) */
+		uint32_t *got = malloc(w * h * 4);
+		[t getBytes:got bytesPerRow:w * 4 fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+		NSUInteger wrong = 0;
+		for (NSUInteger i = 0; i < w * h; i++) {
+			const uint32_t x = (uint32_t)(i % w), y = (uint32_t)(i / w);
+			const uint32_t want = (k & 3) == 0 ? got[0] : (k & 3) == 1 ? 0xff804020u : (k & 3) == 2 ? 0xff000000u | (x / 5) << 16 | (y / 8) << 8 |
+			    (x + y) / 11 : (uint32_t)i * 2654435769u;
+			wrong += got[i] != want && !(k >> 2 && (k & 3) == 3);
+		}
+		printf("%-26s %-12s %.3f ms a megapixel (%.3f to %.3f), first pixel %08x, %lu wrong\n", what[k & 3], k >> 2 ? "blended" : "written over",
+		    ms[3], ms[0], ms[6], got[0], (unsigned long)wrong);
+		free(got);
+	}
+}
+
 int
 main(int argc, char **argv)
 {
@@ -641,6 +711,10 @@ main(int argc, char **argv)
 		if (dev == nil || lib == nil) {
 			fprintf(stderr, "lvtex: %s\n", dev == nil ? "no Metal device" : err.localizedDescription.UTF8String);
 			return 2;
+		}
+		if (only != NULL && strcmp(only, "fill") == 0) {
+			fill(MTLPixelFormatBGRA8Unorm);
+			return 0;
 		}
 		many();
 		cube();
