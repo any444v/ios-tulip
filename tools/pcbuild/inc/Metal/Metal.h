@@ -218,7 +218,7 @@ typedef void (^MTLDrawablePresentedHandler)(id<MTLDrawable> d);
 @protocol MTLRenderCommandEncoder <MTLCommandEncoder>
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)p; - (void)setDepthStencilState:(id<MTLDepthStencilState>)d;
 - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i; - (void)setFragmentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i;
-- (void)setVertexBytes:(const void *)b length:(NSUInteger)n atIndex:(NSUInteger)i;
+- (void)setVertexBytes:(const void *)b length:(NSUInteger)n atIndex:(NSUInteger)i; - (void)setFragmentBytes:(const void *)b length:(NSUInteger)n atIndex:(NSUInteger)i;
 - (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i; - (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i;
 - (void)setFrontFacingWinding:(MTLWinding)w; - (void)setCullMode:(MTLCullMode)c; - (void)setScissorRect:(MTLScissorRect)r;
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)b
@@ -230,6 +230,9 @@ typedef void (^MTLDrawablePresentedHandler)(id<MTLDrawable> d);
 - (id<MTLRenderCommandEncoder>)renderCommandEncoder;
 @end
 @protocol MTLComputeCommandEncoder <MTLCommandEncoder>
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)p; - (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i;
+- (void)setBytes:(const void *)b length:(NSUInteger)n atIndex:(NSUInteger)i;
+- (void)dispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)t;
 @end
 typedef void (^MTLCommandBufferHandler)(id<MTLCommandBuffer> b);
 @protocol MTLCommandBuffer <NSObject>

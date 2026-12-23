@@ -71,3 +71,31 @@ fragment float4 tex_f(Side in [[stage_in]], texture2d<float> t [[texture(0)]])
 {
 	return t.read(uint2(in.pos.xy));
 }
+
+/* parameters of 252, 256 and 260 bytes: the driver makes constants of the first 256, the last words are what is looked at */
+#define WORDS(N) \
+struct Words##N { \
+	float w[N]; \
+}; \
+static float4 ends(constant Words##N &p) \
+{ \
+	return float4(p.w[0], p.w[1], p.w[(N) - 2], p.w[(N) - 1]); \
+} \
+vertex Many words##N##_v(uint i [[vertex_id]], constant Words##N &p [[buffer(1)]]) \
+{ \
+	Many o; \
+	o.pos = corner(i); \
+	o.sum = ends(p); \
+	return o; \
+} \
+fragment float4 words##N##_f(Many in [[stage_in]], constant Words##N &p [[buffer(1)]]) \
+{ \
+	return in.sum * 1000 + ends(p); \
+} \
+kernel void words##N##_k(constant Words##N &p [[buffer(1)]], device float4 *to [[buffer(0)]], uint i [[thread_position_in_grid]]) \
+{ \
+	to[i] = ends(p); \
+}
+WORDS(63)
+WORDS(64)
+WORDS(65)

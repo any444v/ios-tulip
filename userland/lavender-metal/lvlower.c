@@ -675,7 +675,7 @@ lv_spirv_lower_map(const uint32_t *words, size_t nwords, gl_shader_stage stage, 
 
 struct lv_params {
    uint16_t params, writes;
-   uint8_t need[16];
+   uint16_t need[16];           /* (up to LV_PARAM_BYTES, that too) */
 };
 
 static bool

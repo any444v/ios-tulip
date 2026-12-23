@@ -309,6 +309,64 @@ many(void)
 	result(name, wrong, 64, first);
 }
 
+/* parameters of n words, the first and the last of them read (Photos' thumbnails were black: of 256 bytes none was copied) */
+static void
+words(unsigned n)
+{
+	char name[64];
+	snprintf(name, sizeof(name), "parameters of %u bytes", n * 4);
+	if (!wanted(name)) {
+		return;
+	}
+	NSString *base = [NSString stringWithFormat:@"words%u", n];
+	id<MTLFunction> f = [lib newFunctionWithName:[base stringByAppendingString:@"_k"]];
+	id<MTLComputePipelineState> k = f != nil ? [dev newComputePipelineStateWithFunction:f error:NULL] : nil;
+	id<MTLRenderPipelineState> p = pipeline([base stringByAppendingString:@"_v"], [base stringByAppendingString:@"_f"],
+	    MTLPixelFormatRGBA32Float, MTLPixelFormatInvalid);
+	if (k == nil || p == nil) {
+		result(name, 1, 1, @"no such functions");
+		return;
+	}
+	float v[2][80];
+	for (unsigned i = 0; i < 80; i++) {
+		v[0][i] = (float)(i + 1);
+		v[1][i] = (float)(i + 101);
+	}
+	const float *const v0 = v[0], *const v1 = v[1];
+	id<MTLTexture> t = tex(MTLPixelFormatRGBA32Float, 8, 8, 1, MTLTextureType2D);
+	id<MTLBuffer> to = [dev newBufferWithLength:64 * 16 options:MTLResourceStorageModeShared];
+	id<MTLCommandBuffer> cb = [q commandBuffer];
+	id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(t, nil, 0)];
+	[e setRenderPipelineState:p];
+	[e setVertexBytes:v0 length:n * 4 atIndex:1];
+	[e setFragmentBytes:v1 length:n * 4 atIndex:1];
+	[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	[e endEncoding];
+	id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
+	[c setComputePipelineState:k];
+	[c setBuffer:to offset:0 atIndex:0];
+	[c setBytes:v1 length:n * 4 atIndex:1];
+	[c dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+	[c endEncoding];
+	[cb commit];
+	NSData *got = bytes(t, 0, 16);          /* (waits for the one before, too) */
+	NSString *first = nil;
+	unsigned wrong = compare(got.bytes, 64, ^(NSUInteger i, float *w) {
+		(void)i;
+		for (int j = 0; j < 4; j++) {
+			const unsigned at = j < 2 ? j : n - 4 + j;
+			w[j] = v0[at] * 1000 + v1[at];
+		}
+	}, 0, &first);
+	wrong += compare(to.contents, 64, ^(NSUInteger i, float *w) {
+		(void)i;
+		for (int j = 0; j < 4; j++) {
+			w[j] = v1[j < 2 ? j : n - 4 + j];
+		}
+	}, 0, &first);
+	result(name, wrong, 128, first);
+}
+
 static void
 cube(void)
 {
@@ -695,6 +753,101 @@ fill(MTLPixelFormat format)
 	}
 }
 
+/*
+ * A target cleared again and again, a triangle drawn on it each time (its left lower half), and copied away at once by a draw that
+ * samples it. All in one command buffer, or each pass in its own.
+ */
+static void
+clears(const char *name, MTLPixelFormat format, NSUInteger w, NSUInteger h, bool each)
+{
+	id<MTLRenderPipelineState> draw, copy;
+	if (!wanted(name) || (draw = pipeline(@"side_v", @"side_f", format, MTLPixelFormatInvalid)) == nil ||
+	    (copy = pipeline(@"side_v", @"tex_f", format, MTLPixelFormatInvalid)) == nil) {
+		return;
+	}
+	static const float half[12] = { -1, 1, 0, 1, -1, -1, 0, 1, 1, -1, 0, 1 }, all[12] = { -1, -1, 0, 1, -1, 3, 0, 1, 3, -1, 0, 1 };
+	enum { N = 24 };
+	id<MTLTexture> t = tex(format, w, h, 1, MTLTextureType2D), to[N];
+	uint8_t color[N][4];
+	id<MTLCommandBuffer> cb = [q commandBuffer];
+	for (int k = 0; k < N; k++) {
+		for (int c = 0; c < 4; c++) {
+			color[k][c] = k % 4 == 0 ? 0 : k % 4 == 1 ? 255 : (uint8_t)(k * 37 + c * 91 + 13);
+		}
+		to[k] = tex(format, w, h, 1, MTLTextureType2D);
+		MTLRenderPassDescriptor *d = pass(t, nil, 0);
+		d.colorAttachments[0].clearColor = MTLClearColorMake(color[k][0] / 255.0, color[k][1] / 255.0, color[k][2] / 255.0, color[k][3] / 255.0);
+		id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:d];
+		if (k % 3 != 2) {
+			[e setRenderPipelineState:draw];
+			[e setVertexBytes:half length:48 atIndex:0];
+			[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		}
+		[e endEncoding];
+		if (each) {
+			[cb commit];
+			cb = [q commandBuffer];
+		}
+		e = [cb renderCommandEncoderWithDescriptor:pass(to[k], nil, 0)];
+		[e setRenderPipelineState:copy];
+		[e setVertexBytes:all length:48 atIndex:0];
+		[e setFragmentTexture:t atIndex:0];
+		[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		[e endEncoding];
+		if (each) {
+			[cb commit];
+			cb = [q commandBuffer];
+		}
+	}
+	[cb commit];
+	[cb waitUntilCompleted];
+	unsigned wrong = 0;
+	NSString *first = nil;
+	const bool bgra = format == MTLPixelFormatBGRA8Unorm;
+	for (int k = 0; k < N; k++) {
+		NSData *got = bytes(to[k], 0, 4);
+		const uint8_t *g = got.bytes;
+		const uint8_t c[4] = { color[k][bgra ? 2 : 0], color[k][1], color[k][bgra ? 0 : 2], color[k][3] };
+		for (NSUInteger y = 0; y < h; y++) {
+			for (NSUInteger x = 0; x < w; x++) {
+				const uint8_t *p = g + (y * w + x) * 4;
+				/* (the triangle's edge: from the upper left corner to the lower right one) */
+				const double over = ((double)x + 0.5) / (double)w - ((double)y + 0.5) / (double)h;
+				const bool drawn = k % 3 != 2 && over < 0, edge = k % 3 != 2 && fabs(over) < 1e-3;
+				const bool red = p[bgra ? 2 : 0] == 255 && p[1] == 0 && p[bgra ? 0 : 2] == 0 && p[3] == 255;
+				const bool green = p[0] == 0 && p[1] == 255 && p[2] == 0 && p[3] == 255;
+				if (!(edge || (drawn ? red || green : memcmp(p, c, 4) == 0)) && wrong++ == 0) {
+					first = [NSString stringWithFormat:@"round %d, %lu,%lu has %02x%02x%02x%02x, not %02x%02x%02x%02x", k, (unsigned long)x,
+					    (unsigned long)y, p[0], p[1], p[2], p[3], c[0], c[1], c[2], c[3]];
+				}
+			}
+		}
+	}
+	result(name, wrong, (unsigned)(w * h * N), first);
+}
+
+/* what clearing takes: whole, of a big target */
+static void
+clear_speed(void)
+{
+	id<MTLTexture> t = tex(MTLPixelFormatBGRA8Unorm, 828, 1792, 1, MTLTextureType2D);
+	double ms[7];
+	for (int r = 0; r < 7; r++) {
+		id<MTLCommandBuffer> cb = [q commandBuffer];
+		for (int k = 0; k < 40; k++) {
+			MTLRenderPassDescriptor *d = pass(t, nil, 0);
+			d.colorAttachments[0].clearColor = MTLClearColorMake(k / 40.0, 0, 0, k & 1);
+			[[cb renderCommandEncoderWithDescriptor:d] endEncoding];
+		}
+		const CFAbsoluteTime at = CFAbsoluteTimeGetCurrent();
+		[cb commit];
+		[cb waitUntilCompleted];
+		ms[r] = (CFAbsoluteTimeGetCurrent() - at) * 1e3 / 40;
+	}
+	qsort(ms, 7, sizeof(ms[0]), by_size);
+	printf("a clear of 828x1792: %.3f ms (%.3f to %.3f)\n", ms[3], ms[0], ms[6]);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -716,8 +869,19 @@ main(int argc, char **argv)
 			fill(MTLPixelFormatBGRA8Unorm);
 			return 0;
 		}
+		if (only != NULL && strcmp(only, "clear speed") == 0) {
+			clear_speed();
+			return 0;
+		}
 		many();
+		words(63);
+		words(64);
+		words(65);
 		cube();
+		clears("clears 64x64", MTLPixelFormatBGRA8Unorm, 64, 64, false);
+		clears("clears 300x201", MTLPixelFormatRGBA8Unorm, 300, 201, false);
+		clears("clears 796x870", MTLPixelFormatBGRA8Unorm, 796, 870, false);
+		clears("clears 828x607, a command buffer each", MTLPixelFormatBGRA8Unorm, 828, 607, true);
 		sides();
 		attributes();
 		draws("1000 draws, another state each", false, 40);
