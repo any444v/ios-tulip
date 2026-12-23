@@ -14,6 +14,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <IOSurface/IOSurfaceRef.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 #include <stdio.h>
 #include <stdatomic.h>
@@ -32,11 +33,12 @@ lv_bpp(MTLPixelFormat f)
 {
 	switch (f) {
 	case MTLPixelFormatA8Unorm: case MTLPixelFormatR8Unorm: case MTLPixelFormatR8Snorm: case MTLPixelFormatR8Uint:
-	case MTLPixelFormatR8Sint: case MTLPixelFormatStencil8:
+	case MTLPixelFormatR8Sint: case MTLPixelFormatStencil8: case MTLPixelFormatR8Unorm_sRGB:
 		return 1;
 	case MTLPixelFormatRG8Unorm: case MTLPixelFormatR16Float: case MTLPixelFormatR16Unorm: case MTLPixelFormatR16Uint:
 	case MTLPixelFormatB5G6R5Unorm: case MTLPixelFormatDepth16Unorm: case MTLPixelFormatR16Snorm:
 	case MTLPixelFormatR16Sint: case MTLPixelFormatRG8Snorm: case MTLPixelFormatRG8Uint: case MTLPixelFormatRG8Sint:
+	case MTLPixelFormatRG8Unorm_sRGB: case MTLPixelFormatA1BGR5Unorm: case MTLPixelFormatABGR4Unorm: case MTLPixelFormatBGR5A1Unorm:
 		return 2;
 	case MTLPixelFormatRGBA16Float: case MTLPixelFormatRG32Float: case MTLPixelFormatBGRA10_XR:
 	case MTLPixelFormatBGRA10_XR_sRGB: case MTLPixelFormatDepth32Float_Stencil8: case MTLPixelFormatRGBA16Unorm:
@@ -67,8 +69,8 @@ lv_block(MTLPixelFormat f, NSUInteger *bw, NSUInteger *bh, NSUInteger *bb)
 	} else if (v >= 170 && v <= 183) {      /* EAC / ETC2: 4x4, 8 or 16 bytes */
 		*bw = *bh = 4;
 		*bb = (v >= 174 && v <= 179) ? 16 : 8;
-	} else if ((v >= 186 && v <= 200) || (v >= 204 && v <= 218)) {
-		NSUInteger i = v >= 204 ? v - 204 : v - 186;
+	} else if ((v >= 186 && v <= 200) || (v >= 204 && v <= 218) || (v >= 222 && v <= 236)) {   /* sRGB, LDR, HDR */
+		NSUInteger i = v >= 222 ? v - 222 : v >= 204 ? v - 204 : v - 186;
 		if (astc[i][0] != 0) {
 			*bw = astc[i][0];
 			*bh = astc[i][1];
@@ -233,7 +235,149 @@ typedef struct {
  */
 static bool lv_heaplog(void);
 
+/*
+ * A program's block, kept with the C runtime only, as Apple's drivers do: .NET's games build theirs by hand and leave out
+ * the class, and any message to one (copy, retain) crashes (osu!, at its first frame).
+ */
+extern void *_Block_copy(const void *);
+extern void _Block_release(const void *);
+
+@interface LVHandler : NSObject {
+@public
+	void *_block;
+}
+@end
+
+@implementation LVHandler
+- (void)dealloc
+{
+	_Block_release(_block);
+}
+@end
+
+static LVHandler *
+lv_handler(const void *block)
+{
+	LVHandler *h = [LVHandler new];
+	h->_block = _Block_copy(block);
+	return h;
+}
+
+/* (the time base of CACurrentMediaTime) */
+static CFTimeInterval
+lv_now(void)
+{
+	return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
+}
+
+static void
+lv_call_notify(LVHandler *h, id event, uint64_t v)
+{
+	struct block { void *isa; int flags, reserved; void (*invoke)(const void *, id, uint64_t); };
+	((struct block *)h->_block)->invoke(h->_block, event, v);
+}
+
+static void
+lv_call_handlers(NSArray *list, id arg)
+{
+	struct block { void *isa; int flags, reserved; void (*invoke)(const void *, id); };
+	for (LVHandler *h in list) {
+		((struct block *)h->_block)->invoke(h->_block, arg);
+	}
+}
+
+/*
+ * Buffers on the program's own memory (newBufferWithBytesNoCopy:). The GPU cannot see that memory, so it has a copy: what the program
+ * changed since is copied before a commit's work, in pieces of 16 KB told by their sums, and what the GPU wrote goes back after
+ * it. All of those used in the last commits are looked at, whichever command buffer uses them.
+ */
+#define LV_USER_PIECE 16384u
+extern volatile unsigned lv_commits;
+static os_unfair_lock lv_users_lock = OS_UNFAIR_LOCK_INIT;
+static NSHashTable *lv_users;
+static _Atomic unsigned lv_nusers;
+
+static uint64_t
+lv_sum(const uint8_t *p, size_t n)
+{
+	uint64_t h[4] = { 1, 2, 3, 4 };
+	for (; n >= 32; n -= 32, p += 32) {
+		uint64_t w[4];
+		memcpy(w, p, 32);
+		for (unsigned i = 0; i < 4; i++) {
+			h[i] = (h[i] ^ w[i]) * 0x9e3779b97f4a7c15ull;
+			h[i] ^= h[i] >> 29;
+		}
+	}
+	for (; n != 0; n--) {
+		h[0] = (h[0] ^ *p++) * 0x100000001b3ull;
+	}
+	return (h[0] ^ h[1] * 3) + (h[2] ^ h[3] * 5) * 7;
+}
+
+static inline void
+lv_user_used(__unsafe_unretained LVBuffer *b)
+{
+	if (b->_user != NULL) {
+		b->_usedAt = lv_commits;
+	}
+}
+
+static NSArray<LVBuffer *> *
+lv_users_now(void)
+{
+	NSMutableArray *a = [NSMutableArray array];
+	os_unfair_lock_lock(&lv_users_lock);
+	for (LVBuffer *b in lv_users) {
+		if (lv_commits - b->_usedAt < 240) {
+			[a addObject:b];
+		}
+	}
+	os_unfair_lock_unlock(&lv_users_lock);
+	return a;
+}
+
 @implementation LVBuffer
+- (instancetype)initWithDevice:(id<MTLDevice>)device user:(void *)p length:(NSUInteger)length options:(MTLResourceOptions)options
+                        freed:(const void *)block
+{
+	if (p == NULL || length == 0) {
+		return nil;
+	}
+	if ((self = [self initWithDevice:device length:length options:options bytes:p])) {
+		if (block != NULL) {
+			_userFree = lv_handler(block);
+			_userAt = p;
+		}
+		_sums = calloc((length + LV_USER_PIECE - 1) / LV_USER_PIECE, sizeof(*_sums));
+		if (_sums != NULL && _gpu != NULL && lv_gpu()->buffer_seen != NULL) {
+			_user = p;
+			_usedAt = lv_commits;
+			lv_gpu()->buffer_seen(_gpu);
+			os_unfair_lock_lock(&lv_users_lock);
+			lv_users = lv_users ?: [NSHashTable weakObjectsHashTable];
+			[lv_users addObject:self];
+			os_unfair_lock_unlock(&lv_users_lock);
+			lv_nusers++;
+		}
+	}
+	return self;
+}
+
+/* the program's changes to the GPU */
+- (void)lv_userIn
+{
+	const uint8_t *p = _user;
+	for (NSUInteger at = 0, i = 0; at < _length; at += LV_USER_PIECE, i++) {
+		const size_t n = MIN((NSUInteger)LV_USER_PIECE, _length - at);
+		const uint64_t sum = lv_sum(p + at, n);
+		if (sum != _sums[i]) {
+			memcpy((uint8_t *)_mem + at, p + at, n);
+			_sums[i] = sum;
+		}
+	}
+}
+
 - (instancetype)initWithDevice:(id<MTLDevice>)device length:(NSUInteger)length options:(MTLResourceOptions)options
                          bytes:(const void *)bytes
 {
@@ -297,6 +441,9 @@ static bool lv_heaplog(void);
 
 - (void)dealloc
 {
+	if (_known) {
+		lv_handle_gone((uintptr_t)_mem);
+	}
 	if (_freeWhenDone) {
 		free(_mem);
 	}
@@ -306,9 +453,18 @@ static bool lv_heaplog(void);
 	if (_surface != NULL) {
 		CFRelease(_surface);
 	}
+	if (_user != NULL) {
+		lv_nusers--;
+	}
+	if (_userFree != nil) {
+		struct block { void *isa; int flags, reserved; void (*invoke)(const void *, void *, NSUInteger); };
+		const struct block *const b = ((LVHandler *)_userFree)->_block;
+		b->invoke(b, _userAt, _length);
+	}
+	free(_sums);
 }
 
-- (lvmtl_res *)lv_gpuRes { (void)[self lv_back]; return _gpu; }
+- (lvmtl_res *)lv_gpuRes { (void)[self lv_back]; lv_user_used(self); return _gpu; }
 
 /* the surface's bytes into the GPU's copy, when the surface changed since the copy was made or written back */
 - (void)lv_surfaceIn
@@ -329,6 +485,15 @@ static bool lv_heaplog(void);
 /* the GPU's copy back into the surface (after the kernels that may have written it) */
 - (void)lv_surfaceOut
 {
+	if (_user != NULL) {
+		for (NSUInteger at = 0, i = 0; at < _length; at += LV_USER_PIECE, i++) {
+			const size_t n = MIN((NSUInteger)LV_USER_PIECE, _length - at);
+			memcpy((uint8_t *)_user + at, (const uint8_t *)_mem + at, n);
+			_sums[i] = lv_sum((const uint8_t *)_user + at, n);
+		}
+		_behind = false;
+		return;
+	}
 	if (_surface == NULL || [self lv_back] == NULL) {
 		return;
 	}
@@ -342,7 +507,23 @@ static bool lv_heaplog(void);
 	_surfaceSeed = IOSurfaceGetSeed(_surface);      /* (what the surface holds is the GPU's copy) */
 }
 
-- (void *)contents { return _surface != NULL ? IOSurfaceGetBaseAddress(_surface) : [self lv_back]; }
+- (void *)contents
+{
+	if (_surface != NULL) {
+		return IOSurfaceGetBaseAddress(_surface);
+	}
+	if (_user != NULL) {
+		return _user;
+	}
+	void *m = [self lv_back];
+	if (!_seen) {
+		_seen = YES;
+		if (_gpu != NULL && lv_gpu()->buffer_seen != NULL) {
+			lv_gpu()->buffer_seen(_gpu);
+		}
+	}
+	return m;
+}
 - (NSUInteger)allocatedSize { return _length; }
 - (MTLStorageMode)storageMode { return MTLStorageModeShared; }
 - (MTLCPUCacheMode)cpuCacheMode { return MTLCPUCacheModeDefaultCache; }
@@ -367,7 +548,7 @@ static bool lv_heaplog(void);
 	(void)bpi;
 	return [self newTextureWithDescriptor:d offset:offset bytesPerRow:bpr];
 }
-- (uint64_t)gpuAddress { return (uint64_t)(uintptr_t)[self lv_back]; }
+- (uint64_t)gpuAddress { return lv_handle_buffer(self); }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { (void)state; return MTLPurgeableStateNonVolatile; }
 - (BOOL)isAliasable { return NO; }
 - (void)makeAliasable { }
@@ -401,6 +582,7 @@ static bool lv_heaplog(void);
 			if (_rowBytes == 0) {
 				_rowBytes = IOSurfaceGetBytesPerRow(surface);
 			}
+			[self lv_apartFor:d];
 		} else {
 			NSUInteger bw, bh, bb;
 			lv_block(_pixelFormat, &bw, &bh, &bb);
@@ -413,6 +595,70 @@ static bool lv_heaplog(void);
 		}
 	}
 	return self;
+}
+
+/*
+ * A texture of a surface that is drawn apart from it, and copied there when the command buffer is committed. When the screen lies on
+ * its side the surfaces shown stay upright, and CoreAnimation asks for textures that lie on them turned (MTLTextureDescriptor's
+ * rotation), for itself and for the CAMetalLayer of the app in front; an Apple GPU writes its tiles out turned. Every other drawable
+ * is drawn so too: tiled and compressed is faster with pictures of many layers (PPSSPP: 40 -> 52 fps). lv_metal_apart=1: only the
+ * turned ones, 0: none.
+ */
+- (void)lv_apartFor:(MTLTextureDescriptor *)d
+{
+	static int mode = -1;
+	static SEL rotation, drawable;
+	if (mode < 0) {
+		rotation = sel_registerName("rotation");
+		drawable = sel_registerName("isDrawable");
+		mode = lv_bootarg("lv_metal_apart", 2);
+	}
+	if (mode == 0 || _textureType != MTLTextureType2D || IOSurfaceGetPlaneCount(_iosurface) > 1 || lv_bpp(_pixelFormat) == 0 ||
+	    ![d respondsToSelector:rotation]) {
+		return;
+	}
+	_turn = (uint8_t)(((NSUInteger (*)(id, SEL))objc_msgSend)(d, rotation) & 3);
+	_apart = _turn != 0 || (mode == 2 && _width * _height >= 200000 && (_usage == MTLTextureUsageUnknown || (_usage & MTLTextureUsageRenderTarget)) &&
+	    [d respondsToSelector:drawable] && ((BOOL (*)(id, SEL))objc_msgSend)(d, drawable));
+}
+
+/* (its first use; format: what the surface holds) */
+- (BOOL)lv_apart:(const struct lvmtl_api *)g format:(MTLPixelFormat)format
+{
+	const bool srgb = format == MTLPixelFormatBGRA8Unorm_sRGB || format == MTLPixelFormatRGBA8Unorm_sRGB;
+	const unsigned plain = (unsigned)format - (srgb ? 1 : 0);
+	const bool side = (_turn & 1) != 0;
+	if (g->texture_turn == NULL) {
+		return NO;
+	}
+	_shown = g->texture_iosurface(IOSurfaceGetID(_iosurface), plain, (unsigned)(side ? _height : _width), (unsigned)(side ? _width : _height));
+	_own = _shown != NULL ? g->texture_create(plain, MTLTextureType2D, (unsigned)_width, (unsigned)_height, 1, 1, 1,
+	    (unsigned)(MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | (_usage & MTLTextureUsageShaderWrite))) : NULL;
+	_gpu = _own != NULL && srgb ? g->texture_view(_own, 0, 1, 0, 1, (unsigned)format) : _own;
+	static _Atomic unsigned told;
+	if (atomic_fetch_add(&told, 1) < 8) {
+		fprintf(stderr, "LVMetal: %lux%lu fmt %lu on IOSurface %u, turned %u: drawn apart%s\n", (unsigned long)_width, (unsigned long)_height,
+		    (unsigned long)format, IOSurfaceGetID(_iosurface), _turn, _gpu != NULL ? "" : ": no");
+	}
+	if (_gpu == NULL) {
+		return NO;
+	}
+	g->texture_zero(_own);
+	return YES;
+}
+
++ (void)lv_ownOut:(NSArray *)list
+{
+	const struct lvmtl_api *g = lv_gpu();
+	for (LVTexture *t in list) {
+		const bool side = (t->_turn & 1) != 0;
+		const unsigned w = (unsigned)(side ? t->_height : t->_width), h = (unsigned)(side ? t->_width : t->_height);
+		if (t->_turn != 0) {
+			g->texture_turn(t->_shown, t->_own, t->_turn, 0, 0, w, h);
+		} else {
+			g->texture_copy_box(t->_shown, 0, 0, 0, 0, t->_own, 0, 0, 0, 0, w, h);
+		}
+	}
 }
 
 /* a linear texture on a buffer's memory (the camera pipeline's): rows of bpr bytes, the buffer kept alive */
@@ -453,6 +699,12 @@ static bool lv_heaplog(void);
 	}
 	if (_gpu != NULL && !_gpuShared) {
 		lv_gpu()->res_destroy(_gpu);
+	}
+	if (_own != NULL && _own != _gpu) {
+		lv_gpu()->res_destroy(_own);
+	}
+	if (_shown != NULL) {
+		lv_gpu()->res_destroy(_shown);
 	}
 }
 
@@ -580,8 +832,10 @@ lv_swizzle(const struct lvmtl_api *g, lvmtl_res *r, MTLTextureSwizzleChannels c)
 	@synchronized (self) {
 		if (!_gpuTried) {
 			_gpuTried = YES;
-			if (_iosurface != NULL && (_gpu = lv_canvas_for(g, _iosurface, _pixelFormat, _width, _height)) != NULL) {
+			if (_iosurface != NULL && (_gpu = lv_canvas_for(g, _iosurface, _pixelFormat, _width, _height, _turn,
+			    (_usage & MTLTextureUsageRenderTarget) != 0)) != NULL) {
 				_canvas = _gpuShared = YES;
+				_apart = NO;
 			} else if (_pixelFormat == 500 && _iosurface != NULL && IOSurfaceGetPlaneCount(_iosurface) == 2) {
 				[self lv_yuvPlanes:g];
 			} else if (_iosurface != NULL) {
@@ -594,7 +848,12 @@ lv_swizzle(const struct lvmtl_api *g, lvmtl_res *r, MTLTextureSwizzleChannels c)
 				if (gfmt >= 552 && gfmt <= 555 && IOSurfaceGetPixelFormat(_iosurface) == 'BGRA') {
 					gfmt = (gfmt == 553 || gfmt == 555) ? MTLPixelFormatBGRA8Unorm_sRGB : MTLPixelFormatBGRA8Unorm;
 				}
-				_gpu = g->texture_iosurface(IOSurfaceGetID(_iosurface), gfmt, (unsigned)_width, (unsigned)_height);
+				if (_apart && ![self lv_apart:g format:gfmt]) {
+					_apart = NO;
+				}
+				if (!_apart) {
+					_gpu = g->texture_iosurface(IOSurfaceGetID(_iosurface), gfmt, (unsigned)_width, (unsigned)_height);
+				}
 				if (_gpu == NULL && _textureType == MTLTextureType2D && _pixelFormat == 540 &&
 				    IOSurfaceGetPlaneCount(_iosurface) == 2) {
 					/*
@@ -723,6 +982,7 @@ lv_swizzle(const struct lvmtl_api *g, lvmtl_res *r, MTLTextureSwizzleChannels c)
 /* the staged textures that the command buffer being committed on this thread has written (-[LVCommandBuffer commit]). One
  * list for all the threads let one copy back a picture that another had only begun to draw. */
 static __thread void *lv_staged_written;
+static __thread void *lv_own_written;          /* the same for pictures drawn apart (_own) */
 /*
  * tulip: this thread's commit draws on a surface of a still picture's size. iOS hands that to the encoder right after the
  * commit and leaves the wait to the kernel, which here knows nothing of the GPU's work: the first photo after a boot (its
@@ -932,6 +1192,12 @@ lv_diag_check(id enc, const struct lvmtl_api *g)
 			}
 		}
 	}
+	if (_own != NULL && lv_own_written != NULL) {
+		NSMutableArray *list = (__bridge NSMutableArray *)lv_own_written;
+		if (![list containsObject:self]) {
+			[list addObject:self];
+		}
+	}
 	if (_staged && lv_staged_written != NULL) {
 		NSMutableArray *list = (__bridge NSMutableArray *)lv_staged_written;
 		if (![list containsObject:self]) {
@@ -1076,7 +1342,7 @@ lv_map_make(const uint8_t *px, size_t rowBytes, unsigned w, unsigned h)
 /* what the texture holds is on the GPU, and the CPU's copy (if there is one at all) is behind it */
 - (lvmtl_res *)lv_onGPU
 {
-	return _iosurface == NULL && _memOwner == nil && _gpu != NULL && (_gpuWritten || _mem == NULL) ? [self lv_gpuRes] : NULL;
+	return (_iosurface == NULL || _apart) && _memOwner == nil && _gpu != NULL && (_gpuWritten || _mem == NULL) ? [self lv_gpuRes] : NULL;
 }
 
 - (IOSurfaceRef)iosurface { return _iosurface; }
@@ -1118,8 +1384,9 @@ lv_map_make(const uint8_t *px, size_t rowBytes, unsigned w, unsigned h)
 		    (unsigned long)region.size.width, (unsigned long)region.size.height, (unsigned long)level, (unsigned long)slice,
 		    (unsigned long)_pixelFormat, (unsigned long)_width, (unsigned long)_height, (__bridge void *)self]);
 	}
-	if (bytes != NULL && level != 0 && level < _mipmapLevelCount && _iosurface == NULL && _memOwner == nil) {
-		/* (the CPU's copy has the first level only: the others go straight to the GPU's texture) */
+	const BOOL whole = _pixelFormat >= MTLPixelFormatPVRTC_RGB_2BPP && _pixelFormat <= MTLPixelFormatPVRTC_RGBA_4BPP_sRGB;
+	if (bytes != NULL && (level != 0 || whole) && level < _mipmapLevelCount && _iosurface == NULL && _memOwner == nil) {
+		/* (the CPU's copy has the first level only: the others go straight to the GPU's texture; and PVRTC, which has no rows) */
 		lvmtl_res *r = [self lv_gpuRes];
 		if (r != NULL) {
 			NSUInteger bw, bh, bb;
@@ -1154,10 +1421,11 @@ lv_map_make(const uint8_t *px, size_t rowBytes, unsigned w, unsigned h)
 	}
 	NSUInteger ox = region.origin.x / bw * bb, oy = region.origin.y / bh, rows = (region.size.height + bh - 1) / bh;
 	NSUInteger w = MIN((region.size.width + bw - 1) / bw * bb, _rowBytes - ox);
+	const NSUInteger from = bpr != 0 ? bpr : (region.size.width + bw - 1) / bw * bb;       /* (PVRTC's is always 0) */
 	for (NSUInteger z = 0; z < planes; z++) {
 		uint8_t *to = base + _rowBytes * _rows * (first + z);
 		for (NSUInteger y = 0; y < rows && oy + y < _rows; y++) {
-			memcpy(to + (oy + y) * _rowBytes + ox, (const uint8_t *)bytes + z * bpi + y * bpr, MIN(w, bpr ? bpr : w));
+			memcpy(to + (oy + y) * _rowBytes + ox, (const uint8_t *)bytes + z * bpi + y * from, MIN(w, from));
 		}
 	}
 	@synchronized (self) {          /* (-lv_gpuRes of another thread is not to call it ready in between) */
@@ -1214,6 +1482,11 @@ lv_map_make(const uint8_t *px, size_t rowBytes, unsigned w, unsigned h)
 	NSUInteger w = MIN((region.size.width + bw - 1) / bw * bb, _rowBytes - ox);
 	for (NSUInteger z = 0; z < planes; z++) {
 		const uint8_t *from = base + _rowBytes * _rows * (first + z);
+		/* the CPU caches a surface, and the kernel empties that cache only at a lock, which a program need not take here (WebGL's
+		 * readPixels: 64 bytes here and there were of the picture before) */
+		if (_iosurface != NULL && rows != 0 && oy < _rows) {
+			lv_dcache_flush((void *)(from + oy * _rowBytes + ox), (MIN(rows, _rows - oy) - 1) * _rowBytes + w);
+		}
 		for (NSUInteger y = 0; y < rows && oy + y < _rows; y++) {
 			memcpy((uint8_t *)out + z * bpi + y * bpr, from + (oy + y) * _rowBytes + ox, MIN(w, bpr ? bpr : w));
 		}
@@ -1238,6 +1511,20 @@ lv_integer(MTLPixelFormat f)
 	switch ((NSUInteger)f) {
 	case 13: case 14: case 23: case 24: case 33: case 34: case 53: case 54: case 63: case 64: case 73: case 74: case 91:
 	case 103: case 104: case 113: case 114: case 123: case 124:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/* colours that are not compressed, of formats the GPU has: with MTLTextureUsagePixelFormatView one may be seen as another of its size */
+static bool
+lv_viewable(MTLPixelFormat f)
+{
+	switch ((NSUInteger)f) {
+	case 10: case 11: case 12: case 13: case 14: case 20: case 22: case 23: case 24: case 25: case 30: case 31: case 32: case 33: case 34:
+	case 53: case 54: case 55: case 60: case 62: case 63: case 64: case 65: case 70: case 71: case 72: case 73: case 74: case 80: case 81:
+	case 90: case 103: case 104: case 105: case 110: case 112: case 113: case 114: case 115: case 123: case 124: case 125:
 		return true;
 	default:
 		return false;
@@ -1270,9 +1557,13 @@ lv_srgb_pair(MTLPixelFormat a, MTLPixelFormat b)
 {
 	/* (of the other formats an sRGB one and its plain twin are views of each other; the rest are still the texture's own) */
 	const bool srgb = lv_srgb_pair(pixelFormat, _pixelFormat);
-	const bool bits = srgb || (pixelFormat != _pixelFormat && lv_integer(pixelFormat) != lv_integer(_pixelFormat) &&
+	/* the stencil of a texture that has depth too (X32_Stencil8, X24_Stencil8) */
+	const bool stencil = (pixelFormat == 261 && _pixelFormat == 260) || (pixelFormat == 262 && _pixelFormat == 255);
+	const bool other = (_usage & MTLTextureUsagePixelFormatView) && pixelFormat != _pixelFormat && lv_viewable(pixelFormat) &&
+	    lv_viewable(_pixelFormat) && lv_bpp(pixelFormat) == lv_bpp(_pixelFormat);
+	const bool bits = srgb || stencil || other || (pixelFormat != _pixelFormat && lv_integer(pixelFormat) != lv_integer(_pixelFormat) &&
 	    lv_bpp(pixelFormat) == lv_bpp(_pixelFormat));
-	if (bits && (_iosurface != NULL || _memOwner != nil) && _mipmapLevelCount == 1 && _slices == 1) {
+	if (bits && ((_iosurface != NULL && !_apart) || _memOwner != nil) && _mipmapLevelCount == 1 && _slices == 1) {
 		/* on a surface or a buffer: one more texture on that memory */
 		MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pixelFormat width:_width height:_height
 		    mipmapped:NO];
@@ -1281,9 +1572,9 @@ lv_srgb_pair(MTLPixelFormat a, MTLPixelFormat b)
 		return _iosurface != NULL ? [[LVTexture alloc] initWithDevice:self.device descriptor:d iosurface:_iosurface plane:_iosurfacePlane]
 		    : [[LVTexture alloc] initWithDevice:self.device descriptor:d memory:_mem bytesPerRow:_rowBytes owner:_memOwner];
 	}
-	const bool can = _iosurface == NULL && _memOwner == nil && levels.length != 0 && slices.length != 0 &&
+	const bool can = (_iosurface == NULL || _apart) && _memOwner == nil && levels.length != 0 && slices.length != 0 &&
 	    NSMaxRange(levels) <= _mipmapLevelCount && NSMaxRange(slices) <= _slices && _textureType != MTLTextureType3D &&
-	    (!bits || srgb || (_usage & MTLTextureUsageShaderWrite) || !(_usage & MTLTextureUsageRenderTarget));        /* (a target may be compressed) */
+	    (!bits || srgb || stencil || other || (_usage & MTLTextureUsageShaderWrite) || !(_usage & MTLTextureUsageRenderTarget));        /* (a target may be compressed) */
 	if (levels.location == 0 && slices.location == 0 && !bits) {
 		return self;
 	}
@@ -1306,7 +1597,7 @@ lv_srgb_pair(MTLPixelFormat a, MTLPixelFormat b)
 		return v;
 	}
 	LVTexture *t;
-	if (_iosurface != NULL) {
+	if (_iosurface != NULL && !_apart) {
 		MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:v.pixelFormat width:_width height:_height
 		    mipmapped:NO];
 		d.usage = _usage;
@@ -1411,10 +1702,31 @@ lv_srgb_pair(MTLPixelFormat a, MTLPixelFormat b)
 	}
 	return self;
 }
+- (void *)lv_bit:(unsigned)n
+{
+	@synchronized (self) {
+		if (_bits[n] == NULL && _cso != NULL) {
+			struct lvmtl_depth_desc dd = _dd;
+			if (dd.write && dd.compare != 7 /* Always */) {
+				dd.compare = 2;         /* Equal: the first draw has put this very depth there */
+			}
+			dd.write = 0;
+			dd.st[0].write_mask &= 1u << n;
+			dd.st[1].write_mask &= 1u << n;
+			_bits[n] = lv_gpu()->depth_create(&dd);
+		}
+		return _bits[n];
+	}
+}
 - (void)dealloc
 {
 	if (_cso != NULL) {
 		lv_gpu()->state_destroy(_cso, 2);
+	}
+	for (unsigned n = 0; n < 8; n++) {
+		if (_bits[n] != NULL) {
+			lv_gpu()->state_destroy(_bits[n], 2);
+		}
 	}
 }
 @end
@@ -1422,9 +1734,25 @@ lv_srgb_pair(MTLPixelFormat a, MTLPixelFormat b)
 @implementation LVFence
 @end
 
+/* a wait for an event that nobody has promised holds its queue back (LVCommandQueue lv_go): these are looked at again */
+static os_unfair_lock lv_order_lock = OS_UNFAIR_LOCK_INIT;
+static NSHashTable *lv_held;
+
+static void
+lv_held_go(void)
+{
+	os_unfair_lock_lock(&lv_order_lock);
+	NSArray *qs = lv_held.count != 0 ? lv_held.allObjects : nil;
+	os_unfair_lock_unlock(&lv_order_lock);
+	for (LVCommandQueue *q in qs) {
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{ [q lv_go]; });
+	}
+}
+
 @implementation LVSharedEvent {
 	NSCondition *_changed;
 	uint64_t _value;
+	_Atomic uint64_t _promise;       /* what it is, or will be when the work that is committed is done */
 	NSMutableArray *_waiting;        /* @[ value, queue, block ] */
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)device
@@ -1444,8 +1772,18 @@ lv_srgb_pair(MTLPixelFormat a, MTLPixelFormat b)
 	return v;
 }
 
+- (void)lv_promise:(uint64_t)v
+{
+	uint64_t was = _promise;
+	while (was < v && !atomic_compare_exchange_weak(&_promise, &was, v)) {
+	}
+	lv_held_go();
+}
+- (BOOL)lv_promised:(uint64_t)v { return _promise >= v; }
+
 - (void)setSignaledValue:(uint64_t)v
 {
+	[self lv_promise:v];
 	NSMutableArray *reached = [NSMutableArray array];
 	[_changed lock];
 	_value = v;
@@ -1458,23 +1796,24 @@ lv_srgb_pair(MTLPixelFormat a, MTLPixelFormat b)
 	[_changed broadcast];
 	[_changed unlock];
 	for (NSArray *w in reached) {
-		MTLSharedEventNotificationBlock block = w[2];
-		dispatch_async(w[1], ^{ block(self, v); });
+		LVHandler *h = w[2];
+		dispatch_async(w[1], ^{ lv_call_notify(h, self, v); });
 	}
 }
 
-- (void)notifyListener:(MTLSharedEventListener *)listener atValue:(uint64_t)value block:(MTLSharedEventNotificationBlock)block
+- (void)notifyListener:(MTLSharedEventListener *)listener atValue:(uint64_t)value
+                 block:(__unsafe_unretained MTLSharedEventNotificationBlock)block
 {
 	dispatch_queue_t q = listener.dispatchQueue ?: dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
-	block = [block copy];
+	LVHandler *h = lv_handler((__bridge void *)block);
 	[_changed lock];
 	const uint64_t now = _value;
 	if (now < value) {
-		[_waiting addObject:@[ @(value), q, block ]];
+		[_waiting addObject:@[ @(value), q, h ]];
 	}
 	[_changed unlock];
 	if (now >= value) {
-		dispatch_async(q, ^{ block(self, now); });
+		dispatch_async(q, ^{ lv_call_notify(h, self, now); });
 	}
 }
 
@@ -1528,6 +1867,36 @@ lv_srgb_pair(MTLPixelFormat a, MTLPixelFormat b)
 
 static unsigned lv_image_slots(const struct lvmc_rec *rec, const uint8_t *map);
 
+/* its vertex function as a kernel: the function's constants and what the vertex descriptor says of [[stage_in]] */
+static LVAirShader *
+lv_vertex_kernel(MTLRenderPipelineDescriptor *d)
+{
+	NSMutableData *const specs = [lv_function_specs(d.vertexFunction) mutableCopy] ?: [NSMutableData data];
+	struct lvmtl_spec s = { .id = LVMTL_SPEC_VERTEX, .bits = 1 };
+	[specs appendBytes:&s length:sizeof(s)];
+	MTLVertexDescriptor *const vd = d.vertexDescriptor;
+	uint32_t used = 0;
+	for (unsigned i = 0; i < 31 && vd != nil; i++) {
+		MTLVertexAttributeDescriptor *a = vd.attributes[i];
+		if (a != nil && a.format != MTLVertexFormatInvalid && a.bufferIndex < 31) {
+			s.id = LVMTL_SPEC_ATTR + i;
+			s.bits = (uint8_t)a.format | (uint64_t)a.bufferIndex << 8 | (uint64_t)a.offset << 32;
+			[specs appendBytes:&s length:sizeof(s)];
+			used |= 1u << a.bufferIndex;
+		}
+	}
+	for (unsigned i = 0; i < 31; i++) {
+		if (used & (1u << i)) {
+			MTLVertexBufferLayoutDescriptor *l = vd.layouts[i];
+			s.id = LVMTL_SPEC_LAYOUT + i;
+			s.bits = (uint32_t)l.stride | (uint64_t)l.stepFunction << 32 | (uint64_t)MIN(l.stepRate, 0xffffffu) << 40;
+			[specs appendBytes:&s length:sizeof(s)];
+		}
+	}
+	LVAirShader *const v = lv_air_shader(d.vertexFunction, specs);
+	return v != nil && v->_info.rec.stage == 2 && lv_air_cso(v, nil) != NULL ? v : nil;
+}
+
 @implementation LVPipeline
 - (instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(MTLRenderPipelineDescriptor *)d
 {
@@ -1567,6 +1936,12 @@ static unsigned lv_image_slots(const struct lvmc_rec *rec, const uint8_t *map);
 				}
 			}
 		}
+		if (d.vertexFunction != nil && !d.rasterizationEnabled) {
+			_vertices = lv_vertex_kernel(d);
+			fprintf(stderr, "LVMetal: pipeline %s: rasterizes nothing, vertices as a kernel's threads: %s\n", _names.UTF8String,
+			    _vertices != nil ? "yes" : "no");
+			return self;
+		}
 		_rec[0] = lv_shader_rec(d.vertexFunction.name, 0);
 		_rec[1] = lv_shader_rec(d.fragmentFunction.name, 1);
 		for (int st = 0; st < 2; st++) {
@@ -1598,6 +1973,9 @@ static unsigned lv_image_slots(const struct lvmc_rec *rec, const uint8_t *map);
 					_rec[st] = &_air[st]->_info.rec;
 					_map[st] = _fspecs[st] = nil;
 					memcpy(_emb[st], _air[st]->_emb, sizeof(_emb[st]));
+				}
+				if (f->_info.stencil) {
+					[self lv_stencilBits:d.fragmentFunction];
 				}
 			}
 		}
@@ -1708,6 +2086,27 @@ static unsigned lv_image_slots(const struct lvmc_rec *rec, const uint8_t *map);
 	}
 	return self;
 }
+- (void)lv_stencilBits:(id<MTLFunction>)fn
+{
+	NSMutableArray *const all = [NSMutableArray array];
+	for (unsigned n = 0; n < 8; n++) {
+		NSMutableData *const specs = [lv_function_specs(fn) mutableCopy] ?: [NSMutableData data];
+		const struct lvmtl_spec s = { .id = LVMTL_SPEC_STENCIL, .bits = n + 1 };
+		[specs appendBytes:&s length:sizeof(s)];
+		LVAirShader *const f = lv_air_shader(fn, specs);
+		void *const cso = f != nil && memcmp(&f->_info.rec, &_air[1]->_info.rec, sizeof(f->_info.rec)) == 0 ? lv_air_cso(f, _air[0]) : NULL;
+		if (cso == NULL) {
+			fprintf(stderr, "LVMetal: pipeline %s: the stencil its fragment function makes is not written\n", _names.UTF8String);
+			memset(_bit, 0, sizeof(_bit));
+			return;
+		}
+		_bit[n] = cso;
+		[all addObject:f];
+	}
+	_bitAir = all;
+	const struct lvmtl_blend_desc none = { .alpha_to_coverage = 0 };
+	_noColour = lv_gpu()->blend_create(&none);
+}
 - (BOOL)lv_drawable { return _shader[0] != NULL && _shader[1] != NULL && _blend != NULL; }
 - (void)dealloc
 {
@@ -1721,6 +2120,9 @@ static unsigned lv_image_slots(const struct lvmc_rec *rec, const uint8_t *map);
 				g->state_destroy(_emb[st][e], 0);
 			}
 		}
+	}
+	if (_noColour != NULL) {
+		g->state_destroy(_noColour, 1);
 	}
 	if (_blend != NULL) {
 		g->state_destroy(_blend, 1);
@@ -1879,6 +2281,7 @@ lv_buf_gpu(__unsafe_unretained id o)
 	if (o != nil && object_getClass(o) == ours) {
 		__unsafe_unretained LVBuffer *b = o;
 		if (atomic_load_explicit(&b->_backed, memory_order_acquire) != NULL) {
+			lv_user_used(b);
 			return b->_gpu;
 		}
 	}
@@ -2098,9 +2501,10 @@ lv_keep(__unsafe_unretained LVRenderEncoder *e, __unsafe_unretained id o)
 	[self setFragmentSamplerStates:st withRange:r];
 }
 /* what a pass leaves is always kept, work runs in the order of its encoding, all memory is there at any time */
-- (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i { (void)a; (void)i; }
-- (void)setDepthStoreAction:(MTLStoreAction)a { (void)a; }
-- (void)setStencilStoreAction:(MTLStoreAction)a { (void)a; }
+/* (the pass is the encoder's own copy; it runs at commit) */
+- (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i { if (i < 8) { self.pass.colorAttachments[i].storeAction = a; } }
+- (void)setDepthStoreAction:(MTLStoreAction)a { self.pass.depthAttachment.storeAction = a; }
+- (void)setStencilStoreAction:(MTLStoreAction)a { self.pass.stencilAttachment.storeAction = a; }
 - (void)setColorStoreActionOptions:(MTLStoreActionOptions)o atIndex:(NSUInteger)i { (void)o; (void)i; }
 - (void)setDepthStoreActionOptions:(MTLStoreActionOptions)o { (void)o; }
 - (void)setStencilStoreActionOptions:(MTLStoreActionOptions)o { (void)o; }
@@ -2132,7 +2536,25 @@ lv_keep(__unsafe_unretained LVRenderEncoder *e, __unsafe_unretained id o)
 {
 	(void)r; (void)n; (void)a; (void)b;
 }
-- (void)setVisibilityResultMode:(MTLVisibilityResultMode)m offset:(NSUInteger)o { (void)m; (void)o; }
+- (void)setVisibilityResultMode:(MTLVisibilityResultMode)m offset:(NSUInteger)o
+{
+	if (m == 0 /* Disabled */ || self.pass.visibilityResultBuffer == nil) {
+		_visibleAt = 0;
+		return;
+	}
+	const uint32_t at = (uint32_t)o;
+	_visible = _visible ?: [NSMutableData data];
+	const uint32_t *all = _visible.bytes;
+	const NSUInteger n = _visible.length / 4;
+	NSUInteger i = 0;
+	while (i < n && all[i] != at) {
+		i++;
+	}
+	if (i == n) {
+		[_visible appendBytes:&at length:4];
+	}
+	_visibleAt = o + 1;
+}
 - (void)setVertexAmplificationCount:(NSUInteger)n viewMappings:(const MTLVertexAmplificationViewMapping *)m { (void)n; (void)m; }
 - (NSUInteger)tileWidth { return 0; }
 - (NSUInteger)tileHeight { return 0; }
@@ -2140,11 +2562,106 @@ lv_keep(__unsafe_unretained LVRenderEncoder *e, __unsafe_unretained id o)
 - (void)popDebugGroup { }
 - (void)insertDebugSignpost:(NSString *)s { (void)s; }
 
+/* a draw that rasterizes nothing: a dispatch, in its place among the draws */
+- (void)lv_vertices:(NSUInteger)start count:(NSUInteger)count instances:(NSUInteger)n
+{
+	__unsafe_unretained LVAirShader *const air = _pipe->_vertices;
+	const struct lvmc_rec *const rec = &air->_info.rec;
+	void *const shader = lv_air_cso(air, nil);
+	struct lv_rec *const out = shader != NULL && count != 0 && n != 0 ? lv_rec_next(&_recs) : NULL;
+	if (out == NULL) {
+		return;
+	}
+	NSMutableData *const data = [NSMutableData dataWithLength:sizeof(struct lvmtl_dispatch)];
+	struct lvmtl_dispatch *const d = data.mutableBytes;
+	const unsigned nimg = lv_image_slots(rec, NULL);
+	__unsafe_unretained id ssbo[LVMTL_ALL_SLOTS] = { nil };
+	d->cs.shader = shader;
+	d->cs.nbuf = MIN(rec->nbuf, LVMTL_MAX_BUF);
+	for (unsigned i = 0; i < d->cs.nbuf; i++) {
+		const unsigned m = (uint8_t)rec->buf[i];
+		if (m == LVMTL_BUF_DRAW || m == LVMTL_BUF_DRAW + 1) {
+			d->cs.ptr[i] = m == LVMTL_BUF_DRAW ? (uint32_t)start | (uint64_t)count << 32 : (uint32_t)_baseInstance;
+			continue;
+		}
+		NSUInteger at = m < 31 ? _off[0][m] : 0;
+		id b = m < 31 ? _buf[0][m] : m >= LVMTL_ARG_BUF ? lv_arg_object(&air->_info, m - LVMTL_ARG_BUF, _buf[0], _off[0], &at) : nil;
+		lvmtl_res *r = lv_buf_gpu(b);
+		if (r == NULL) {
+			d->cs.ptr[i] = air->_info.nullcmp & (1u << i) ? LVMTL_NULL_PTR : 0;
+			continue;
+		}
+		const int j = lv_ssbo_slot(d->ssbo, &d->nssbo, ssbo, nimg, b, r, nil);
+		if (j >= 0) {
+			lv_keep(self, b);
+			d->cs.ptr[i] = (uint64_t)j << 32 | (uint32_t)at;
+		}
+	}
+	for (unsigned i = 0; i < rec->ntex && i < 64; i++) {
+		const int m = rec->tex[i].metal;
+		const unsigned slot = rec->tex[i].slot;
+		NSUInteger none;
+		id tx = m >= LVMTL_ARG_TEX ? lv_arg_object(&air->_info, (unsigned)m - LVMTL_ARG_TEX, _buf[0], _off[0], &none) : m >= 0 && m < 31 ? _tex[0][m] : nil;
+		lvmtl_res *tr = lv_tex_gpu(tx);
+		if (tr == NULL) {
+			return;         /* (a5xx reads an empty slot: crash) */
+		}
+		lv_keep(self, tx);
+		if (slot & 0x80 ? (slot & 0x7f) < 8 : slot < LVMTL_MAX_TEX) {
+			if (slot & 0x80) {
+				d->cs.img[slot & 0x7f] = tr;
+				d->cs.nimg = MAX(d->cs.nimg, (slot & 0x7f) + 1);
+			} else {
+				d->cs.tex[slot] = tr;
+				d->cs.ntex = MAX(d->cs.ntex, slot + 1);
+			}
+		}
+	}
+	for (unsigned i = 0; i < rec->nsamp && i < 64; i++) {
+		const int m = rec->samp[i].metal;
+		const unsigned slot = rec->samp[i].slot;
+		NSUInteger none;
+		id sm = m >= LVMTL_ARG_TEX ? lv_arg_object(&air->_info, (unsigned)m - LVMTL_ARG_TEX, _buf[0], _off[0], &none) : m >= 0 && m < 16 ? _samp[0][m] : nil;
+		if (slot < LVMTL_MAX_TEX) {
+			const bool own = [sm isKindOfClass:[LVSampler class]];
+			d->cs.samp[slot] = m < 0 ? air->_emb[rec->samp[i].emb & 31] : own ? ((LVSampler *)sm)->_cso : lv_default_sampler();
+			d->cs.nsamp = MAX(d->cs.nsamp, slot + 1);
+			if (own) {
+				lv_keep(self, sm);
+			}
+		}
+	}
+	d->grid[0] = (unsigned)((count + LVMTL_VERTEX_GROUP - 1) / LVMTL_VERTEX_GROUP);
+	d->grid[1] = (unsigned)n;
+	d->grid[2] = 1;
+	d->mid = 1;
+	d->block[0] = LVMTL_VERTEX_GROUP;
+	d->block[1] = d->block[2] = 1;
+	lv_keep(self, _pipe);
+	_kernels = _kernels ?: [NSMutableArray array];
+	[_kernels addObject:data];
+	out->kernel = d;
+	_recs.n++;
+	_gpuDraws++;
+}
+
 /* one draw as struct lvmtl_draw: Metal argument indices -> the shader's slots (cache record) */
 - (void)lv_record:(MTLPrimitiveType)t start:(NSUInteger)start count:(NSUInteger)count instances:(NSUInteger)n
             index:(id<MTLBuffer>)ib indexType:(MTLIndexType)it indexOffset:(NSUInteger)io
 {
 	_draws++;
+	if (_pipe != nil && _pipe->_vertices != nil) {
+		if (ib == nil && _args == nil) {
+			/* (the vertices of a primitive that is not whole are not run) */
+			const NSUInteger each = t == MTLPrimitiveTypeLine ? 2 : t == MTLPrimitiveTypeTriangle ? 3 : 1;
+			const NSUInteger least = t == MTLPrimitiveTypeLineStrip ? 2 : t == MTLPrimitiveTypeTriangleStrip ? 3 : 1;
+			[self lv_vertices:start count:count < least ? 0 : count - count % each instances:n];
+		} else if (!_pipe->_toldNoShaders) {
+			_pipe->_toldNoShaders = YES;
+			fprintf(stderr, "LVMetal: draw with pipeline %s: not run, it rasterizes nothing and has indices\n", _pipe->_names.UTF8String);
+		}
+		return;
+	}
 	if (_pipe != nil && ![_pipe lv_drawable] && !_pipe->_toldNoShaders) {
 		/* what a process really draws with among the pipelines it makes: the functions to add to the cache */
 		_pipe->_toldNoShaders = YES;
@@ -2182,6 +2699,11 @@ lv_keep(__unsafe_unretained LVRenderEncoder *e, __unsafe_unretained id o)
 		for (unsigned i = 0; i < sg->nbuf; i++) {
 			unsigned m = (uint8_t)rec->buf[i];
 			__unsafe_unretained id b = m < 31 ? _buf[st][m] : nil;
+			__attribute__((objc_precise_lifetime)) id member = nil;
+			NSUInteger at = m < 31 ? _off[st][m] : 0;
+			if (m >= LVMTL_ARG_BUF && _pipe->_air[st] != nil) {
+				b = member = lv_arg_object(&_pipe->_air[st]->_info, m - LVMTL_ARG_BUF, _buf[st], _off[st], &at);
+			}
 			lvmtl_res *r = lv_buf_gpu(b);
 			if (r == NULL) {
 				if (_pipe->_air[st] != nil && (_pipe->_air[st]->_info.nullcmp & (1u << i))) {
@@ -2192,7 +2714,7 @@ lv_keep(__unsafe_unretained LVRenderEncoder *e, __unsafe_unretained id o)
 			const int j = lv_ssbo_slot(d->ssbo, &d->nssbo, ssbo, nimg, b, r, nil);
 			if (j >= 0) {
 				lv_keep(self, b);
-				sg->ptr[i] = ((uint64_t)j << 32) | (uint32_t)_off[st][m];
+				sg->ptr[i] = ((uint64_t)j << 32) | (uint32_t)at;
 			}
 		}
 		const uint8_t *map = _pipe->_maps[st];
@@ -2214,6 +2736,11 @@ lv_keep(__unsafe_unretained LVRenderEncoder *e, __unsafe_unretained id o)
 				continue;
 			}
 			__unsafe_unretained id tx = m < 31 ? _tex[st][m] : nil;
+			__attribute__((objc_precise_lifetime)) id member = nil;
+			if (m >= LVMTL_ARG_TEX && _pipe->_air[st] != nil) {
+				NSUInteger none;
+				tx = member = lv_arg_object(&_pipe->_air[st]->_info, m - LVMTL_ARG_TEX, _buf[st], _off[st], &none);
+			}
 			lvmtl_res *tr = lv_tex_gpu(tx);
 			if (tx != nil) {
 				lv_keep(self, tx);
@@ -2254,8 +2781,13 @@ lv_keep(__unsafe_unretained LVRenderEncoder *e, __unsafe_unretained id o)
 			void *cso = NULL;
 			if (m < 0) {
 				cso = _pipe->_emb[st][rec->samp[i].emb & 31];
-			} else if (m < 16) {
-				__unsafe_unretained id sm = _samp[st][m];
+			} else if (m < 16 || m >= LVMTL_ARG_TEX) {
+				__unsafe_unretained id sm = m < 16 ? _samp[st][m] : nil;
+				__attribute__((objc_precise_lifetime)) id member = nil;
+				if (m >= LVMTL_ARG_TEX && _pipe->_air[st] != nil) {
+					NSUInteger none;
+					sm = member = lv_arg_object(&_pipe->_air[st]->_info, (unsigned)m - LVMTL_ARG_TEX, _buf[st], _off[st], &none);
+				}
 				if (sm != nil && (object_getClass(sm) == sampler || [sm isKindOfClass:sampler])) {
 					__unsafe_unretained LVSampler *own = sm;
 					cso = own->_cso;
@@ -2322,6 +2854,18 @@ lv_keep(__unsafe_unretained LVRenderEncoder *e, __unsafe_unretained id o)
 	d->start = (unsigned)start;
 	d->count = (unsigned)count;
 	d->instances = (unsigned)n;
+	if (_visibleAt != 0) {
+		d->visible = lv_buf_gpu(self.pass.visibilityResultBuffer);
+		d->visible_offset = (unsigned)_visibleAt - 1;
+	}
+	if (_args != nil) {
+		d->args = lv_buf_gpu(_args);
+		d->args_offset = (unsigned)_argsOffset;
+		if (d->args == NULL) {
+			return;
+		}
+		lv_keep(self, _args);
+	}
 	if (ib != nil) {
 		lvmtl_res *r = lv_buf_gpu(ib);
 		if (r == NULL) {
@@ -2333,7 +2877,7 @@ lv_keep(__unsafe_unretained LVRenderEncoder *e, __unsafe_unretained id o)
 		lv_keep(self, ib);
 	}
 	out->plain = _pipe->_plain && _depth == nil;
-	if (_pipe->_caVertex && d->count <= LV_CORNERS && d->instances == 1 && t == MTLPrimitiveTypeTriangle && d->base_vertex >= 0) {
+	if (_pipe->_caVertex && d->args == NULL && d->count <= LV_CORNERS && d->instances == 1 && t == MTLPrimitiveTypeTriangle && d->base_vertex >= 0) {
 		const unsigned m = (uint8_t)_pipe->_rec[0]->buf[0], v = _pipe->_vbidx[0];
 		__unsafe_unretained LVBuffer *mb = m < 31 && _buf[0][m] != nil && object_getClass(_buf[0][m]) == buffer ? _buf[0][m] : nil;
 		__unsafe_unretained LVBuffer *vb = _buf[0][v] != nil && object_getClass(_buf[0][v]) == buffer ? _buf[0][v] : nil;
@@ -2359,10 +2903,29 @@ lv_keep(__unsafe_unretained LVRenderEncoder *e, __unsafe_unretained id o)
 	}
 	_recs.n++;
 	_gpuDraws++;
+	const bool bits = _pipe->_noColour != NULL && _depth != nil && (_depth->_dd.st[0].on || _depth->_dd.st[1].on);
+	if (bits) {
+		d->stencil_ref[0] = d->stencil_ref[1] = 0;
+	}
+	for (unsigned n = 0; n < (bits ? 8 : 0); n++) {
+		void *const state = [_depth lv_bit:n];
+		struct lv_rec *const more = state != NULL ? lv_rec_next(&_recs) : NULL;
+		if (more == NULL) {
+			break;
+		}
+		*more = *out;
+		more->d.fs.shader = _pipe->_bit[n];
+		more->d.blend = _pipe->_noColour;
+		more->d.depth = state;
+		more->d.stencil_ref[0] = more->d.stencil_ref[1] = 0xff;
+		_recs.n++;
+	}
 	if (lv_capture_on() != 0) {
 		const uint64_t sum = lv_capture_sum(d, _keep);
 		_sums = _sums ?: [NSMutableArray array];
-		[_sums addObject:[NSData dataWithBytes:&sum length:sizeof(sum)]];
+		for (unsigned n = 0; n < (bits ? 9 : 1); n++) {
+			[_sums addObject:[NSData dataWithBytes:&sum length:sizeof(sum)]];
+		}
 	}
 	/* what the first draws are (boot-arg lv_metal_drawlog, default 0: how many to log) */
 	static int drawlog = -1, logged;
@@ -2481,25 +3044,31 @@ lv_keep(__unsafe_unretained LVRenderEncoder *e, __unsafe_unretained id o)
 	[self lv_record:t start:0 count:c instances:n index:b indexType:it indexOffset:o];
 	_baseVertex = _baseInstance = 0;
 }
-/* the counts are read when the draw is encoded: right for a buffer the CPU has filled, not for one a kernel fills */
+/* the counts are read when the commit comes to the draw: the program or the GPU may write them until then */
 - (void)drawPrimitives:(MTLPrimitiveType)t indirectBuffer:(id<MTLBuffer>)b indirectBufferOffset:(NSUInteger)o
 {
-	const MTLDrawPrimitivesIndirectArguments *a = (const void *)((const uint8_t *)b.contents + o);
-	if (b.contents != NULL && o + sizeof(*a) <= b.length) {
-		[self drawPrimitives:t vertexStart:a->vertexStart vertexCount:a->vertexCount instanceCount:a->instanceCount baseInstance:a->baseInstance];
-	}
+	_args = b;
+	_argsOffset = o;
+	[self lv_record:t start:0 count:1 instances:1 index:nil indexType:MTLIndexTypeUInt16 indexOffset:0];
+	_args = nil;
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexType:(MTLIndexType)it indexBuffer:(id<MTLBuffer>)ib
             indexBufferOffset:(NSUInteger)io indirectBuffer:(id<MTLBuffer>)b indirectBufferOffset:(NSUInteger)o
 {
-	const MTLDrawIndexedPrimitivesIndirectArguments *a = (const void *)((const uint8_t *)b.contents + o);
-	if (b.contents != NULL && o + sizeof(*a) <= b.length) {
-		[self drawIndexedPrimitives:t indexCount:a->indexCount indexType:it indexBuffer:ib
-		    indexBufferOffset:io + a->indexStart * (it == MTLIndexTypeUInt32 ? 4 : 2) instanceCount:a->instanceCount
-		    baseVertex:a->baseVertex baseInstance:a->baseInstance];
-	}
+	_args = b;
+	_argsOffset = o;
+	[self lv_record:t start:0 count:1 instances:1 index:ib indexType:it indexOffset:io];
+	_args = nil;
 }
 @end
+
+/* which number of a pixel a copy between a buffer and this format is about: 1 depth, 2 stencil, 0: the pixel as it is */
+static unsigned
+lv_aspect(MTLPixelFormat f, MTLBlitOption o)
+{
+	const bool both = f == 255 || f == 260;         /* Depth24Unorm_Stencil8, Depth32Float_Stencil8 */
+	return f == 253 /* Stencil8: kept beside a depth */ || (both && (o & 2)) ? 2 : both && (o & 1) ? 1 : 0;
+}
 
 @implementation LVBlitEncoder
 - (void)endEncoding { }
@@ -2557,7 +3126,8 @@ lv_keep(__unsafe_unretained LVRenderEncoder *e, __unsafe_unretained id o)
 {
 	for (NSUInteger l = 0; l < lc; l++) {
 		for (NSUInteger s = 0; s < sc; s++) {
-			MTLSize size = MTLSizeMake(MAX(src.width >> (sl + l), 1u), MAX(src.height >> (sl + l), 1u), 1);
+			MTLSize size = MTLSizeMake(MAX(src.width >> (sl + l), 1u), MAX(src.height >> (sl + l), 1u),
+			    src.textureType == MTLTextureType3D ? MAX(src.depth >> (sl + l), 1u) : 1);
 			[self copyFromTexture:src sourceSlice:ss + s sourceLevel:sl + l sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:size
 			    toTexture:dst destinationSlice:ds + s destinationLevel:dl + l destinationOrigin:MTLOriginMake(0, 0, 0)];
 		}
@@ -2631,6 +3201,11 @@ lv_keep(__unsafe_unretained LVRenderEncoder *e, __unsafe_unretained id o)
 	if (![(id)src isKindOfClass:[LVBuffer class]] || ![(id)dst isKindOfClass:[LVTexture class]]) {
 		return;
 	}
+	if (dst.pixelFormat == 253) {
+		[self copyFromBuffer:src sourceOffset:so sourceBytesPerRow:bpr sourceBytesPerImage:bpi sourceSize:size toTexture:dst
+		    destinationSlice:ds destinationLevel:dl destinationOrigin:o options:2];
+		return;
+	}
 	[self lv_uses:dst and:nil];
 	_ops = _ops ?: [NSMutableArray array];
 	[_ops addObject:^(const struct lvmtl_api *g) {
@@ -2674,7 +3249,23 @@ lv_keep(__unsafe_unretained LVRenderEncoder *e, __unsafe_unretained id o)
             sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)dst destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl
      destinationOrigin:(MTLOrigin)o options:(MTLBlitOption)opt
 {
-	(void)opt;
+	const unsigned what = lv_aspect(dst.pixelFormat, opt);
+	if (what != 0 && [(id)dst isKindOfClass:[LVTexture class]] && src != nil) {
+		[self lv_uses:dst and:nil];
+		_ops = _ops ?: [NSMutableArray array];
+		[_ops addObject:^(const struct lvmtl_api *g) {
+			lvmtl_res *const r = [(LVTexture *)dst lv_gpuRes];
+			const NSUInteger bytes = size.width * (what == 2 ? 1 : 4), row = bpr != 0 ? bpr : bytes;
+			if (r == NULL || g->texture_aspect == NULL || size.height == 0 || so + row * (size.height - 1) + bytes > src.length) {
+				return;
+			}
+			g->flush(1);
+			[(LVTexture *)dst lv_gpuWillWrite];
+			g->texture_aspect(r, (unsigned)dl, (unsigned)ds, (unsigned)o.x, (unsigned)o.y, (unsigned)size.width, (unsigned)size.height,
+			    (uint8_t *)src.contents + so, row, what, true);
+		}];
+		return;
+	}
 	[self copyFromBuffer:src sourceOffset:so sourceBytesPerRow:bpr sourceBytesPerImage:bpi sourceSize:size toTexture:dst
 	    destinationSlice:ds destinationLevel:dl destinationOrigin:o];
 }
@@ -2685,12 +3276,18 @@ lv_keep(__unsafe_unretained LVRenderEncoder *e, __unsafe_unretained id o)
 	if (![(id)src isKindOfClass:[LVTexture class]] || dst == nil) {
 		return;
 	}
+	if (src.pixelFormat == 253) {
+		[self copyFromTexture:src sourceSlice:ss sourceLevel:sl sourceOrigin:o sourceSize:size toBuffer:dst destinationOffset:d
+		    destinationBytesPerRow:bpr destinationBytesPerImage:bpi options:2];
+		return;
+	}
 	[self lv_uses:src and:nil];
 	_back++;
 	_ops = _ops ?: [NSMutableArray array];
 	[_ops addObject:^(const struct lvmtl_api *g) {
 		lvmtl_res *sr = [(LVTexture *)src lv_gpuRes];
-		uint8_t *to = dst.contents;
+		LVBuffer *own = [(id)dst isKindOfClass:[LVBuffer class]] ? (LVBuffer *)dst : nil;
+		uint8_t *to = own != nil && own->_user != NULL ? own->_mem : dst.contents;
 		NSUInteger bw, bh, bb;
 		lv_block(src.pixelFormat, &bw, &bh, &bb);
 		const NSUInteger row = bpr != 0 ? bpr : (size.width + bw - 1) / bw * bb, rows = (size.height + bh - 1) / bh;
@@ -2709,7 +3306,21 @@ lv_keep(__unsafe_unretained LVRenderEncoder *e, __unsafe_unretained id o)
              sourceSize:(MTLSize)size toBuffer:(id<MTLBuffer>)dst destinationOffset:(NSUInteger)d
  destinationBytesPerRow:(NSUInteger)bpr destinationBytesPerImage:(NSUInteger)bpi options:(MTLBlitOption)opt
 {
-	(void)opt;
+	const unsigned what = lv_aspect(src.pixelFormat, opt);
+	if (what != 0 && [(id)src isKindOfClass:[LVTexture class]] && dst != nil) {
+		[self lv_uses:src and:nil];
+		_back++;
+		_ops = _ops ?: [NSMutableArray array];
+		[_ops addObject:^(const struct lvmtl_api *g) {
+			lvmtl_res *const r = [(LVTexture *)src lv_gpuRes];
+			const NSUInteger bytes = size.width * (what == 2 ? 1 : 4), row = bpr != 0 ? bpr : bytes;
+			if (r != NULL && g->texture_aspect != NULL && size.height != 0 && d + row * (size.height - 1) + bytes <= dst.length) {
+				g->texture_aspect(r, (unsigned)sl, (unsigned)ss, (unsigned)o.x, (unsigned)o.y, (unsigned)size.width,
+				    (unsigned)size.height, (uint8_t *)dst.contents + d, row, what, false);
+			}
+		}];
+		return;
+	}
 	[self copyFromTexture:src sourceSlice:ss sourceLevel:sl sourceOrigin:o sourceSize:size toBuffer:dst destinationOffset:d
 	    destinationBytesPerRow:bpr destinationBytesPerImage:bpi];
 }
@@ -3008,14 +3619,12 @@ lv_tt_texture(LVComputePipeline *p, id<MTLTexture> t, NSUInteger i)
 	(void)a; (void)b;
 	[self setSamplerStates:st withRange:r];
 }
-/* (the counts are read when it is encoded: see the render encoder's indirect draws) */
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)b indirectBufferOffset:(NSUInteger)o threadsPerThreadgroup:(MTLSize)t
 {
-	const MTLDispatchThreadgroupsIndirectArguments *a = (const void *)((const uint8_t *)b.contents + o);
-	if (b.contents != NULL && o + sizeof(*a) <= b.length) {
-		[self dispatchThreadgroups:MTLSizeMake(a->threadgroupsPerGrid[0], a->threadgroupsPerGrid[1], a->threadgroupsPerGrid[2])
-		    threadsPerThreadgroup:t];
-	}
+	_args = b;
+	_argsOffset = o;
+	[self lv_record:MTLSizeMake(1, 1, 1) block:t];
+	_args = nil;
 }
 - (MTLDispatchType)dispatchType { return MTLDispatchTypeSerial; }
 - (void)setImageblockWidth:(NSUInteger)w height:(NSUInteger)h { (void)w; (void)h; }   /* (see imageblockMemoryLength...) */
@@ -3056,6 +3665,10 @@ lv_tt_texture(LVComputePipeline *p, id<MTLTexture> t, NSUInteger i)
 	for (unsigned i = 0; i < d.cs.nbuf; i++) {
 		unsigned m = (uint8_t)rec->buf[i];
 		id b = m < 31 ? _buf[m] : nil;
+		NSUInteger at = m < 31 ? _off[m] : 0;
+		if (m >= LVMTL_ARG_BUF && air != nil) {
+			b = lv_arg_object(&air->_info, m - LVMTL_ARG_BUF, _buf, _off, &at);
+		}
 		lvmtl_res *r = [b respondsToSelector:@selector(lv_gpuRes)] ? [b lv_gpuRes] : NULL;
 		if (r == NULL) {
 			if (air != nil && (air->_info.nullcmp & (1u << i))) {
@@ -3065,7 +3678,7 @@ lv_tt_texture(LVComputePipeline *p, id<MTLTexture> t, NSUInteger i)
 		}
 		const int j = lv_ssbo_slot(d.ssbo, &d.nssbo, ssbo, nimg, b, r, _keep);
 		if (j >= 0) {
-			d.cs.ptr[i] = ((uint64_t)j << 32) | (uint32_t)_off[m];
+			d.cs.ptr[i] = ((uint64_t)j << 32) | (uint32_t)at;
 		}
 	}
 	for (unsigned i = 0; i < rec->ntex && i < 64; i++) {
@@ -3079,6 +3692,10 @@ lv_tt_texture(LVComputePipeline *p, id<MTLTexture> t, NSUInteger i)
 			slot = (slot & 0x80) | to;
 		}
 		id tx = m < LV_KERNEL_TEXTURES ? _tex[m] : nil;
+		NSUInteger none;
+		if (m >= LVMTL_ARG_TEX && air != nil) {
+			tx = lv_arg_object(&air->_info, m - LVMTL_ARG_TEX, _buf, _off, &none);
+		}
 		lvmtl_res *tr = [tx respondsToSelector:@selector(lv_gpuRes)] ? [tx lv_gpuRes] : NULL;
 		if (tx != nil) {
 			[_keep addObject:tx];
@@ -3119,6 +3736,13 @@ lv_tt_texture(LVComputePipeline *p, id<MTLTexture> t, NSUInteger i)
 		} else if (m < 16 && [_samp[m] isKindOfClass:[LVSampler class]]) {
 			cso = ((LVSampler *)_samp[m])->_cso;
 			[_keep addObject:_samp[m]];
+		} else if (m >= LVMTL_ARG_TEX && air != nil) {
+			NSUInteger none;
+			id sm = lv_arg_object(&air->_info, (unsigned)m - LVMTL_ARG_TEX, _buf, _off, &none);
+			if ([sm isKindOfClass:[LVSampler class]]) {
+				cso = ((LVSampler *)sm)->_cso;
+				[_keep addObject:sm];
+			}
 		}
 		d.cs.samp[slot] = cso != NULL ? cso : lv_default_sampler();
 		d.cs.nsamp = MAX(d.cs.nsamp, slot + 1);
@@ -3157,6 +3781,14 @@ lv_tt_texture(LVComputePipeline *p, id<MTLTexture> t, NSUInteger i)
 	d.block[2] = (unsigned)block.depth;
 	d.pyr7 = air == nil && [_pipe->_name isEqualToString:@"ksepGP7x7_4cf_0_1_half_half4"];
 	[_keep addObject:_pipe];
+	if (_args != nil) {
+		d.args = lv_buf_gpu(_args);
+		d.args_offset = (unsigned)_argsOffset;
+		if (d.args == NULL) {
+			return;
+		}
+		[_keep addObject:_args];
+	}
 	[_records addObject:[NSData dataWithBytes:&d length:sizeof(d)]];
 	if (lv_prof() != 0) {
 		lv_prof_name(d.cs.shader, _pipe->_name);
@@ -3274,6 +3906,75 @@ lv_finish_all(void)
 	}
 }
 
+/*
+ * One pass encoded by several threads: a render encoder for each, in the order they were asked for. Here they are passes of
+ * their own, one after the other: the first does the load actions, the last the store actions, between them all is kept.
+ */
+@implementation LVParallelEncoder {
+	NSMutableArray<LVRenderEncoder *> *_parts;
+	MTLRenderPassDescriptor *_whole;
+	__weak LVCommandBuffer *_cb;
+}
+- (instancetype)initWithCommandBuffer:(LVCommandBuffer *)cb pass:(MTLRenderPassDescriptor *)desc
+{
+	if ((self = [super initWithDevice:cb.device])) {
+		_parts = [NSMutableArray array];
+		_whole = [desc copy];
+		_cb = cb;
+	}
+	return self;
+}
+- (id<MTLRenderCommandEncoder>)renderCommandEncoder
+{
+	@synchronized (self) {
+		id e = [_cb renderCommandEncoderWithDescriptor:_whole];
+		if (e != nil) {
+			[_parts addObject:e];
+		}
+		return e;
+	}
+}
+static void
+lv_between(MTLRenderPassAttachmentDescriptor *a, BOOL first, BOOL last)
+{
+	if (a.texture == nil) {
+		return;
+	}
+	if (!first) {
+		a.loadAction = MTLLoadActionLoad;
+	}
+	if (!last) {
+		a.storeAction = MTLStoreActionStore;
+	}
+}
+- (void)endEncoding
+{
+	if (_parts.count == 0) {
+		[self renderCommandEncoder];            /* (a pass that only clears) */
+	}
+	for (NSUInteger i = 0; i < _parts.count; i++) {
+		const BOOL first = i == 0, last = i + 1 == _parts.count;
+		MTLRenderPassDescriptor *p = [_whole copy];
+		for (unsigned k = 0; k < 8; k++) {
+			lv_between(p.colorAttachments[k], first, last);
+		}
+		lv_between(p.depthAttachment, first, last);
+		lv_between(p.stencilAttachment, first, last);
+		_parts[i].pass = p;
+		[_parts[i] endEncoding];
+	}
+}
+- (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i { if (i < 8) { _whole.colorAttachments[i].storeAction = a; } }
+- (void)setDepthStoreAction:(MTLStoreAction)a { _whole.depthAttachment.storeAction = a; }
+- (void)setStencilStoreAction:(MTLStoreAction)a { _whole.stencilAttachment.storeAction = a; }
+- (void)setColorStoreActionOptions:(MTLStoreActionOptions)o atIndex:(NSUInteger)i { (void)o; (void)i; }
+- (void)setDepthStoreActionOptions:(MTLStoreActionOptions)o { (void)o; }
+- (void)setStencilStoreActionOptions:(MTLStoreActionOptions)o { (void)o; }
+- (void)insertDebugSignpost:(NSString *)s { (void)s; }
+- (void)pushDebugGroup:(NSString *)s { (void)s; }
+- (void)popDebugGroup { }
+@end
+
 @implementation LVCommandBuffer
 /* on the queue only: the ends of the commits in their order, up to and with cb (nil: all there are) */
 static void
@@ -3317,16 +4018,11 @@ lv_finish_upto(LVCommandBuffer *cb)
 	}
 	_staged = _surfaceBuffers = nil;
 	const CFAbsoluteTime t2 = CFAbsoluteTimeGetCurrent();
+	_ended = lv_now();
 	_status = MTLCommandBufferStatusCompleted;
-	for (MTLCommandBufferHandler h in _scheduled) {
-		h(self);
-	}
-	for (id<MTLDrawable> d in _drawables) {
-		[d present];
-	}
-	for (MTLCommandBufferHandler h in _completed) {
-		h(self);
-	}
+	lv_call_handlers(_scheduled, self);
+	[self lv_show];
+	lv_call_handlers(_completed, self);
 	lv_stat_add(1, t1 - t0);
 	lv_stat_add(2, t2 - t1);
 	lv_stat_add(3, CFAbsoluteTimeGetCurrent() - t2);
@@ -3341,6 +4037,7 @@ lv_finish_upto(LVCommandBuffer *cb)
 		_completed = [NSMutableArray array];
 		_scheduled = [NSMutableArray array];
 		_drawables = [NSMutableArray array];
+		_when = [NSMutableArray array];
 		_status = MTLCommandBufferStatusNotEnqueued;
 		_made = CFAbsoluteTimeGetCurrent();
 	}
@@ -3357,9 +4054,7 @@ lv_finish_upto(LVCommandBuffer *cb)
 
 - (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc
 {
-	(void)desc;
-	fprintf(stderr, "LVMetal: parallel render encoder asked (nil)\n");
-	return nil;
+	return desc == nil ? nil : [[LVParallelEncoder alloc] initWithCommandBuffer:self pass:desc];
 }
 
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder
@@ -3392,14 +4087,41 @@ lv_finish_upto(LVCommandBuffer *cb)
 	}
 }
 
-- (void)addScheduledHandler:(MTLCommandBufferHandler)block { [_scheduled addObject:[block copy]]; }
-- (void)addCompletedHandler:(MTLCommandBufferHandler)block { [_completed addObject:[block copy]]; }
-- (void)presentDrawable:(id<MTLDrawable>)drawable { [_drawables addObject:drawable]; }
-- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)t { (void)t; [_drawables addObject:drawable]; }
-/* events: this queue's work is done in order, so a wait for an earlier signal has nothing to do; the value is set when the
- * work before it is done */
+- (void)addScheduledHandler:(__unsafe_unretained MTLCommandBufferHandler)block { [_scheduled addObject:lv_handler((__bridge void *)block)]; }
+- (void)addCompletedHandler:(__unsafe_unretained MTLCommandBufferHandler)block { [_completed addObject:lv_handler((__bridge void *)block)]; }
+- (void)lv_present:(id<MTLDrawable>)d when:(CFTimeInterval)t
+{
+	if (d != nil) {
+		[_drawables addObject:d];
+		[_when addObject:@(t)];
+	}
+}
+- (void)lv_show
+{
+	for (NSUInteger i = 0; i < _drawables.count; i++) {
+		id<MTLDrawable> d = _drawables[i];
+		const CFTimeInterval t = [_when[i] doubleValue];
+		if (t > 0 && [(id)d respondsToSelector:@selector(presentAtTime:)]) {
+			[d presentAtTime:t];
+		} else if (t < 0 && [(id)d respondsToSelector:@selector(presentAfterMinimumDuration:)]) {
+			[d presentAfterMinimumDuration:-t];
+		} else {
+			[d present];
+		}
+	}
+}
+- (void)presentDrawable:(id<MTLDrawable>)drawable { [self lv_present:drawable when:0]; }
+- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)t { [self lv_present:drawable when:MAX(t, 0)]; }
+/*
+ * Events: the GPU does all work in the order it is committed in, whatever the queue. So a wait has nothing to do but when its signal is
+ * not there yet: then the commit is held back (-commit). The value is set when the work before it is done.
+ */
 - (void)encodeSignalEvent:(id<MTLEvent>)e value:(uint64_t)v
 {
+	if ([(id)e isKindOfClass:[LVSharedEvent class]]) {
+		_signals = _signals ?: [NSMutableArray array];
+		[_signals addObject:@[ e, @(v) ]];
+	}
 	[self addCompletedHandler:^(id<MTLCommandBuffer> cb) {
 		(void)cb;
 		if ([(id)e respondsToSelector:@selector(setSignaledValue:)]) {
@@ -3407,16 +4129,69 @@ lv_finish_upto(LVCommandBuffer *cb)
 		}
 	}];
 }
-- (void)encodeWaitForEvent:(id<MTLEvent>)e value:(uint64_t)v { (void)e; (void)v; }
-- (void)encodeWaitForEvent:(id<MTLEvent>)e value:(uint64_t)v timeout:(uint32_t)t { (void)e; (void)v; (void)t; }
-- (void)presentDrawable:(id<MTLDrawable>)d afterMinimumDuration:(CFTimeInterval)t { (void)t; [self presentDrawable:d]; }
+- (void)encodeWaitForEvent:(id<MTLEvent>)e value:(uint64_t)v
+{
+	if (![(id)e isKindOfClass:[LVSharedEvent class]] || [(LVSharedEvent *)e lv_promised:v]) {
+		return;
+	}
+	for (NSArray *s in _signals) {          /* (its own, before this) */
+		if (s[0] == (id)e && [s[1] unsignedLongLongValue] >= v) {
+			return;
+		}
+	}
+	_waits = _waits ?: [NSMutableArray array];
+	[_waits addObject:@[ e, @(v) ]];
+}
+- (void)encodeWaitForEvent:(id<MTLEvent>)e value:(uint64_t)v timeout:(uint32_t)t { (void)t; [self encodeWaitForEvent:e value:v]; }
+- (void)presentDrawable:(id<MTLDrawable>)d afterMinimumDuration:(CFTimeInterval)t { [self lv_present:d when:-MAX(t, 0)]; }
 - (void)presentDrawable:(id<MTLDrawable>)d options:(id)o { (void)o; [self presentDrawable:d]; }
-- (void)enqueue { _status = MTLCommandBufferStatusEnqueued; }
-- (void)waitUntilScheduled { }
+- (void)enqueue
+{
+	os_unfair_lock_lock(&lv_order_lock);
+	if (_place == nil && _status == MTLCommandBufferStatusNotEnqueued) {
+		[self lv_place];
+		_status = MTLCommandBufferStatusEnqueued;
+	}
+	os_unfair_lock_unlock(&lv_order_lock);
+}
+/* (locked) */
+- (void)lv_place
+{
+	LVCommandQueue *q = (LVCommandQueue *)_commandQueue;
+	_place = [LVPlace new];
+	_place->_cb = self;
+	q->_order = q->_order ?: [NSMutableArray array];
+	[q->_order addObject:_place];
+}
+/* (locked) may it go to the GPU, as far as its events are concerned? */
+- (BOOL)lv_free
+{
+	if (!_late) {
+		for (NSArray *w in _waits) {
+			if (![(LVSharedEvent *)w[0] lv_promised:[w[1] unsignedLongLongValue]]) {
+				return NO;
+			}
+		}
+	}
+	return YES;
+}
+- (void)dealloc
+{
+	if (_place != nil) {                    /* (never committed: those behind it need not wait) */
+		[(LVCommandQueue *)_commandQueue lv_go];
+	}
+}
+- (void)waitUntilScheduled
+{
+	if (_sent != nil) {
+		dispatch_group_wait(_sent, DISPATCH_TIME_FOREVER);
+	}
+}
 - (void)waitUntilCompleted
 {
 	const CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
 	dispatch_group_t done = _done;
+	[self waitUntilScheduled];
 	if (done != nil) {
 		if (dispatch_get_specific(&lv_done_key) != NULL) {
 			lv_finish_upto(self);
@@ -3429,10 +4204,10 @@ lv_finish_upto(LVCommandBuffer *cb)
 /* (VideoToolbox commits this way: forwarded to nothing, its transfers never ran, run vtf) */
 - (void)commitAndWaitUntilSubmitted { [self commit]; }
 - (NSError *)error { return nil; }
-- (CFTimeInterval)kernelStartTime { return 0; }
-- (CFTimeInterval)kernelEndTime { return 0; }
-- (CFTimeInterval)GPUStartTime { return 0; }
-- (CFTimeInterval)GPUEndTime { return 0; }
+- (CFTimeInterval)kernelStartTime { return _begun; }
+- (CFTimeInterval)kernelEndTime { return _gone; }
+- (CFTimeInterval)GPUStartTime { return _ended != 0 ? MIN(_gone, _ended) : 0; }
+- (CFTimeInterval)GPUEndTime { return _ended; }
 - (BOOL)retainedReferences { return YES; }
 - (void)pushDebugGroup:(NSString *)s { (void)s; }
 - (void)popDebugGroup { }
@@ -3513,6 +4288,9 @@ lv_finish_upto(LVCommandBuffer *cb)
 		any = YES;
 	}
 	if (!any) {
+		for (NSData *k in e->_kernels) {
+			g->dispatch(k.bytes);
+		}
 		return all;
 	}
 	for (NSUInteger i = 0; i < LVMTL_MAX_COLOR; i++) {
@@ -3521,11 +4299,11 @@ lv_finish_upto(LVCommandBuffer *cb)
 			continue;
 		}
 		if (p.load[i] == MTLLoadActionClear) {
-			lv_canvas_drawn(t->_iosurface, 0, 0, 0, 0);
+			lv_canvas_drawn(t->_iosurface, t->_turn, 0, 0, 0, 0);
 		}
 		for (unsigned k = 0; k < e->_recs.n; k++) {
 			const int *sc = lv_rec_at(&e->_recs, k)->d.scissor;
-			lv_canvas_drawn(t->_iosurface, sc[0], sc[1], sc[2], sc[3]);
+			lv_canvas_drawn(t->_iosurface, t->_turn, sc[0], sc[1], sc[2], sc[3]);
 		}
 	}
 	if (e->_out) {
@@ -3554,7 +4332,7 @@ lv_finish_upto(LVCommandBuffer *cb)
 		kpix = lv_bootarg("lv_metal_band", 1500);
 	}
 	const uint64_t area = (uint64_t)p.width * p.height;
-	unsigned bands = kpix > 0 && area >= 3000000 && dr == NULL ? (unsigned)(area / ((unsigned)kpix * 1000u)) : 1;
+	unsigned bands = kpix > 0 && area >= 3000000 && dr == NULL && e->_kernels == nil ? (unsigned)(area / ((unsigned)kpix * 1000u)) : 1;
 	for (unsigned k = 0; k < e->_recs.n && bands > 1; k++) {
 		for (unsigned i = 0; i < LVMTL_MAX_COLOR; i++) {
 			bands = lv_rec_at(&e->_recs, k)->d.fbtex[i] != 0 ? 1 : bands;       /* (reads the target: in one go) */
@@ -3572,9 +4350,18 @@ lv_finish_upto(LVCommandBuffer *cb)
 			memset(p.load, 1 /* load */, sizeof(p.load));
 		}
 		g->pass_begin(&p);
+		if (top == 0 && e->_visible != nil) {
+			lvmtl_res *const r = lv_buf_gpu(e.pass.visibilityResultBuffer);
+			if (r != NULL) {
+				g->visible_begin(r, e->_visible.bytes, (unsigned)(e->_visible.length / 4));
+			}
+		}
 		for (unsigned at = e->_from; at < nrec; at++) {
 			if (bands <= 1) {
-				if (skip == NULL || !skip[at]) {
+				const struct lvmtl_dispatch *const kernel = lv_rec_at(&e->_recs, at)->kernel;
+				if (kernel != NULL) {
+					g->dispatch(kernel);
+				} else if (skip == NULL || !skip[at]) {
 					g->draw(&lv_rec_at(&e->_recs, at)->d);
 				} else if (skip[at] == 2 && nclip > 0) {
 					struct lvmtl_draw *const d = &lv_rec_at(&e->_recs, at)->d;
@@ -3724,8 +4511,55 @@ lv_thumb(id enc, unsigned commit)
 	}
 }
 
-/* the work at commit: on the GPU (stage 3) or on the CPU (clears only); then the handlers and the drawables */
+/*
+ * A commit goes to the GPU at once, but for two cases. A buffer that has its place already (-enqueue: engines that encode with
+ * several threads) waits for those in front of it in its queue, and one that waits for an event nobody has promised yet (neither set, nor
+ * to be signaled by work that is committed) for that: half a second at most, the event may be another process' or another device's.
+ */
 - (void)commit
+{
+	LVCommandQueue *const q = (LVCommandQueue *)_commandQueue;
+	_begun = lv_now();
+	os_unfair_lock_lock(&lv_order_lock);
+	if (_place == nil && q->_order.count == 0 && !q->_going && (_waits == nil || [self lv_free])) {
+		os_unfair_lock_unlock(&lv_order_lock);
+		[self lv_commit];
+		return;
+	}
+	if (_place == nil) {
+		[self lv_place];
+	}
+	_place->_ready = self;
+	_done = dispatch_group_create();
+	_sent = dispatch_group_create();
+	dispatch_group_enter(_done);
+	dispatch_group_enter(_sent);
+	_status = MTLCommandBufferStatusCommitted;
+	const BOOL waits = _waits != nil && ![self lv_free];
+	os_unfair_lock_unlock(&lv_order_lock);
+	if (waits) {
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+			os_unfair_lock_lock(&lv_order_lock);
+			const BOOL held = self->_place != nil && ![self lv_free];
+			self->_late = YES;
+			os_unfair_lock_unlock(&lv_order_lock);
+			if (held) {
+				static int told;
+				if (told++ < 8) {
+					fprintf(stderr, "LVMetal: a commit waited 0.5 s for an event nobody signals: it goes on\n");
+				}
+				for (NSArray *w in self->_waits) {      /* (nor for the next ones so long) */
+					[(LVSharedEvent *)w[0] lv_promise:UINT64_MAX];
+				}
+			}
+			[q lv_go];
+		});
+	}
+	[q lv_go];
+}
+
+/* the work at commit: on the GPU (stage 3) or on the CPU (clears only); then the handlers and the drawables */
+- (void)lv_commit
 {
 	static unsigned told;
 	NSUInteger draws = 0, gpuDraws = 0;
@@ -3735,9 +4569,25 @@ lv_thumb(id enc, unsigned commit)
 	NSUInteger kernels = 0;
 	NSMutableArray<LVBuffer *> *surfaceBuffers = nil;
 	NSMutableArray *const staged = [NSMutableArray array];
+	NSMutableArray *const own = [NSMutableArray array];
 	lv_staged_written = (__bridge void *)staged;
+	lv_own_written = (__bridge void *)own;
 	lv_still_written = NO;
 	lv_frame_log(_passes, _drawables);
+	if (g != NULL && lv_nusers != 0) {
+		NSArray<LVBuffer *> *users = lv_users_now();
+		if (users.count != 0) {
+			void *const mine = lv_staged_written, *const own_mine = lv_own_written;
+			for (LVBuffer *b in users) {
+				if (b->_behind) {
+					lv_finish_all();        /* (what the GPU wrote there is back first) */
+				}
+				[b lv_userIn];
+			}
+			lv_staged_written = mine;
+			lv_own_written = own_mine;
+		}
+	}
 	const bool memo = g != NULL && lv_frame_begin(g, _passes);
 again:
 	for (id enc in _passes) {
@@ -3863,7 +4713,18 @@ again:
 	if (memo) {
 		lv_memo_end();
 	}
+	if (g != NULL && lv_nusers != 0) {
+		for (LVBuffer *b in lv_users_now()) {
+			if (g->buffer_news(b->_gpu) && ![surfaceBuffers containsObject:b]) {
+				surfaceBuffers = surfaceBuffers ?: [NSMutableArray array];
+				[surfaceBuffers addObject:b];
+				b->_behind = true;
+			}
+		}
+	}
+	lv_own_written = NULL;
 	if (g != NULL) {
+		[LVTexture lv_ownOut:own];
 		lv_canvas_show(g);
 	}
 	static int async = -1, still = -1;
@@ -3901,8 +4762,14 @@ again:
 		lv_commits++;
 		_status = MTLCommandBufferStatusCommitted;
 		dispatch_queue_t q = lv_done_queue();
-		_done = dispatch_group_create();
-		dispatch_group_enter(_done);
+		if (_done == nil) {
+			_done = dispatch_group_create();
+			dispatch_group_enter(_done);
+		}
+		_gone = lv_now();
+		for (NSArray *s in _signals) {
+			[(LVSharedEvent *)s[0] lv_promise:[s[1] unsignedLongLongValue]];
+		}
 		os_unfair_lock_lock(&lv_pend_lock);
 		if (lv_pending == nil) {
 			lv_pending = [NSMutableArray array];
@@ -3939,15 +4806,13 @@ again:
 		    (unsigned long)_passes.count, (unsigned long)kernels, (unsigned long)draws, (unsigned long)gpuDraws, whole ? "" : ", some targets CPU",
 		    (unsigned long)_drawables.count, (CFAbsoluteTimeGetCurrent() - t0) * 1e3);
 	}
+	_gone = _ended = lv_now();
 	_status = MTLCommandBufferStatusCompleted;
-	for (MTLCommandBufferHandler h in _scheduled) {
-		h(self);
-	}
-	for (id<MTLDrawable> d in _drawables) {
-		[d present];
-	}
-	for (MTLCommandBufferHandler h in _completed) {
-		h(self);
+	lv_call_handlers(_scheduled, self);
+	[self lv_show];
+	lv_call_handlers(_completed, self);
+	if (_done != nil) {
+		dispatch_group_leave(_done);
 	}
 }
 @end
@@ -4034,7 +4899,47 @@ lv_heaplog(void)
 @end
 
 /* ---- MTLCommandQueue ---- */
+@implementation LVPlace
+@end
+
 @implementation LVCommandQueue
+/* those at the front that are committed and need not wait go to the GPU, one after the other, by one thread */
+- (void)lv_go
+{
+	for (;;) {
+		LVCommandBuffer *first = nil;
+		__attribute__((objc_precise_lifetime)) LVCommandBuffer *there = nil;       /* (not let go under the lock: see its dealloc) */
+		os_unfair_lock_lock(&lv_order_lock);
+		if (!_going) {
+			while (_order.count != 0 && _order[0]->_ready == nil && (there = _order[0]->_cb) == nil) {
+				[_order removeObjectAtIndex:0];
+			}
+			LVPlace *const p = _order.firstObject;
+			if (p != nil && p->_ready != nil && [p->_ready lv_free]) {
+				first = p->_ready;
+				p->_ready = nil;
+				first->_place = nil;
+				[_order removeObjectAtIndex:0];
+				_going = YES;
+			}
+			if (_order.count != 0) {
+				lv_held = lv_held ?: [NSHashTable weakObjectsHashTable];
+				[lv_held addObject:self];
+			} else if (lv_held != nil) {
+				[lv_held removeObject:self];
+			}
+		}
+		os_unfair_lock_unlock(&lv_order_lock);
+		if (first == nil) {
+			return;
+		}
+		[first lv_commit];
+		os_unfair_lock_lock(&lv_order_lock);
+		_going = NO;
+		os_unfair_lock_unlock(&lv_order_lock);
+		dispatch_group_leave(first->_sent);
+	}
+}
 - (id<MTLCommandBuffer>)commandBuffer { return [[LVCommandBuffer alloc] initWithQueue:self]; }
 - (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences { return [self commandBuffer]; }
 - (id<MTLCommandBuffer>)commandBufferWithDescriptor:(MTLCommandBufferDescriptor *)d { (void)d; return [self commandBuffer]; }

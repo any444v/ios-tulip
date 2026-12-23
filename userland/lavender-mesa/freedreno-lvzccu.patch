@@ -1,0 +1,29 @@
+a5xx: the depth cache forgets the last batch, as the colour cache does (sysmem mode)
+
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
+@@ -262,6 +262,13 @@
+       fd5_event_write(ctx->batch, ring, PC_CCU_INVALIDATE_COLOR, false);
+       OUT_WFI5(ring);
+    }
++   /* tulip: nor through the depth cache */
++   if (FD_DBG(SYSMEM) && pfb->zsbuf && (buffers & (FD_BUFFER_DEPTH | FD_BUFFER_STENCIL))) {
++      fd5_event_write(ctx->batch, ring, PC_CCU_FLUSH_DEPTH_TS, true);
++      OUT_WFI5(ring);
++      fd5_event_write(ctx->batch, ring, PC_CCU_INVALIDATE_DEPTH, false);
++      OUT_WFI5(ring);
++   }
+ 
+    fd5_emit_render_cntl(ctx, true, false);
+ 
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
+@@ -878,6 +878,8 @@
+    OUT_RING(ring, 0x0);
+ 
+    fd5_event_write(batch, ring, PC_CCU_INVALIDATE_COLOR, false);
++   /* tulip: the depth cache too: a new stencil buffer had the values of the one that was at its address before */
++   fd5_event_write(batch, ring, PC_CCU_INVALIDATE_DEPTH, false);
+ 
+    OUT_PKT4(ring, REG_A5XX_PC_POWER_CNTL, 1);
+    OUT_RING(ring, ctx->screen->info->num_sp_cores - 1); /* PC_POWER_CNTL */

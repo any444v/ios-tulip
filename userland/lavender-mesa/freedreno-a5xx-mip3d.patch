@@ -1,0 +1,24 @@
+--- a/src/freedreno/fdl/fd5_layout.c
++++ b/src/freedreno/fdl/fd5_layout.c
+@@ -87,7 +87,7 @@
+           * The pitch is already sufficiently aligned, but height
+           * may not be:
+           */
+-         if (level == mip_levels - 1)
++         if (level == mip_levels - 1 && !is_3d)
+             nblocksy = align(nblocksy, 32);
+       }
+ 
+@@ -112,6 +112,12 @@
+       layout->size += slice->size0 * depth * layers_in_level;
+    }
+ 
++   /* tulip: a 3D texture's last level says how small a layer of any level may get (TEX_CONST_3.MIN_LAYERSZ), and the rows added
++    * to it above made that 8K where level 0 has 4K a layer: the texture unit found every layer after the first at twice its
++    * place. The room for the over-fetch goes behind the texture. */
++   if (is_3d)
++      layout->size += 32 * fdl_pitch(layout, mip_levels - 1);
++
+    if (layout->layer_first) {
+       layout->layer_size = align64(layout->size, 4096);
+       layout->size = layout->layer_size * array_size;

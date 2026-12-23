@@ -8,7 +8,21 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define LVMTL_MAX_COLOR 4
+/* these bytes out of the CPU's caches, written back (memory the GPU reads or wrote). libsystem's sys_dcache_flush does nothing:
+ * the iPhone's caches see what its GPU does, ours do not */
+static inline void
+lv_dcache_flush(const void *from, size_t size)
+{
+	uintptr_t p = (uintptr_t)from & ~(uintptr_t)63;
+	const uintptr_t end = (uintptr_t)from + size;
+	__asm__ volatile ("dsb ish" ::: "memory");
+	for (; p < end; p += 64) {
+		__asm__ volatile ("dc civac, %0" :: "r" (p) : "memory");
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+#define LVMTL_MAX_COLOR 8
 #define LVMTL_MAX_BUF 16
 /* SSBO slots of a draw or dispatch. The shaders say num_ssbos = 8: a5xx has the images in the same table, at num_ssbos + i,
  * and slot 17 was past what the hardware takes (run prdg). The 8 slots of the images are for buffers too where no image
@@ -59,7 +73,7 @@ struct lvmtl_pass {
 	lvmtl_res *color[LVMTL_MAX_COLOR];
 	unsigned level[LVMTL_MAX_COLOR], slice[LVMTL_MAX_COLOR];
 	uint8_t load[LVMTL_MAX_COLOR];          /* MTLLoadAction: 0 don't care, 1 load, 2 clear */
-	float clear[LVMTL_MAX_COLOR][4];
+	double clear[LVMTL_MAX_COLOR][4];
 	lvmtl_res *depth;
 	unsigned depth_level, depth_slice;
 	uint8_t depth_load, stencil_load;       /* (stencil: in the depth attachment's own format, see lvmtl_texture_create) */
@@ -103,6 +117,12 @@ struct lvmtl_draw {
 	void *velems;
 	lvmtl_res *vb[LVMTL_MAX_VB];
 	uint32_t vb_offset[LVMTL_MAX_VB];
+	/* an indirect draw: start, count, instances and the bases are in here (as Metal's MTLDraw...IndirectArguments) */
+	lvmtl_res *args;
+	unsigned args_offset;
+	/* setVisibilityResultMode:offset: - the samples that pass are added to the 8 bytes there (lvmtl_visible_begin) */
+	lvmtl_res *visible;
+	unsigned visible_offset;
 };
 
 /* one attribute of a MTLVertexDescriptor, by Metal attribute index */
@@ -141,22 +161,42 @@ struct lvmc_rec {
 /* pseudo constants of a kernel for lvmtl_air_nir (ids 0-2: its threadgroup size, 3 + n: function constant n):
  * the length of [[threadgroup(n)]] */
 #define LVMTL_SPEC_TGMEM 0x7f000000u
+/* a vertex function made a kernel (a pipeline that rasterizes nothing: it is there for what it writes to buffers); its vertex
+ * descriptor: ATTR + location: format | buffer << 8 | offset << 32, LAYOUT + buffer: stride | step function << 32 | step rate << 40.
+ * Its groups are LVMTL_VERTEX_GROUP threads of one instance; two of its pointer slots are the draw's numbers: LVMTL_BUF_DRAW
+ * first vertex | vertices << 32, + 1: base instance */
+#define LVMTL_SPEC_VERTEX 0x7f010000u
+#define LVMTL_SPEC_ATTR 0x7f020000u
+#define LVMTL_SPEC_LAYOUT 0x7f030000u
+#define LVMTL_VERTEX_GROUP 64
+/* a fragment function that says what goes into stencil, which a5xx has no output for: 1 + n: only the pixels whose value has bit n */
+#define LVMTL_SPEC_STENCIL 0x7f040000u
+#define LVMTL_BUF_DRAW 62
 
 /*
  * AIR -> NIR on the phone (lvair.c): a function's bitcode as it is in its metallib, with its constants. The NIR is
  * serialized (for lvmtl_shader_create, and to keep on disk); info: what it binds and the link names of its varyings.
  */
 #define LVMTL_NULL_PTR (0xffffffffull << 32)
+#define LVMTL_ARG_BUF 64
+#define LVMTL_ARG_TEX 1000
 struct lvmtl_air_info {
 	struct lvmc_rec rec;                    /* (nir_off, nir_size, lib: not used; the slots are final: no slot map) */
 	uint32_t vary[32];                      /* of user varying n: its name's hash, 0: none */
 	uint16_t nullcmp;                       /* pointer slots compared with nullptr: an unbound one is LVMTL_NULL_PTR */
 	uint8_t tgargs;                         /* how many [[threadgroup(n)]] arguments: their lengths are needed */
+	/* what it reads of argument buffers: Metal's index of the buffer and where in it the handle is; in rec such a resource is n +
+	 * LVMTL_ARG_BUF (buf) or LVMTL_ARG_TEX (tex, samp) */
+	uint8_t nargs;
+	uint8_t stencil;                        /* it has a [[stencil]] output: see LVMTL_SPEC_STENCIL */
+	struct { uint8_t set, pad[3]; uint32_t offset; } arg[48];
 	char error[161];                        /* why there is no NIR */
 };
 /* malloc'd, *size bytes; NULL: see info->error */
 void *lvmtl_air_nir(const void *bitcode, size_t bitcode_size, const struct lvmtl_spec *spec, unsigned nspec,
                     struct lvmtl_air_info *info, size_t *size);
+/* what an AIR function takes, a line an argument (air/air_to_nir.c, "reflection"); malloc'd, NULL: not readable */
+char *lvmtl_air_reflect(const void *bitcode, size_t size);
 /* a fragment function's NIR of lvmtl_air_nir, joined to the vertex function it is used with (their info.vary) */
 void *lvmtl_shader_create_fs(const void *nir, size_t size, const uint32_t *vs_vary, const uint32_t *fs_vary);
 
@@ -203,6 +243,9 @@ struct lvmtl_dispatch {
 	} yuv[4];
 	unsigned nyuv;
 	uint8_t pyr7;                           /* ksepGP7x7 (kernels/): in two steps, see pyr7_locked */
+	lvmtl_res *args;                        /* not NULL: grid is in here */
+	unsigned args_offset;
+	uint8_t mid;                            /* between the draws of a pass */
 };
 void lvmtl_dispatch(const struct lvmtl_dispatch *d);
 /* the same for a texture that draws sample, before their pass begins */
@@ -248,6 +291,9 @@ void lvmtl_texture_upload(lvmtl_res *tex, unsigned level, unsigned slice, unsign
 /* format: how its bits are read, 0 as the texture's */
 lvmtl_res *lvmtl_texture_view(lvmtl_res *tex, unsigned level, unsigned levels, unsigned slice, unsigned slices,
                               unsigned format);
+/* one of the two numbers of a depth and stencil texture, tight: what 1: depth, 4 bytes a pixel; 2: stencil, 1 byte. write: into it */
+void lvmtl_texture_aspect(lvmtl_res *tex, unsigned level, unsigned slice, unsigned x, unsigned y, unsigned w, unsigned h,
+    void *data, size_t row_bytes, unsigned what, bool write);
 void lvmtl_texture_download(lvmtl_res *tex, unsigned level, unsigned slice, unsigned x, unsigned y, unsigned w,
                             unsigned h, void *data, size_t row_bytes);
 void lvmtl_res_destroy(lvmtl_res *res);
@@ -257,9 +303,13 @@ void lvmtl_texture_copy(lvmtl_res *dst, unsigned dst_level, unsigned dst_slice, 
 /* a region of src into dst (blit encoder texture copies) */
 void lvmtl_texture_copy_box(lvmtl_res *dst, unsigned dst_level, unsigned dst_slice, unsigned dx, unsigned dy, lvmtl_res *src,
                             unsigned src_level, unsigned src_slice, unsigned sx, unsigned sy, unsigned w, unsigned h);
+/* src, turned by 90 degrees `turn` times (MTLTextureRotation), into the box of dst */
+void lvmtl_texture_turn(lvmtl_res *dst, lvmtl_res *src, unsigned turn, unsigned x, unsigned y, unsigned w, unsigned h);
 
 void lvmtl_pass_begin(const struct lvmtl_pass *p);
 void lvmtl_draw(const struct lvmtl_draw *d);
+/* after lvmtl_pass_begin: the places in `r` where this pass counts samples are 0 */
+void lvmtl_visible_begin(lvmtl_res *r, const uint32_t *offsets, unsigned n);
 void lvmtl_pass_end(void);
 /*
  * Two draws with the same sum (0: not known) make the same pixels of the same pixels: it is made of the state, the vertices,
@@ -272,6 +322,10 @@ const char *lvmtl_draw_sum_why(void);
 int lvmtl_draw_reads(const struct lvmtl_draw *d, const lvmtl_res *r);
 /* copy (blit encoder) between buffers */
 void lvmtl_buffer_copy(lvmtl_res *dst, size_t dst_off, lvmtl_res *src, size_t src_off, size_t size);
+/* the program has the address of the buffer (-contents), it may write there from now on */
+/* did the GPU write there since this was asked last? (or may have; its work is waited for apart) */
+bool lvmtl_buffer_news(lvmtl_res *r);
+void lvmtl_buffer_seen(lvmtl_res *r);
 /* flush the GPU work; wait != 0: return when done */
 void lvmtl_flush(int wait);
 /* flush without waiting; lvmtl_wait(what it returned) returns when that work is done */

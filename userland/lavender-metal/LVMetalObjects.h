@@ -28,7 +28,18 @@ NSUInteger lv_bpp(MTLPixelFormat f);
 	 * by the command buffer that uses it (lv_surfaceIn before its kernels, lv_surfaceOut after them) */
 	IOSurfaceRef _surface;
 	uint32_t _surfaceSeed;
+	BOOL _seen;                     /* somebody asked for the address (lvmtl_buffer_seen) */
+	BOOL _known;                    /* by its address (lv_handle_buffer) */
+	/* newBufferWithBytesNoCopy: the contents are the program's own memory; again the GPU works on a copy (lv_users_in) */
+	void *_user;
+	void *_userAt;
+	id _userFree;
+	_Atomic bool _behind;           /* what the GPU wrote is still to come back */
+	uint64_t *_sums;                /* of each 16 KB of the program's memory when they were last the same */
+	_Atomic unsigned _usedAt;       /* the commit it was last recorded before */
 }
+- (instancetype)initWithDevice:(id<MTLDevice>)device user:(void *)p length:(NSUInteger)length options:(MTLResourceOptions)options
+                        freed:(const void *)block;
 @property (nonatomic, readonly) NSUInteger length;
 @property (nonatomic, readonly) MTLResourceOptions resourceOptions;
 - (instancetype)initWithDevice:(id<MTLDevice>)device length:(NSUInteger)length options:(MTLResourceOptions)options
@@ -49,6 +60,7 @@ struct lv_map {
 @interface LVTexture : LVObject <MTLTexture, LVGPUResource> {
 @public
 	uint8_t *_mem;                  /* the CPU's copy, from its first use of it (-lv_base): most textures are the GPU's alone */
+	uint64_t _handle;               /* in argument buffers (lv_handle) */
 	size_t _memSize;
 	IOSurfaceRef _iosurface;
 	NSUInteger _iosurfacePlane, _rowBytes, _slices, _rows;
@@ -70,6 +82,9 @@ struct lv_map {
 	BOOL _yuvMade;                  /* _gpu is its own and holds the picture of the surface's seed _yuvSeed */
 	uint32_t _yuvSeed;
 	BOOL _canvas;                   /* a surface of the display's: _gpu is the canvas (LVMetalDisplay.m) */
+	uint8_t _turn;                  /* MTLTextureDescriptor.rotation: the surface is upright, the texture lies on its side */
+	BOOL _apart;                    /* drawn apart: _gpu is _own (or a view of it), which goes to the surface, _shown, at the commit */
+	lvmtl_res *_own, *_shown;
 	NSData *_map;                   /* of a picture that is only sampled: struct lv_map (-lv_map; nil: not made) */
 	uint8_t _mapSeen, _mapMade;     /* asked for so often since the last change; made so many times */
 	BOOL _mapMaking;
@@ -89,6 +104,7 @@ struct lv_map {
 - (BOOL)lv_yuv:(struct lvmtl_yuv *)u;
 - (NSData *)lv_map;
 - (void)lv_gpuWillWrite;        /* the command buffer being made writes it (a staged copy goes back after the commit) */
++ (void)lv_ownOut:(NSArray *)list;             /* before the commit's flush: pictures drawn apart go to their surfaces */
 + (void)lv_stagedBack:(NSMutableArray *)list;  /* after the commit's flush: staged copies its work wrote back into their surfaces */
 @end
 
@@ -99,6 +115,7 @@ struct lv_map {
 @interface LVSampler : LVState {
 @public
 	void *_cso;
+	uint64_t _handle;               /* in argument buffers (lv_handle) */
 	BOOL _edge;                     /* outside a texture it gives the nearest texel */
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(MTLSamplerDescriptor *)d;
@@ -108,7 +125,11 @@ struct lv_map {
 @public
 	void *_cso;
 	struct lvmtl_depth_desc _dd;     /* (for a capture) */
+	void *_bits[8];
 }
+/* the state for one bit of a stencil value the fragment function makes (LVPipeline's _bit), after a draw with this one that wrote
+ * zeros there and all of the depth */
+- (void *)lv_bit:(unsigned)n;
 
 - (instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(MTLDepthStencilDescriptor *)d;
 @end
@@ -123,6 +144,8 @@ struct lv_map {
  */
 @interface LVSharedEvent : LVObject <MTLSharedEvent>
 @property (readonly) unsigned int eventPort;
+- (void)lv_promise:(uint64_t)v;
+- (BOOL)lv_promised:(uint64_t)v;
 @end
 
 /* small data given with set...Bytes: one buffer for all of an encoder's */
@@ -144,6 +167,9 @@ struct lv_map {
 	uint8_t _vbidx[LVMTL_MAX_VB];
 	unsigned _nvb;
 	LVAirShader *_air[2];            /* both functions translated here (LVMetalAIR.m), or none: then _rec is theirs */
+	LVAirShader *_vertices;          /* it rasterizes nothing: the vertex function as a kernel, for what it writes to buffers */
+	void *_bit[8], *_noColour;       /* its fragment function writes stencil: once more for each bit (LVMTL_SPEC_STENCIL) */
+	NSArray *_bitAir;
 	BOOL _toldNoShaders;             /* (one line when something draws with it and its functions are not cached) */
 	struct lvmtl_blend_desc _bd;     /* (for a capture) */
 	BOOL _caVertex, _opaque;         /* CoreAnimation's vertex function (matrix: its first buffer, position: attribute 0) */
@@ -200,6 +226,11 @@ void lv_recs_free(struct lv_recs *r);
 	uint32_t _stencilRef[2];         /* front, back */
 	float _bias, _biasSlope, _biasClamp;
 	NSUInteger _baseVertex, _baseInstance;  /* of the draw being recorded */
+	__unsafe_unretained id _args;           /* ... an indirect one: its buffer */
+	NSMutableData *_visible;                /* where the pass counts the samples that pass (uint32_t each) */
+	NSUInteger _visibleAt;                  /* ... of the next draws, 1 more; 0: not counted */
+	NSMutableArray *_kernels;               /* struct lvmtl_dispatch of the draws that rasterize nothing (lv_rec.kernel) */
+	NSUInteger _argsOffset;
 	LVBytes *_bytes;
 	NSMutableArray *_yuvs;           /* textures of pixel format 500 its draws sample: made RGB before the pass */
 	NSMutableArray *_sums;           /* (a capture: what each draw's vertices and indices were when it was encoded) */
@@ -214,6 +245,11 @@ void lv_recs_free(struct lv_recs *r);
 @property (nonatomic, strong) MTLRenderPassDescriptor *pass;
 @property (nonatomic) NSUInteger draws, gpuDraws;
 @property (nonatomic) BOOL ended;
+@end
+
+@class LVCommandBuffer;
+@interface LVParallelEncoder : LVObject <MTLParallelRenderCommandEncoder>
+- (instancetype)initWithCommandBuffer:(LVCommandBuffer *)cb pass:(MTLRenderPassDescriptor *)desc;
 @end
 
 @interface LVBlitEncoder : LVObject <MTLBlitCommandEncoder> {
@@ -248,6 +284,8 @@ void lv_recs_free(struct lv_recs *r);
 @interface LVComputeEncoder : LVObject <MTLComputeCommandEncoder> {
 @public
 	NSMutableArray *_records;        /* NSData of struct lvmtl_dispatch */
+	__unsafe_unretained id _args;           /* of the indirect dispatch being recorded */
+	NSUInteger _argsOffset;
 	NSMutableArray *_keep;
 	NSMutableArray *_wrote;          /* LVTexture its kernels write: marked at the commit */
 	id _buf[31];
@@ -270,9 +308,29 @@ void lv_recs_free(struct lv_recs *r);
 @end
 NSUInteger lv_texture_bytes(MTLTextureDescriptor *d);
 
-@interface LVCommandQueue : LVObject <MTLCommandQueue> {
-	NSUInteger _gpuPriority, _bgPriority;
+/* LVMetalArgs.m: argument buffers */
+uint64_t lv_handle_buffer(LVBuffer *b);
+void lv_handle_gone(uint64_t start);
+uint64_t lv_handle(id o, uint64_t *own);
+/* what a function's in->arg[n] names, with the encoder's buffers and their offsets; nil: nothing */
+id lv_arg_object(const struct lvmtl_air_info *in, unsigned n, id const __strong *bufs, const NSUInteger *offs, NSUInteger *offset);
+
+/* a command buffer's place among those of its queue, kept from -enqueue on (or from a commit that has to wait) */
+@class LVCommandBuffer;
+@interface LVPlace : NSObject {
+@public
+	__weak LVCommandBuffer *_cb;
+	LVCommandBuffer *_ready;        /* committed */
 }
+@end
+
+@interface LVCommandQueue : LVObject <MTLCommandQueue> {
+@public
+	NSUInteger _gpuPriority, _bgPriority;
+	NSMutableArray<LVPlace *> *_order;
+	BOOL _going;
+}
+- (void)lv_go;
 @end
 
 @interface LVCommandBuffer : LVObject <MTLCommandBuffer> {
@@ -284,6 +342,13 @@ NSUInteger lv_texture_bytes(MTLTextureDescriptor *d);
 	NSMutableArray *_staged, *_surfaceBuffers;
 	BOOL _pending;
 	dispatch_group_t _done;
+@public
+	NSMutableArray *_when;                   /* of each drawable: 0 as soon as it is done, > 0 at that time, < 0 so long after the last */
+	LVPlace *_place;
+	dispatch_group_t _sent;                  /* a commit that was held back: until its work is with the GPU */
+	NSMutableArray *_waits, *_signals;       /* @[ event, value ] */
+	BOOL _late;                              /* waited long enough for its events */
+	CFTimeInterval _begun, _gone, _ended;    /* the commit, its end, the GPU's end (seconds of mach_absolute_time) */
 }
 @property (nonatomic, readonly, strong) id<MTLCommandQueue> commandQueue;
 @property (nonatomic, readonly) MTLCommandBufferStatus status;
@@ -292,8 +357,9 @@ NSUInteger lv_texture_bytes(MTLTextureDescriptor *d);
 
 /* one pass to a file (LVMetalCapture.m); lv_capture_on: from how many draws on, 0: this process has none to write */
 /* LVMetalDisplay.m: the display's surfaces, drawn on in one texture of our own */
-lvmtl_res *lv_canvas_for(const struct lvmtl_api *g, IOSurfaceRef s, MTLPixelFormat format, NSUInteger w, NSUInteger h);
-void lv_canvas_drawn(IOSurfaceRef s, int x, int y, int w, int h);
+lvmtl_res *lv_canvas_for(const struct lvmtl_api *g, IOSurfaceRef s, MTLPixelFormat format, NSUInteger w, NSUInteger h, unsigned turn,
+    bool target);
+void lv_canvas_drawn(IOSurfaceRef s, unsigned turn, int x, int y, int w, int h);
 void lv_canvas_show(const struct lvmtl_api *g);
 /* what of the passes need not be drawn: a beginning as in the last frames (the wallpaper) is copied, and what later draws hide
  * is left out; true: lv_memo_end is to be called when they have run */
@@ -316,6 +382,7 @@ struct lv_rec {
 	bool opaque;                    /* writes every pixel it covers whatever was there */
 	bool plain;                     /* writes nothing but pixels of the target */
 	bool edge;                      /* its sampler's _edge */
+	const struct lvmtl_dispatch *kernel;    /* not a draw: the vertices of a pipeline that rasterizes nothing, as a kernel's threads */
 	__unsafe_unretained LVTexture *picture;         /* it lays this texture over what is there, texel for texel; nil: not such a draw */
 };
 static inline struct lv_rec *

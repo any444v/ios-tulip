@@ -11,7 +11,8 @@
 
 struct lv_air {
    const struct air_shader_info *info;
-   int8_t slot_of[32];                 /* Metal buffer index -> pointer slot, -1: none yet */
+   int8_t slot_of[128];                /* the front end's buffer index (Metal's, then argument buffers' members) -> pointer slot, -1: none yet */
+   struct lvmtl_air_info *out;
    uint8_t nbuf;
    uint16_t nullcmp;
    int8_t buf[16];
@@ -41,6 +42,24 @@ lv_air_spec(const struct lv_air *a, uint32_t id, uint64_t def)
    return def;
 }
 
+/* a resource of an argument buffer: its number in the function's list of those, -1: too many */
+static int
+lv_air_arg(struct lv_air *a, unsigned set, unsigned offset)
+{
+   struct lvmtl_air_info *o = a->out;
+   for (unsigned i = 0; i < o->nargs; i++) {
+      if (o->arg[i].set == set && o->arg[i].offset == offset)
+         return (int)i;
+   }
+   if (o->nargs == ARRAY_SIZE(o->arg) || set > 30) {
+      lv_air_fail(a, "too many resources in argument buffers, buffer", set);
+      return -1;
+   }
+   o->arg[o->nargs].set = (uint8_t)set;
+   o->arg[o->nargs].offset = offset;
+   return o->nargs++;
+}
+
 /* the pointer (SSBO slot << 32 | offset) of Metal's buffer n, as its two halves */
 static bool
 lv_air_ptr(nir_builder *b, struct lv_air *a, nir_src *index, nir_def **slot, nir_def **off)
@@ -50,24 +69,32 @@ lv_air_ptr(nir_builder *b, struct lv_air *a, nir_src *index, nir_def **slot, nir
       return false;
    }
    const unsigned n = nir_src_as_uint(*index);
-   for (unsigned i = 0; i < a->info->num_resources; i++) {
-      const struct air_resource *r = &a->info->resources[i];
-      if ((r->kind == AIR_RESOURCE_CONSTANT_BUFFER || r->kind == AIR_RESOURCE_DEVICE_BUFFER) && r->index == n &&
-          r->argbuf_set != ~0u) {
-         lv_air_fail(a, "an argument buffer's member, buffer", r->argbuf_set);
-         return false;
-      }
-   }
-   if (n >= 31) {
-      lv_air_fail(a, "a buffer index past Metal's:", n);
+   if (n >= ARRAY_SIZE(a->slot_of)) {
+      lv_air_fail(a, "too many buffers, index", n);
       return false;
    }
    if (a->slot_of[n] < 0) {
+      unsigned metal = n;
+      for (unsigned i = 0; i < a->info->num_resources; i++) {
+         const struct air_resource *r = &a->info->resources[i];
+         if ((r->kind == AIR_RESOURCE_CONSTANT_BUFFER || r->kind == AIR_RESOURCE_DEVICE_BUFFER) && r->index == n &&
+             r->argbuf_set != ~0u) {
+            const int k = r->argbuf_whole ? 0 : lv_air_arg(a, r->argbuf_set, r->argbuf_offset);
+            if (k < 0)
+               return false;
+            metal = r->argbuf_whole ? r->argbuf_set : LVMTL_ARG_BUF + (unsigned)k;
+            break;
+         }
+      }
+      if (metal == n && n >= 31) {
+         lv_air_fail(a, "a buffer index past Metal's:", n);
+         return false;
+      }
       if (a->nbuf == 16) {
          lv_air_fail(a, "more than 16 buffers, index", n);
          return false;
       }
-      a->buf[a->nbuf] = (int8_t)n;
+      a->buf[a->nbuf] = (int8_t)metal;
       a->slot_of[n] = (int8_t)a->nbuf++;
    }
    const unsigned at = 8u * a->slot_of[n];
@@ -76,6 +103,25 @@ lv_air_ptr(nir_builder *b, struct lv_air *a, nir_src *index, nir_def **slot, nir
    *slot = nir_unpack_64_2x32_split_y(b, p);
    *off = nir_unpack_64_2x32_split_x(b, p);
    return true;
+}
+
+/* a number of the draw whose vertices are a kernel's threads: 0 the first vertex, 1 how many, 2 the base instance */
+static nir_def *
+lv_air_draw(nir_builder *b, struct lv_air *a, unsigned what)
+{
+   const unsigned n = 126 + what / 2;
+   if (a->slot_of[n] < 0) {
+      if (a->nbuf == 16) {
+         lv_air_fail(a, "more than 16 buffers, a draw's number", what);
+         return nir_imm_int(b, 0);
+      }
+      a->buf[a->nbuf] = (int8_t)(LVMTL_BUF_DRAW + what / 2);
+      a->slot_of[n] = (int8_t)a->nbuf++;
+   }
+   const unsigned at = 8u * a->slot_of[n];
+   nir_def *p = nir_load_ubo(b, 1, 64, nir_imm_int(b, 1), nir_imm_int(b, at), .align_mul = 8, .align_offset = 0,
+                             .range_base = at, .range = 8);
+   return what & 1 ? nir_unpack_64_2x32_split_y(b, p) : nir_unpack_64_2x32_split_x(b, p);
 }
 
 static nir_def *
@@ -102,6 +148,14 @@ lv_air_intrin(nir_builder *b, nir_intrinsic_instr *in, void *data)
    nir_def *slot, *off, *v;
    b->cursor = nir_before_instr(&in->instr);
    switch (in->intrinsic) {
+   case nir_intrinsic_load_first_vertex:
+   case nir_intrinsic_load_draw_id:                /* (stands for the vertex count: lv_air_lower) */
+   case nir_intrinsic_load_base_instance:
+      if (b->shader->info.stage != MESA_SHADER_COMPUTE)
+         return false;
+      nir_def_replace(&in->def, lv_air_draw(b, a, in->intrinsic == nir_intrinsic_load_first_vertex ? 0 :
+                                            in->intrinsic == nir_intrinsic_load_draw_id ? 1 : 2));
+      return true;
    case nir_intrinsic_load_ubo:
       if (a->info->threadgroup_bases_ubo && nir_src_is_const(in->src[0]) &&
           nir_src_as_uint(in->src[0]) == a->info->threadgroup_bases_ubo - 1) {
@@ -201,6 +255,22 @@ lv_air_intrin(nir_builder *b, nir_intrinsic_instr *in, void *data)
    default:
       return false;
    }
+}
+
+/* the value for stencil: one bit of it decides about the pixel (LVMTL_SPEC_STENCIL), or nothing does and it is only kept in use,
+ * for the function's resources to have the same places in all of them */
+static bool
+lv_air_stencil(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   nir_variable *v = in->intrinsic == nir_intrinsic_store_deref ? nir_intrinsic_get_var(in, 0) : NULL;
+   if (!v || v->data.mode != nir_var_shader_out || v->data.location != FRAG_RESULT_STENCIL)
+      return false;
+   const unsigned n = *(const unsigned *)data;
+   b->cursor = nir_before_instr(&in->instr);
+   nir_def *s = nir_u2u32(b, nir_channel(b, in->src[1].ssa, 0));
+   nir_demote_if(b, n ? nir_ieq_imm(b, nir_iand_imm(b, s, 1u << (n - 1)), 0) : nir_ieq_imm(b, s, 0xffffffffu));
+   nir_instr_remove(&in->instr);
+   return true;
 }
 
 /* after the lowering: an image whose number is not known (a5xx's code has it in the instruction) */
@@ -362,9 +432,12 @@ lv_air_record(struct lv_air *a, const struct lv_slotmap *map, struct lvmtl_air_i
          const uint8_t to = image ? map->img[at] : s->kind == AIR_RESOURCE_TEXTURE ? map->tex[at] : map->samp[at];
          if (to == 0xff || s->null_texture)
             continue;
+         int metal = (int)at;
          if (s->argbuf_set != ~0u) {
-            lv_air_fail(a, "an argument buffer's texture or sampler, buffer", s->argbuf_set);
-            return false;
+            const int m = lv_air_arg(a, s->argbuf_set, s->argbuf_offset + 8 * k);
+            if (m < 0)
+               return false;
+            metal = LVMTL_ARG_TEX + m;
          }
          if (s->level_of_plus1) {
             lv_air_fail(a, "an image level picked at run time, texture", s->level_of_plus1 - 1);
@@ -379,7 +452,7 @@ lv_air_record(struct lv_air *a, const struct lv_slotmap *map, struct lvmtl_air_i
                lv_air_fail(a, "more than 32 samplers of its own:", r->nemb);
                return false;
             }
-            r->samp[r->nsamp].metal = s->inline_sampler ? -1 : (int16_t)at;
+            r->samp[r->nsamp].metal = s->inline_sampler ? -1 : (int16_t)metal;
             r->samp[r->nsamp].slot = to;
             if (s->inline_sampler) {
                r->samp[r->nsamp].emb = r->nemb;
@@ -387,7 +460,7 @@ lv_air_record(struct lv_air *a, const struct lv_slotmap *map, struct lvmtl_air_i
             }
             r->nsamp++;
          } else {
-            r->tex[r->ntex].metal = (int16_t)at;
+            r->tex[r->ntex].metal = (int16_t)metal;
             r->tex[r->ntex++].slot = to | (image ? 0x80 : 0);
          }
       }
@@ -459,6 +532,7 @@ lv_air_lower(const void *bitcode, size_t size, const struct lvmtl_spec *spec, un
    void *mem = ralloc_context(NULL);
    struct lv_air a = { .fb_base = 120, .null_tex = -1, .spec = spec, .nspec = nspec };
    memset(a.slot_of, -1, sizeof(a.slot_of));
+   a.out = out;
 
    struct air_constant_value *fc = NULL;
    const unsigned nfc = air_module_function_constants(mem, bitcode, size, &fc);
@@ -480,7 +554,18 @@ lv_air_lower(const void *bitcode, size_t size, const struct lvmtl_spec *spec, un
    }
    struct air_shader_info info;
    const char *err = NULL;
-   const struct air_to_nir_options o = { .constants = fc, .num_constants = nfc };
+   struct air_stage_in in = { 0 };
+   const bool vertices = lv_air_spec(&a, LVMTL_SPEC_VERTEX, 0) != 0;
+   for (unsigned k = 0; k < nspec && vertices; k++) {
+      const uint32_t id = spec[k].id;
+      const uint64_t v = spec[k].bits;
+      if (id >= LVMTL_SPEC_ATTR && id < LVMTL_SPEC_ATTR + 31 && in.num_attributes < 31)
+         in.attributes[in.num_attributes++] = (struct air_stage_in_attribute){ id - LVMTL_SPEC_ATTR, v & 0xff, v >> 32, v >> 8 & 0xff };
+      else if (id >= LVMTL_SPEC_LAYOUT && id < LVMTL_SPEC_LAYOUT + 31 && in.num_layouts < 31)
+         in.layouts[in.num_layouts++] = (struct air_stage_in_layout){ id - LVMTL_SPEC_LAYOUT, (uint32_t)v, v >> 32 & 0xff, v >> 40 };
+   }
+   const struct air_to_nir_options o = { .constants = fc, .num_constants = nfc, .vertex_as_kernel = vertices,
+                                         .stage_in = vertices ? &in : NULL };
    nir_shader *s = air_to_nir(mem, bitcode, size, NULL, &o, nir_options, &info, &err);
    if (!s) {
       snprintf(out->error, sizeof(out->error), "%s", err ? err : "?");
@@ -516,6 +601,16 @@ lv_air_lower(const void *bitcode, size_t size, const struct lvmtl_spec *spec, un
       }
       s->info.shared_memory_explicit_layout = true;      /* (offsets already: load_shared) */
    }
+   if (vertices && stage == MESA_SHADER_COMPUTE) {
+      /* (the last group has threads past the last vertex) */
+      s->info.workgroup_size[0] = LVMTL_VERTEX_GROUP;
+      s->info.workgroup_size[1] = s->info.workgroup_size[2] = 1;
+      nir_builder b = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(s)));
+      nir_push_if(&b, nir_uge(&b, nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0), nir_load_draw_id(&b)));
+      nir_jump(&b, nir_jump_return);
+      nir_pop_if(&b, NULL);
+      nir_metadata_preserve(b.impl, nir_metadata_none);
+   }
    s->info.num_ubos = s->info.num_ssbos = 0;
    NIR_PASS_V(s, nir_lower_returns);         /* (a kernel that returns early and calls nothing: the front end leaves it) */
    NIR_PASS_V(s, nir_lower_reg_intrinsics_to_ssa);
@@ -543,6 +638,13 @@ lv_air_lower(const void *bitcode, size_t size, const struct lvmtl_spec *spec, un
       NIR_PASS(progress, s, nir_opt_dead_cf);
       NIR_PASS(progress, s, nir_opt_dce);
    } while (progress && ++rounds < 32);
+   if (stage == MESA_SHADER_FRAGMENT && nir_find_variable_with_location(s, nir_var_shader_out, FRAG_RESULT_STENCIL)) {
+      unsigned bit = (unsigned)lv_air_spec(&a, LVMTL_SPEC_STENCIL, 0);
+      out->stencil = 1;
+      NIR_PASS_V(s, nir_shader_intrinsics_pass, lv_air_stencil, nir_metadata_control_flow, &bit);
+      NIR_PASS_V(s, nir_opt_dce);
+      NIR_PASS_V(s, nir_remove_dead_variables, nir_var_shader_out, NULL);
+   }
    NIR_PASS_V(s, nir_shader_intrinsics_pass, lv_air_intrin, nir_metadata_control_flow, &a);
    NIR_PASS_V(s, nir_shader_instructions_pass, lv_air_instr, nir_metadata_control_flow, &a);
    if (a.err[0])

@@ -1,0 +1,28 @@
+a5xx: what shaders wrote into buffers is in memory before the next batch reads it as indices
+
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_gmem.c
+@@ -929,6 +929,8 @@
+    lv_gpu_begin(batch, ring);
+ }
+ 
++bool fd5_lv_buf_written;   /* (lvmtl.c) a draw of this batch wrote into a buffer */
++
+ static void
+ fd5_emit_sysmem_fini(struct fd_batch *batch)
+ {
+@@ -943,6 +945,14 @@
+ 
+    fd5_event_write(batch, ring, PC_CCU_FLUSH_COLOR_TS, true);
+    fd5_event_write(batch, ring, PC_CCU_FLUSH_DEPTH_TS, true);
++
++   /* lavender: what a shader wrote into a buffer is still in the UCHE. Shaders and the vertex fetch read through it, but
++    * indices and the arguments of an indirect draw are read from memory: they were those of before, in part (WebGL's
++    * 8-bit indices, which ANGLE widens with a kernel). */
++   if (batch->nondraw || fd5_lv_buf_written) {
++      fd5_lv_buf_written = false;
++      fd5_emit_flush(batch->ctx, ring);
++   }
+ }
+ 
+ void

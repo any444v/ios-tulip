@@ -1,0 +1,53 @@
+lavender: fd_lv_blocks, a level of a compressed texture as whole numbers, for copies by the 3D engine (LVMetal: lvmtl.c,
+copy_blocks). Before, every copy from one compressed texture to another was lost: ANGLE makes all its textures so.
+
+--- a/src/gallium/drivers/freedreno/freedreno_resource.c	2026-12-23 22:33:37.870658784 +0500
++++ b/src/gallium/drivers/freedreno/freedreno_resource.c	2026-12-23 22:33:37.870759435 +0500
+@@ -1693,6 +1693,47 @@
+    return NULL;
+ }
+ 
++/*
++ * lavender (LVMetal): one level and layer of a compressed texture as a texture of whole numbers, a texel for each block, in the same
++ * memory: the 3D engine copies blocks so. Compressed ones are never in tiles. The driver does not know that the two are one: who
++ * uses it flushes before and after.
++ */
++struct pipe_resource *fd_lv_blocks(struct pipe_resource *prsc, unsigned level, unsigned layer);
++struct pipe_resource *
++fd_lv_blocks(struct pipe_resource *prsc, unsigned level, unsigned layer)
++{
++   struct fd_resource *of = fd_resource(prsc);
++   const struct util_format_description *d = util_format_description(prsc->format);
++   struct pipe_resource t = *prsc;
++
++   if (fd_resource_tile_mode(prsc, level) || of->layout.ubwc || (d->block.bits != 64 && d->block.bits != 128))
++      return NULL;
++   t.target = PIPE_TEXTURE_2D;
++   t.format = d->block.bits == 64 ? PIPE_FORMAT_R32G32_UINT : PIPE_FORMAT_R32G32B32A32_UINT;
++   t.width0 = util_format_get_nblocksx(prsc->format, u_minify(prsc->width0, level));
++   t.height0 = util_format_get_nblocksy(prsc->format, u_minify(prsc->height0, level));
++   t.depth0 = t.array_size = 1;
++   t.last_level = 0;
++   t.nr_samples = t.nr_storage_samples = 0;
++   t.next = NULL;
++   t.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET;
++
++   struct fd_resource *rsc = alloc_resource_struct(prsc->screen, &t);
++   if (!rsc)
++      return NULL;
++   fd_resource_layout_init(&rsc->b.b);
++   fd_resource_set_bo(rsc, fd_bo_ref(of->bo));
++   rsc->internal_format = t.format;
++   rsc->layout.layer_first = true;
++   rsc->layout.pitch0 = fd_resource_pitch(of, level);
++   rsc->layout.pitchalign = 6;
++   struct fdl_slice *slice = fd_resource_slice(rsc, 0);
++   slice->offset = fd_resource_offset(of, level, layer);
++   slice->size0 = rsc->layout.pitch0 * t.height0;
++   rsc->valid = of->valid = true;      /* (or a map of the first copy for reading does not wait) */
++   return &rsc->b.b;
++}
++
+ bool
+ fd_render_condition_check(struct pipe_context *pctx)
+ {

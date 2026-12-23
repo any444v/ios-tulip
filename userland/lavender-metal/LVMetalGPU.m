@@ -42,6 +42,10 @@ lv_bootarg(const char *name, int def)
 			args[0] = 0;
 		}
 	});
+	const char *env = getenv(name);         /* (launchctl setenv: to try another value without a reboot) */
+	if (env != NULL) {
+		return atoi(env);
+	}
 	snprintf(key, sizeof(key), "%s=", name);
 	for (const char *p = args; (p = strstr(p, key)) != NULL; p++) {
 		if (p == args || p[-1] == ' ') {
@@ -238,10 +242,10 @@ lv_gpu(void)
 		} while (0)
 		SYM(init); SYM(shader_create); SYM(shader_spirv); SYM(sampler_create); SYM(blend_create); SYM(depth_create);
 		SYM(state_destroy); SYM(buffer_create); SYM(texture_create); SYM(texture_iosurface); SYM(texture_iosurface_plane); SYM(texture_buffer); SYM(texture_upload);
-		SYM(res_destroy); SYM(shader_flags); SYM(pass_begin); SYM(draw); SYM(pass_end); SYM(flush); SYM(dispatch); SYM(texture_download); SYM(texture_view); SYM(texture_copy); SYM(texture_copy_box); SYM(shader_spirv2); SYM(spirv_nir);
+		SYM(res_destroy); SYM(shader_flags); SYM(pass_begin); SYM(draw); SYM(pass_end); SYM(flush); SYM(dispatch); SYM(texture_download); SYM(texture_aspect); SYM(texture_view); SYM(texture_copy); SYM(texture_copy_box); SYM(texture_turn); SYM(air_reflect); SYM(shader_spirv2); SYM(spirv_nir);
 		SYM(velems_create); SYM(flush_fence); SYM(submit); SYM(wait); SYM(air_nir); SYM(shader_create_fs);
 		SYM(shader_create_kept); SYM(texture_zero); SYM(texture_swizzle); SYM(texture_mips); SYM(texture_from_buffer);
-		SYM(shader_empty_fs); SYM(buffer_copy); SYM(yuv); SYM(draw_sum); SYM(draw_sum_why); SYM(draw_reads);
+		SYM(shader_empty_fs); SYM(buffer_copy); SYM(buffer_seen); SYM(buffer_news); SYM(visible_begin); SYM(yuv); SYM(draw_sum); SYM(draw_sum_why); SYM(draw_reads);
 #undef SYM
 		if (api.init == NULL || api.flush == NULL || api.draw == NULL || api.shader_spirv == NULL) {
 			fprintf(stderr, "LVMetal: libOSMesa has no lvmtl entry points\n");

@@ -233,9 +233,79 @@ mem32(nir_intrinsic_op intrin, uint8_t bytes, uint8_t bit_size, uint32_t align, 
  * (and with the mask, then or with the data). The Adreno 512 takes the atomic's data register pair for the address
  * (SMMU fault at data | next register << 32, GPU hang: self-test T18, Pride's setup kernel), so the pair becomes a
  * plain load, merge, store of that word. Two threads storing the two halves of one word at once can lose one of the
- * stores; a thread writing its own record (what the kernels do) cannot. lv_lower_keep_atomics = 1 keeps the atomics.
+ * stores; a thread writing its own record cannot. ANGLE's kernels write a 16-bit index each (WebGL's 8-bit indices: triangles
+ * were missing): where the address may be another thread's half of the word (own_word) the atomics stay, one pair for each
+ * slot, as global_atomic below. lv_lower_keep_atomics = 1 keeps the atomics as they are.
  */
 int lv_lower_keep_atomics = 0;
+
+/* how many low bits are 0 in all of an address that is not a constant, or the same number for every thread */
+static unsigned
+varying_zeros(nir_scalar v, unsigned depth)
+{
+   if (nir_scalar_is_const(v) || nir_scalar_is_undef(v))
+      return 32;
+   if (nir_scalar_is_intrinsic(v)) {
+      switch (nir_scalar_intrinsic_op(v)) {
+      case nir_intrinsic_load_ubo:
+      case nir_intrinsic_load_push_constant:
+         return nir_src_is_const(nir_instr_as_intrinsic(v.def->parent_instr)->src[0]) ? 32 : 0;        /* (the buffers' addresses) */
+      default:
+         return 0;
+      }
+   }
+   if (!depth || !nir_scalar_is_alu(v))
+      return 0;
+   depth--;
+#define SRC(n) varying_zeros(nir_scalar_chase_alu_src(v, n), depth)
+   unsigned a, b;
+   switch (nir_scalar_alu_op(v)) {
+   case nir_op_mov:
+   case nir_op_u2u32:
+   case nir_op_u2u64:
+   case nir_op_i2i32:
+   case nir_op_i2i64:
+   case nir_op_unpack_64_2x32_split_x:
+   case nir_op_pack_64_2x32_split:
+      return SRC(0);
+   case nir_op_iadd:
+      a = SRC(0);
+      b = SRC(1);
+      return MIN2(a, b);
+   case nir_op_ishl: {
+      nir_scalar by = nir_scalar_chase_alu_src(v, 1);
+      a = SRC(0);
+      return nir_scalar_is_const(by) ? MIN2(a + (nir_scalar_as_uint(by) & 63), 32) : a;
+   }
+   case nir_op_imul:
+   case nir_op_amul:
+      for (unsigned i = 0; i < 2; i++) {
+         nir_scalar by = nir_scalar_chase_alu_src(v, i);
+         if (nir_scalar_is_const(by)) {
+            const uint64_t k = nir_scalar_as_uint(by);
+            a = SRC(1 - i);
+            return k ? MIN2(a + (unsigned)ffsll(k) - 1, 32) : 32;
+         }
+      }
+      return 0;
+   default:
+      return 0;
+   }
+#undef SRC
+}
+
+/* no two threads store into one 32-bit word: the pass above has the word's address as iand(address, ~3), or knows it */
+static bool
+own_word(nir_def *word)
+{
+   nir_scalar w = nir_scalar_chase_movs(nir_get_scalar(word, 0));
+   if (nir_scalar_is_alu(w) && nir_scalar_alu_op(w) == nir_op_iand) {
+      nir_scalar m = nir_scalar_chase_alu_src(w, 1);
+      if (nir_scalar_is_const(m) && (uint32_t)nir_scalar_as_uint(m) == ~3u)
+         w = nir_scalar_chase_alu_src(w, 0);
+   }
+   return varying_zeros(w, 12) >= 2;
+}
 
 static bool
 is_atomic_unused(nir_instr *i, nir_atomic_op op)
@@ -260,6 +330,18 @@ unatomic(nir_builder *b, nir_intrinsic_instr *in, void *data)
    if (andi->src[0].ssa != in->src[0].ssa || andi->src[1].ssa != in->src[1].ssa)
       return false;
    b->cursor = nir_after_instr(&in->instr);
+   if (b->shader->info.stage == MESA_SHADER_COMPUTE && !own_word(in->src[1].ssa)) {
+      const unsigned slots = *(const unsigned *)data;
+      for (unsigned i = 0; i < slots; i++) {
+         nir_if *nif = nir_push_if(b, nir_ieq_imm(b, in->src[0].ssa, i));
+         nir_ssbo_atomic(b, 32, nir_imm_int(b, i), in->src[1].ssa, andi->src[2].ssa, .atomic_op = nir_atomic_op_iand);
+         nir_ssbo_atomic(b, 32, nir_imm_int(b, i), in->src[1].ssa, in->src[2].ssa, .atomic_op = nir_atomic_op_ior);
+         nir_pop_if(b, nif);
+      }
+      nir_instr_remove(prev);
+      nir_instr_remove(&in->instr);
+      return true;
+   }
    nir_def *w = nir_load_ssbo(b, 1, 32, in->src[0].ssa, in->src[1].ssa, .align_mul = 4,
                               .access = nir_intrinsic_access(in));
    w = nir_ior(b, nir_iand(b, w, andi->src[2].ssa), in->src[2].ssa);
@@ -534,6 +616,22 @@ lv_null_access(nir_builder *b, nir_intrinsic_instr *in, void *data)
    return true;
 }
 
+/* [[point_coord]] goes down from the point's upper edge; the driver replaces the varying as OpenGL has it, from the lower one up */
+static bool
+point_down(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   if (in->intrinsic != nir_intrinsic_load_interpolated_input && in->intrinsic != nir_intrinsic_load_input)
+      return false;
+   const int y = 1 - (int)nir_intrinsic_component(in);
+   if (nir_intrinsic_io_semantics(in).location != VARYING_SLOT_PNTC || y < 0 || y >= in->def.num_components)
+      return false;
+   b->cursor = nir_after_instr(&in->instr);
+   nir_def *v = nir_vector_insert_imm(b, &in->def, nir_fsub_imm(b, 1.0, nir_channel(b, &in->def, y)), y);
+   nir_def_rewrite_uses_after(&in->def, v, v->parent_instr);
+   return true;
+}
+
+
 /* what follows the front end, for SPIR-V (lv_spirv_lower_map) and AIR (lvair.c) alike: a5xx's I/O, memory and images,
  * the slots packed when there is a map. all: the slots packed whatever their numbers are */
 static void
@@ -574,6 +672,8 @@ lv_lower_tail(nir_shader *s, gl_shader_stage stage, struct lv_slotmap *map, bool
     * (ldlv, the provoking vertex's value): NRF's denoise quads came out as two flat triangles */
    NIR_PASS_V(s, nir_lower_io, nir_var_shader_in | nir_var_shader_out, tsize,
               nir_lower_io_lower_64bit_to_32 | nir_lower_io_use_interpolated_input_intrinsics);
+   if (stage == MESA_SHADER_FRAGMENT)
+      NIR_PASS_V(s, nir_shader_intrinsics_pass, point_down, nir_metadata_control_flow, NULL);
 
 mem:
 
@@ -587,7 +687,7 @@ mem:
    const nir_lower_mem_access_bit_sizes_options mo = { .callback = mem32, .modes = nir_var_mem_ssbo | nir_var_mem_ubo | nir_var_mem_shared,
                                                       .may_lower_unaligned_stores_to_atomics = true };
    NIR_PASS_V(s, nir_lower_mem_access_bit_sizes, &mo);
-   NIR_PASS_V(s, nir_shader_intrinsics_pass, unatomic, nir_metadata_control_flow, NULL);
+   NIR_PASS_V(s, nir_shader_intrinsics_pass, unatomic, nir_metadata_none, &slots);
    NIR_PASS_V(s, nir_lower_samplers);
    NIR_PASS_V(s, nir_shader_intrinsics_pass, lower_image, nir_metadata_control_flow, NULL);
    if (all)
@@ -670,7 +770,7 @@ lv_spirv_lower_map(const uint32_t *words, size_t nwords, gl_shader_stage stage, 
  * copy of the buffer's first bytes behind the pointers (bind_stage).
  * params: the pointers read so (need: how many bytes of each); writes: the pointers the kernel writes through (~0: not known).
  */
-#define LV_PARAM_BYTES 256u     /* (CoreAnimation puts a colour matrix, 40 bytes, at 128) */
+#define LV_PARAM_BYTES 512u     /* (CoreAnimation puts a colour matrix, 40 bytes, at 128; osu! reads up to 272) */
 #define LV_PARAM_AT(p) (128u + (p) * LV_PARAM_BYTES)
 
 struct lv_params {

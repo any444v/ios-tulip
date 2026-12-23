@@ -1,0 +1,27 @@
+--- a/src/freedreno/fdl/fd5_layout.c
++++ b/src/freedreno/fdl/fd5_layout.c
+@@ -30,6 +30,11 @@
+    layout->nr_samples = nr_samples;
+    layout->layer_first = !is_3d;
+ 
++   /* tulip: the GPU writes depth and stencil in tiles always, those narrower than 16 pixels too (and small levels): every
++    * fourth row of an 8x8 depth texture was right, and the others zeros. The texture unit is told so (TILE_ALL). */
++   if (layout->tile_mode && util_format_is_depth_or_stencil(format))
++      layout->tile_all = true;
++
+    uint32_t heightalign = layout->cpp == 1 ? 32 : 16;
+    /* in layer_first layout, the level (slice) contains just one
+     * layer (since in fact the layer contains the slices)
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_texture.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_texture.c
+@@ -233,6 +233,10 @@
+       break;
+    }
+ 
++   /* tulip: levels less than 16 wide in tiles too (fd5_layout.c) */
++   if (rsc->layout.tile_all && util_format_is_depth_or_stencil(rsc->layout.format))
++      so->texconst3 |= A5XX_TEX_CONST_3_TILE_ALL;
++
+    return &so->base;
+ }
+ 

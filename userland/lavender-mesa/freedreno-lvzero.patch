@@ -3,7 +3,7 @@ lavender: fd_lv_zero, a new texture's memory cleared by the processor as it lies
 diff --color -ruN mu.orig/src/gallium/drivers/freedreno/freedreno_resource.c mu/src/gallium/drivers/freedreno/freedreno_resource.c
 --- mu.orig/src/gallium/drivers/freedreno/freedreno_resource.c	2026-12-22 17:18:31.048275099 +0500
 +++ mu/src/gallium/drivers/freedreno/freedreno_resource.c	2026-12-22 17:18:31.067308703 +0500
-@@ -1098,6 +1098,25 @@
+@@ -1098,6 +1098,27 @@
     return ret;
  }
  
@@ -19,10 +19,12 @@ diff --color -ruN mu.orig/src/gallium/drivers/freedreno/freedreno_resource.c mu/
 +   struct fd_resource *rsc = fd_resource(prsc);
 +   if (rsc->layout.ubwc)
 +      return false;
-+   void *map = fd_bo_map(rsc->bo);
-+   if (!map)
-+      return false;
-+   memset(map, 0, fd_bo_size(rsc->bo));
++   for (; rsc; rsc = rsc->stencil) {      /* (the stencil of a 32-bit depth is apart) */
++      void *map = fd_bo_map(rsc->bo);
++      if (!map)
++         return false;
++      memset(map, 0, fd_bo_size(rsc->bo));
++   }
 +   return true;
 +}
 +

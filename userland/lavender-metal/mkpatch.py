@@ -10,7 +10,7 @@ here = os.path.dirname(os.path.abspath(__file__))
 out = []
 air = sorted("air/" + n for n in os.listdir(os.path.join(here, "air")) if n.endswith((".c", ".h")))
 a5xx = ["a5xx/" + n for n in ("lv5.c", "lv5.h", "lv5check.c")]         # the draws' own command layer, a part of the driver
-for name in ["lvmtl.h", "lvmtl.c", "lvlower.c", "lvair.c"] + air + a5xx:
+for name in ["lvmtl.h", "lvmtl.c", "lvlower.c", "lvair.c", "lvpvrtc.c"] + air + a5xx:
     lines = open(os.path.join(here, name), newline="").read().replace("\r\n", "\n").split("\n")
     if lines[-1] == "":
         lines.pop()

@@ -2293,6 +2293,32 @@ image_index_at_level(struct air_ctx *c, const struct air_ptr *tex, const struct 
                     nir_imm_int(&c->b, base + count));
 }
 
+/* the same value computed twice (LLVM's own CSE is behind us, NIR's still to come) */
+static bool
+same_number(nir_def *a, nir_def *b, unsigned depth)
+{
+   if (a == b)
+      return true;
+   if (!depth || a->num_components != b->num_components || a->bit_size != b->bit_size)
+      return false;
+   const nir_instr *x = a->parent_instr, *y = b->parent_instr;
+   if (x->type != y->type)
+      return false;
+   if (x->type == nir_instr_type_load_const)
+      return nir_instrs_equal(x, y);
+   if (x->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *p = nir_instr_as_alu(a->parent_instr), *q = nir_instr_as_alu(b->parent_instr);
+   if (p->op != q->op)
+      return false;
+   for (unsigned i = 0; i < nir_op_infos[p->op].num_inputs; i++) {
+      if (memcmp(p->src[i].swizzle, q->src[i].swizzle, nir_ssa_alu_instr_src_components(p, i)) != 0 ||
+          !same_number(p->src[i].src.ssa, q->src[i].src.ssa, depth - 1))
+         return false;
+   }
+   return true;
+}
+
 static bool
 texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n)
 {
@@ -2444,11 +2470,19 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
       if (!strcmp(t.op, "write"))
          return air_error(c, "intrinsic: air.%s to a texture chosen at run time, which would "
                              "have to write both", n->part[0]);
+      /* `t[i].sample(s[i], ...)`: the sampler goes the way the texture went, or it is each texture with each sampler */
+      struct air_val *beside = op == 1 && in->num_operands > 2 ? air_get(c, in->operands[2]) : NULL;
+      if (beside && (beside->kind != AIR_VAL_PTR_SELECT || !same_number(chosen->def, beside->def, 6)))
+         beside = NULL;
       struct air_val *results[2];
       for (unsigned side = 0; side < 2; side++) {
          air_set(c, in->operands[op], chosen->elems[side]);
+         if (beside)
+            air_set(c, in->operands[2], beside->elems[side]);
          bool ok = texture_op(c, in, n);
          air_set(c, in->operands[op], chosen);
+         if (beside)
+            air_set(c, in->operands[2], beside);
          if (!ok)
             return false;
          results[side] = in->base.type && in->base.type->kind != AIR_TYPE_VOID

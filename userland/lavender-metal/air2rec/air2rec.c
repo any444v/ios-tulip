@@ -1,5 +1,5 @@
 /* tulip GPU stage: a metallib's functions through the phone's path (../lvair.c) and ir3 for the Adreno 509, on the PC.
- * usage: air2rec LIB.metallib [-f NAME] [-p] [-r] [-o OUT.nir] [-s ID=VALUE ...]
+ * usage: air2rec LIB.metallib|FUNCTION.air [-f NAME] [-p] [-r] [-o OUT.nir] [-s ID=VALUE ...]
  *   one line a function: OK name stage instructions registers ..., or FAIL name stage: why
  *   -p prints the NIR, -r the record of what it binds, -o writes the serialized NIR (with -f)
  * Each function runs in a process of its own (an assertion in ir3 ends only that one), 10 s at most. */
@@ -126,7 +126,11 @@ main(int argc, char **argv)
    fclose(f);
    struct air_metallib lib;
    const char *err = NULL;
-   if (!air_metallib_parse(NULL, data, n, &lib, &err)) {
+   struct air_metallib_function alone = { .name = path, .bitcode = data, .bitcode_size = n };     /* (lvgame dump) */
+   if (n > 4 && *(const uint32_t *)data == 0x0B17C0DE) {
+      lib.functions = &alone;
+      lib.num_functions = 1;
+   } else if (!air_metallib_parse(NULL, data, n, &lib, &err)) {
       fprintf(stderr, "%s: %s\n", path, err);
       return 2;
    }

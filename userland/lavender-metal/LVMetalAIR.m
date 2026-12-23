@@ -220,6 +220,12 @@ lv_air_find(id f, size_t *size, id __strong *owner)
 	return lib->_d + found->off;
 }
 
+const uint8_t *
+lv_air_code(id<MTLFunction> f, size_t *size, id __strong *owner)
+{
+	return lv_air_on() ? lv_air_find(f, size, owner) : NULL;
+}
+
 /*
  * A translated function's file: its info (padded to 16 bytes), its NIR, their checksum (last: a file cut by a hard reset
  * reads as zeros). Mapped, so that a hundred kernels' NIR, 15 MB, is not the process' own memory. No NIR: refused before

@@ -42,6 +42,7 @@
 #include "lvmtl.h"
 #include "lvlower.c"
 #include "lvair.c"
+#include "lvpvrtc.c"
 
 #define LVMTL_EXPORT __attribute__((visibility("default")))
 
@@ -84,6 +85,9 @@ struct lvmtl_res {
    uint32_t off, end;                  /* its bytes of mem */
    const uint8_t *cpu;                 /* a buffer's bytes (mapped for good) */
    bool gpu_w;                         /* the GPU wrote it, or may have: its bytes here may be behind */
+   bool news;                          /* ... since lvmtl_buffer_news */
+   uint8_t *shadow;                    /* its bytes all the same (buffer_shadow), NULL: none kept */
+   bool seen;                          /* the program has its address: it may write there itself */
    /* a view of one level and slice on (lvmtl_texture_view): its first ones, and how many (levels 0: no view) */
    uint8_t level, levels;
    uint16_t slice, slices;
@@ -91,6 +95,10 @@ struct lvmtl_res {
    bool mips;                          /* the levels after the first hold something (a view of one was made) */
    bool stencil8;                      /* Metal's Stencil8 (the GPU has stencil only beside depth) */
    uint8_t swz[4];                     /* sampled channels, 1 + PIPE_SWIZZLE_*; 0: as they are */
+   bool imported;                      /* in an IOSurface's memory, which the CPU caches */
+   uint8_t pvrtc;                      /* bits a pixel of what is put in (lvpvrtc.c); 0: not PVRTC */
+   bool pvrtc_rgb;                     /* (no alpha) */
+   bool a1_low;                        /* A1BGR5, alpha in the lowest bit: the GPU has it in the highest (a1_turn) */
 };
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -116,6 +124,7 @@ static unsigned vs_in_n, vs_in_cap;
  * What a shader does with its buffers (lv_params_to_consts): one whose parameters are constants needs their copy, which the
  * CPU makes; `slow` is the same shader with its loads left, made at first need for buffers the GPU wrote.
  */
+#define PARAM_MASKS (LV_PARAM_BYTES / 256)      /* (a bit a word) */
 struct cso_info {
    void *cso, *slow;
    uint8_t stage;       /* 0 vertex, 1 fragment, 2 compute */
@@ -127,10 +136,10 @@ struct cso_info {
    bool raw;            /* nir is as it came to lvmtl_shader_create: without tg4_nudge */
    /* what lvmtl_draw_sum needs (shader_reads) */
    uint64_t id;         /* no other shader ever had it */
-   bool known;          /* it reads nothing but its inputs, textures, and these words of its parameters (64 of each) */
+   bool known;          /* it reads nothing but its inputs, textures, and these words of its parameters (LV_PARAM_BYTES of each) */
    bool ids;            /* its vertex or instance number too */
    char why[28];        /* why not known (for a log) */
-   uint64_t words[16], half[16];        /* (half: of this word its low 16 bits) */
+   uint64_t words[16 * PARAM_MASKS], half[16 * PARAM_MASKS];        /* (half: of this word its low 16 bits) */
 };
 static struct cso_info *cso_infos;
 static unsigned cso_n, cso_cap;
@@ -188,6 +197,8 @@ tex_written(lvmtl_res *r)
 static enum pipe_format
 mtl_format(unsigned f)
 {
+   if (f >= 222 && f <= 236)
+      f -= 18;                         /* ASTC, HDR: a file of the LDR profile is the same in both (ANGLE has only these) */
    switch (f) {
    case 1: return PIPE_FORMAT_A8_UNORM;
    case 10: return PIPE_FORMAT_R8_UNORM;
@@ -204,7 +215,8 @@ mtl_format(unsigned f)
    case 31: return PIPE_FORMAT_R8G8_SRGB;
    case 32: return PIPE_FORMAT_R8G8_SNORM;
    case 40: return PIPE_FORMAT_B5G6R5_UNORM;
-   case 42: return PIPE_FORMAT_B4G4R4A4_UNORM;        /* ABGR4: its channels the other way round (lvmtl_texture_create) */
+   case 41: return PIPE_FORMAT_B5G5R5A1_UNORM;        /* (a1_low) */
+   case 42: return PIPE_FORMAT_A4B4G4R4_UNORM;        /* (freedreno-a5xx-formats.patch) */
    case 43: return PIPE_FORMAT_B5G5R5A1_UNORM;
    case 33: return PIPE_FORMAT_R8G8_UINT;
    case 34: return PIPE_FORMAT_R8G8_SINT;
@@ -224,6 +236,7 @@ mtl_format(unsigned f)
    case 80: return PIPE_FORMAT_B8G8R8A8_UNORM;
    case 81: return PIPE_FORMAT_B8G8R8A8_SRGB;
    case 90: return PIPE_FORMAT_R10G10B10A2_UNORM;
+   case 91: return PIPE_FORMAT_R10G10B10A2_UINT;
    case 92: return PIPE_FORMAT_R11G11B10_FLOAT;
    case 93: return PIPE_FORMAT_R9G9B9E5_FLOAT;
    case 94: return PIPE_FORMAT_B10G10R10A2_UNORM;
@@ -238,6 +251,8 @@ mtl_format(unsigned f)
    case 125: return PIPE_FORMAT_R32G32B32A32_FLOAT;
    case 123: return PIPE_FORMAT_R32G32B32A32_UINT;
    case 124: return PIPE_FORMAT_R32G32B32A32_SINT;
+   case 160: case 162: case 164: case 166: return PIPE_FORMAT_R8G8B8A8_UNORM;   /* PVRTC: unpacked (lvpvrtc.c) */
+   case 161: case 163: case 165: case 167: return PIPE_FORMAT_R8G8B8A8_SRGB;
    case 170: return PIPE_FORMAT_ETC2_R11_UNORM;
    case 172: return PIPE_FORMAT_ETC2_R11_SNORM;
    case 174: return PIPE_FORMAT_ETC2_RG11_UNORM;
@@ -281,6 +296,8 @@ mtl_format(unsigned f)
    case 253: return PIPE_FORMAT_S8_UINT;
    case 255: return PIPE_FORMAT_Z24_UNORM_S8_UINT;
    case 260: return PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
+   case 261: return PIPE_FORMAT_X32_S8X24_UINT;         /* (views: the stencil of the two above) */
+   case 262: return PIPE_FORMAT_X24S8_UINT;
    /* extended range (CAMetalLayer): closest gallium formats, range clamped */
    case 552: case 553: return PIPE_FORMAT_R16G16B16A16_FLOAT;
    case 554: case 555: return PIPE_FORMAT_B10G10R10X2_UNORM;
@@ -289,6 +306,7 @@ mtl_format(unsigned f)
 }
 
 extern int fd_lv_pitch64;   /* (userland/mesa/freedreno-lvpitch64.patch) */
+extern bool fd5_lv_buf_written;     /* (freedreno-a5xx-writeflush.patch) */
 extern int ir3_lv_pack_nir; /* (userland/mesa/freedreno-a5xx-packnir.patch) */
 
 LVMTL_EXPORT unsigned
@@ -654,7 +672,7 @@ shader_reads(nir_shader *nir, struct cso_info *info)
                }
                const bool half = size == 4 && in->def.bit_size == 32 && low_half_only(&in->def, 0);
                for (unsigned w = (at - LV_PARAM_AT(0)) / 4; w < DIV_ROUND_UP(at + size - LV_PARAM_AT(0), 4); w++) {
-                  STATIC_ASSERT(LV_PARAM_BYTES == 64 * 4);
+                  STATIC_ASSERT(LV_PARAM_BYTES % 256 == 0);
                   const uint64_t bit = 1ull << (w % 64);
                   if (!half)
                      info->half[w / 64] &= ~bit;
@@ -1033,6 +1051,17 @@ lvmtl_shader_spirv(int stage, const uint32_t *words, size_t nwords, const char *
    return lvmtl_shader_spirv2(stage, words, nwords, entry, spec, nspec, NULL);
 }
 
+/* what an AIR function takes, a line an argument (air/air_to_nir.c, "reflection"); malloc'd, NULL: not readable */
+LVMTL_EXPORT char *
+lvmtl_air_reflect(const void *bitcode, size_t size)
+{
+   void *mem = ralloc_context(NULL);
+   const char *text = NULL, *why = NULL;
+   char *out = air_module_reflection(mem, bitcode, size, &text, &why) >= 0 && text ? strdup(text) : NULL;
+   ralloc_free(mem);
+   return out;
+}
+
 /* AIR -> NIR (lvair.c): needs no context and holds no lock */
 LVMTL_EXPORT void *
 lvmtl_air_nir(const void *bitcode, size_t bitcode_size, const struct lvmtl_spec *spec, unsigned nspec,
@@ -1241,7 +1270,7 @@ lvmtl_sampler_create(const struct lvmtl_sampler_desc *d)
    s.min_img_filter = d->min ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST;
    s.min_mip_filter = d->mip == 0 ? PIPE_TEX_MIPFILTER_NONE : d->mip == 1 ? PIPE_TEX_MIPFILTER_NEAREST : PIPE_TEX_MIPFILTER_LINEAR;
    s.unnormalized_coords = !d->normalized;
-   if (d->compare && d->compare != 7) {     /* Never (the default) and Always: no comparison */
+   if (d->compare) {                /* (0, Never, is the default; only sample_compare looks at it) */
       s.compare_mode = PIPE_TEX_COMPARE_R_TO_TEXTURE;
       s.compare_func = d->compare;      /* MTLCompareFunction == PIPE_FUNC_* */
    }
@@ -1410,7 +1439,13 @@ lvmtl_texture_create(unsigned format, unsigned type, unsigned w, unsigned h, uns
    t.usage = PIPE_USAGE_DEFAULT;
    lvmtl_res *r = calloc(1, sizeof(*r));
    LOCK;
-   if (screen->is_format_supported(screen, t.format, t.target, 0, 0, t.bind))
+   /* (what a format cannot be is left out: ANGLE asks for ASTC textures as targets, too) */
+   if (!screen->is_format_supported(screen, t.format, t.target, 0, 0, t.bind))
+      t.bind &= ~(PIPE_BIND_RENDER_TARGET | PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SHADER_IMAGE);
+   const bool ok = screen->is_format_supported(screen, t.format, t.target, 0, 0, t.bind);
+   if (usage & 16)  /* MTLTextureUsagePixelFormatView: not compressed, the other format would not be */
+      t.bind |= PIPE_BIND_CONST_BW;
+   if (ok)
       r->pr = screen->resource_create(screen, &t);
    UNLOCK;
    if (!r->pr) {
@@ -1418,6 +1453,9 @@ lvmtl_texture_create(unsigned format, unsigned type, unsigned w, unsigned h, uns
       return NULL;
    }
    r->stencil8 = format == 253;
+   r->pvrtc = format < 160 || format > 167 ? 0 : (format - 160) & 2 ? 4 : 2;
+   r->pvrtc_rgb = format < 164;
+   r->a1_low = format == 41;
    r->stamp = calloc(1, sizeof(*r->stamp));
    if (r->stamp) {
       LOCK;
@@ -1425,8 +1463,6 @@ lvmtl_texture_create(unsigned format, unsigned type, unsigned w, unsigned h, uns
       tex_written(r);
       UNLOCK;
    }
-   if (format == 42)                   /* A in the lowest bits, then B, G, R: read as B, G, R, A */
-      memcpy(r->swz, (const uint8_t[4]){ 1 + PIPE_SWIZZLE_W, 1 + PIPE_SWIZZLE_X, 1 + PIPE_SWIZZLE_Y, 1 + PIPE_SWIZZLE_Z }, 4);
    return r;
 }
 
@@ -1466,6 +1502,18 @@ zeros_under(lvmtl_res *r, unsigned x, unsigned y, unsigned w, unsigned h)
    if (r->stamp && r->stamp->zero && x == 0 && y == 0 && w >= r->pr->width0 && h >= r->pr->height0)
       r->stamp->zero = false;
    zeros_now(r);
+}
+
+static void mem_order(lvmtl_res *const *r, unsigned n);
+static void mem_written(const lvmtl_res *r);
+/* a copy from src into dst, outside of passes (locked) */
+static void
+mem_copy(lvmtl_res *dst, lvmtl_res *src)
+{
+   lvmtl_res *const r[2] = { dst, src };
+   if ((dst && dst->mem) || (src && src->mem))
+      mem_order(r, 2);
+   mem_written(dst);
 }
 
 /*
@@ -1687,6 +1735,7 @@ lvmtl_texture_iosurface_plane(uint32_t surface_id, unsigned format, unsigned w, 
    r->pr = screen->resource_from_handle(screen, &t, &hd, 0);
    if (r->pr)
       mem_of_surface(r, surface_id, offset, offset + row_bytes * h);
+   r->imported = true;
    UNLOCK;
    if (!r->pr) {
       free(r);
@@ -1717,6 +1766,9 @@ lvmtl_texture_iosurface(uint32_t surface_id, unsigned format, unsigned width, un
    lvmtl_res *r = calloc(1, sizeof(*r));
    LOCK;
    r->pr = t.format != PIPE_FORMAT_NONE ? screen->resource_from_handle(screen, &t, &h, 0) : NULL;
+   r->imported = true;
+   if (r->pr)
+      mem_of_surface(r, surface_id, 0, s.size);         /* (a program may have several textures on one surface: WebKit's canvas) */
    UNLOCK;
    if (!r->pr) {
       fprintf(stderr, "lvmtl: surface %u (%ux%u fmt %x rb %u) as %u: no\n", surface_id, s.width, s.height,
@@ -1738,6 +1790,17 @@ levels_filled(lvmtl_res *tex)
 }
 
 /* (locked) bytes into a level and slice, clipped to it */
+/* one row of A1BGR5 pixels: the alpha bit from the lowest place to the highest (in), and back (out) */
+static void
+a1_turn(uint16_t *to, const uint8_t *from, unsigned n, bool in)
+{
+   for (unsigned i = 0; i < n; i++) {
+      uint16_t v;
+      memcpy(&v, from + i * 2, 2);
+      to[i] = in ? v >> 1 | v << 15 : v << 1 | v >> 15;
+   }
+}
+
 static void
 texture_fill(lvmtl_res *tex, unsigned level, unsigned slice, unsigned x, unsigned y, unsigned z, unsigned w, unsigned h,
              unsigned d, const void *data, size_t row_bytes, size_t image_bytes)
@@ -1750,23 +1813,65 @@ texture_fill(lvmtl_res *tex, unsigned level, unsigned slice, unsigned x, unsigne
    const unsigned lw = u_minify(tex->pr->width0, level), lh = u_minify(tex->pr->height0, level);
    if (x >= lw || y >= lh)
       return;
+   uint32_t *plain = NULL;
+   if (tex->pvrtc) {                   /* (Metal takes whole levels only) */
+      if (x || y || w < lw || h < lh || d > 1)
+         return;
+      const size_t size = (size_t)MAX2(lw, tex->pvrtc == 2 ? 16 : 8) * MAX2(lh, 8) * tex->pvrtc / 8;
+      data = plain = pvr_decode(data, size, lw, lh, tex->pvrtc == 2);
+      if (!plain)
+         return;
+      for (size_t i = 0; tex->pvrtc_rgb && i < (size_t)lw * lh; i++)
+         plain[i] |= 0xff000000u;
+      row_bytes = (size_t)lw * 4;
+      image_bytes = row_bytes * lh;
+   }
    w = MIN2(w, lw - x);
    h = MIN2(h, lh - y);
+   if (tex->a1_low) {
+      const unsigned n = tex->pr->target == PIPE_TEXTURE_3D ? d : 1;
+      plain = malloc((size_t)w * h * n * 2);
+      if (!plain)
+         return;
+      for (size_t i = 0; i < (size_t)h * n; i++)
+         a1_turn((uint16_t *)plain + i * w, (const uint8_t *)data + i / h * image_bytes + i % h * row_bytes, w, true);
+      data = plain;
+      row_bytes = (size_t)w * 2;
+      image_bytes = row_bytes * h;
+   }
    if (tex->pr->target == PIPE_TEXTURE_3D) {
       const unsigned ld = u_minify(tex->pr->depth0, level);
       if (z >= ld)
-         return;
+         goto out;
       u_box_3d(x, y, z, w, h, MIN2(d, ld - z), &box);
    } else {
       if (slice >= tex->pr->array_size)
-         return;
+         goto out;
       u_box_3d(x, y, slice, w, h, 1, &box);
    }
    if (level)
       levels_filled(tex);
    zeros_under(tex, x, y, w, h);
    tex_written(tex);
+   mem_copy(tex, NULL);
+   if (tex->imported) {                /* (in place, through the cache: out of it for the GPU) */
+      struct pipe_transfer *xfer = NULL;
+      uint8_t *to = pctx->texture_map(pctx, tex->pr, level, PIPE_MAP_WRITE, &box, &xfer);
+      if (!to)
+         goto out;
+      const struct util_format_description *fd = util_format_description(tex->pr->format);
+      const unsigned rows = DIV_ROUND_UP(h, fd->block.height);
+      const size_t len = DIV_ROUND_UP(w, fd->block.width) * (size_t)(fd->block.bits / 8);
+      for (unsigned r = 0; r < rows; r++)
+         memcpy(to + (size_t)r * xfer->stride, (const uint8_t *)data + r * row_bytes, len);
+      if (rows)
+         lv_dcache_flush(to, (size_t)(rows - 1) * xfer->stride + len);
+      pctx->texture_unmap(pctx, xfer);
+      goto out;
+   }
    pctx->texture_subdata(pctx, tex->pr, level, PIPE_MAP_WRITE, &box, data, row_bytes, image_bytes);
+out:
+   free(plain);
 }
 
 LVMTL_EXPORT void
@@ -1785,7 +1890,7 @@ lvmtl_texture_from_buffer(lvmtl_res *tex, unsigned level, unsigned slice, unsign
    if (!tex || !buf || !buf->cpu || offset >= buf->pr->width0)
       return;
    LOCK;
-   if (buf->gpu_w) {                   /* what the GPU wrote there has to be there first */
+   if (buf->gpu_w && !buf->shadow) {   /* what the GPU wrote there has to be there first */
       struct pipe_fence_handle *f = NULL;
       pctx->flush(pctx, &f, 0);
       if (f) {
@@ -1796,8 +1901,9 @@ lvmtl_texture_from_buffer(lvmtl_res *tex, unsigned level, unsigned slice, unsign
    const struct util_format_description *fd = util_format_description(tex->pr->format);
    const size_t rows = (h + fd->block.height - 1) / fd->block.height;
    const size_t last = (w + fd->block.width - 1) / fd->block.width * (fd->block.bits / 8);
-   if (rows && offset + (d ? d - 1 : 0) * image_bytes + (rows - 1) * row_bytes + last <= buf->pr->width0)
-      texture_fill(tex, level, slice, x, y, z, w, h, d, buf->cpu + offset, row_bytes, image_bytes);
+   const size_t left = buf->pr->width0 - offset;
+   if (tex->pvrtc ? left >= (size_t)MAX2(w, tex->pvrtc == 2 ? 16 : 8) * MAX2(h, 8) * tex->pvrtc / 8 : rows && offset + (d ? d - 1 : 0) * image_bytes + (rows - 1) * row_bytes + last <= buf->pr->width0)
+      texture_fill(tex, level, slice, x, y, z, w, h, d, (buf->shadow ? buf->shadow : buf->cpu) + offset, row_bytes, image_bytes);
    UNLOCK;
 }
 
@@ -1848,20 +1954,71 @@ lvmtl_texture_download(lvmtl_res *tex, unsigned level, unsigned slice, unsigned 
    struct pipe_transfer *xfer = NULL;
    level += tex->level;
    slice += tex->slice;
-   if (level > tex->pr->last_level)
+   if (level > tex->pr->last_level || tex->pvrtc)
       return;
    u_box_3d(x, y, slice, w, h, 1, &box);
    LOCK;
    zeros_now(tex);
+   mem_copy(NULL, tex);
    const uint8_t *src = pctx->texture_map(pctx, tex->pr, level, PIPE_MAP_READ, &box, &xfer);
    if (src) {
       const struct util_format_description *fd = util_format_description(tex->pr->format);
       unsigned bw = fd->block.width, bh = fd->block.height, bb = fd->block.bits / 8;
       unsigned rows = (h + bh - 1) / bh, len = (w + bw - 1) / bw * bb;
-      for (unsigned r = 0; r < rows; r++)
-         memcpy((uint8_t *)data + r * row_bytes, src + r * xfer->stride, MIN2(len, row_bytes));
+      /*
+       * A surface's own memory (linear: read in place) is cached here, and what the cache held of it from before the GPU drew was
+       * read in place of the picture, 64 bytes here and there: WebGL's readPixels. The kernel empties the cache only at a lock.
+       */
+      if (rows && tex->imported)
+         lv_dcache_flush((void *)src, (size_t)(rows - 1) * xfer->stride + len);
+      for (unsigned r = 0; r < rows; r++) {
+         if (tex->a1_low)
+            a1_turn((uint16_t *)((uint8_t *)data + r * row_bytes), src + r * xfer->stride, MIN2(len, row_bytes) / 2, false);
+         else
+            memcpy((uint8_t *)data + r * row_bytes, src + r * xfer->stride, MIN2(len, row_bytes));
+      }
       pctx->texture_unmap(pctx, xfer);
    }
+   UNLOCK;
+}
+
+LVMTL_EXPORT void
+lvmtl_texture_aspect(lvmtl_res *tex, unsigned level, unsigned slice, unsigned x, unsigned y, unsigned w, unsigned h, void *data,
+                     size_t row_bytes, unsigned what, bool write)
+{
+   struct pipe_box box;
+   struct pipe_transfer *xfer = NULL;
+   const enum pipe_format f = tex->pr->format;
+   level += tex->level;
+   slice += tex->slice;
+   if (level > tex->pr->last_level || slice >= tex->pr->array_size || !util_format_is_depth_and_stencil(f))
+      return;
+   const unsigned lw = u_minify(tex->pr->width0, level), lh = u_minify(tex->pr->height0, level);
+   if (x >= lw || y >= lh)
+      return;
+   w = MIN2(w, lw - x);
+   h = MIN2(h, lh - y);
+   u_box_3d(x, y, slice, w, h, 1, &box);
+   LOCK;
+   if (write) {
+      if (level)
+         levels_filled(tex);
+      tex_written(tex);
+   }
+   uint8_t *px = pctx->texture_map(pctx, tex->pr, level, write ? PIPE_MAP_READ | PIPE_MAP_WRITE : PIPE_MAP_READ, &box, &xfer);
+   for (unsigned r = 0; px && r < h; r++, px += xfer->stride) {
+      uint8_t *mine = (uint8_t *)data + r * row_bytes;
+      if (what == 2 && write)
+         util_format_pack_s_8uint(f, px, mine, w);
+      else if (what == 2)
+         util_format_unpack_s_8uint(f, mine, px, w);
+      else if (write)
+         util_format_pack_z_float(f, px, (const float *)mine, w);
+      else
+         util_format_unpack_z_float(f, (float *)mine, px, w);
+   }
+   if (px)
+      pctx->texture_unmap(pctx, xfer);
    UNLOCK;
 }
 
@@ -1870,6 +2027,47 @@ static unsigned
 copy_mask(enum pipe_format f)
 {
    return util_format_get_mask(f);
+}
+
+extern struct pipe_resource *fd_lv_blocks(struct pipe_resource *prsc, unsigned level, unsigned layer);   /* (lavender-mesa/freedreno-lvblocks.patch) */
+
+/*
+ * (locked) blocks of a compressed texture into another: whole ones, the last of a row or column of a level may stand over its edge.
+ * The memory of both is seen as whole numbers for that, by resources the driver does not know to be the same: submitted before, for
+ * what came earlier, and after.
+ */
+static void
+copy_blocks(lvmtl_res *dst, unsigned dl, unsigned ds, unsigned dx, unsigned dy, lvmtl_res *src, unsigned sl, unsigned ss, unsigned sx,
+            unsigned sy, unsigned w, unsigned h)
+{
+   const struct util_format_block *d = &util_format_description(dst->pr->format)->block, *s = &util_format_description(src->pr->format)->block;
+   if (d->bits != s->bits || d->width != s->width || d->height != s->height)
+      return;
+   struct pipe_resource *to = fd_lv_blocks(dst->pr, dl, ds), *from = fd_lv_blocks(src->pr, sl, ss);
+   if (to && from) {
+      struct pipe_blit_info b;
+      memset(&b, 0, sizeof(b));
+      w = DIV_ROUND_UP(w, d->width), h = DIV_ROUND_UP(h, d->height);
+      b.dst.resource = to, b.src.resource = from;
+      b.dst.format = b.src.format = to->format;
+      u_box_3d(dx / d->width, dy / d->height, 0, w, h, 1, &b.dst.box);
+      u_box_3d(sx / d->width, sy / d->height, 0, w, h, 1, &b.src.box);
+      b.mask = PIPE_MASK_RGBA;
+      b.filter = PIPE_TEX_FILTER_NEAREST;
+      pctx->flush(pctx, NULL, 0);
+      pctx->blit(pctx, &b);
+      pctx->flush(pctx, NULL, 0);
+   }
+   pipe_resource_reference(&to, NULL);
+   pipe_resource_reference(&from, NULL);
+}
+
+/* (Metal copies the bits as they are, whatever the two formats make of them) */
+static enum pipe_format
+copy_as(const lvmtl_res *dst, const lvmtl_res *src)
+{
+   const enum pipe_format d = dst->pr->format, s = src->pr->format;
+   return util_format_get_blocksize(d) == util_format_get_blocksize(s) && util_format_get_mask(d) == util_format_get_mask(s) ? s : d;
 }
 
 /* a region of src into dst (blit encoder copyFromTexture:...): w x h at (sx, sy) to (dx, dy), clipped to both */
@@ -1893,7 +2091,7 @@ lvmtl_texture_copy_box(lvmtl_res *dst, unsigned dst_level, unsigned dst_slice, u
    memset(&b, 0, sizeof(b));
    b.dst.resource = dst->pr;
    b.dst.level = dst_level;
-   b.dst.format = dst->pr->format;
+   b.dst.format = copy_as(dst, src);
    u_box_3d(dx, dy, dst_slice, w, h, 1, &b.dst.box);
    b.src.resource = src->pr;
    b.src.level = src_level;
@@ -1907,7 +2105,11 @@ lvmtl_texture_copy_box(lvmtl_res *dst, unsigned dst_level, unsigned dst_slice, u
    zeros_now(src);
    zeros_under(dst, dx, dy, w, h);
    tex_written(dst);
-   pctx->blit(pctx, &b);
+   mem_copy(dst, src);
+   if (util_format_is_compressed(dst->pr->format) || util_format_is_compressed(src->pr->format))
+      copy_blocks(dst, dst_level, dst_slice, dx, dy, src, src_level, src_slice, sx, sy, w, h);
+   else
+      pctx->blit(pctx, &b);
    UNLOCK;
 }
 
@@ -1927,7 +2129,7 @@ lvmtl_texture_copy(lvmtl_res *dst, unsigned dst_level, unsigned dst_slice, lvmtl
    unsigned h = MIN2(u_minify(dst->pr->height0, dst_level), u_minify(src->pr->height0, src_level));
    b.dst.resource = dst->pr;
    b.dst.level = dst_level;
-   b.dst.format = dst->pr->format;
+   b.dst.format = copy_as(dst, src);
    u_box_3d(0, 0, dst_slice, w, h, 1, &b.dst.box);
    b.src.resource = src->pr;
    b.src.level = src_level;
@@ -1936,11 +2138,111 @@ lvmtl_texture_copy(lvmtl_res *dst, unsigned dst_level, unsigned dst_slice, lvmtl
    b.mask = copy_mask(dst->pr->format);
    b.filter = PIPE_TEX_FILTER_NEAREST;
    LOCK;
+   if (dst_level)
+      levels_filled(dst);
    zeros_now(src);
    zeros_under(dst, 0, 0, w, h);
    tex_written(dst);
-   pctx->blit(pctx, &b);
+   mem_copy(dst, src);
+   if (util_format_is_compressed(dst->pr->format) || util_format_is_compressed(src->pr->format))
+      copy_blocks(dst, dst_level, dst_slice, 0, 0, src, src_level, src_slice, 0, 0, w, h);
+   else
+      pctx->blit(pctx, &b);
    UNLOCK;
+}
+
+/*
+ * What a texture made with a rotation (MTLTextureDescriptor.rotation, private: CoreAnimation's when the screen lies on its side, and
+ * a CAMetalLayer's then) holds, onto the surface it stands for, which is upright: dst's box x, y, w, h of src turned by 90 degrees
+ * `turn` times. A triangle over it all, its coordinates turned.
+ */
+LVMTL_EXPORT void
+lvmtl_texture_turn(lvmtl_res *dst, lvmtl_res *src, unsigned turn, unsigned x, unsigned y, unsigned w, unsigned h)
+{
+   static void *vs[4], *fs, *samp, *blend, *depth;
+   turn &= 3;
+   if (!dst || !src || x >= dst->pr->width0 || y >= dst->pr->height0)
+      return;
+   LOCK;
+   if (!vs[turn]) {
+      const nir_shader_compiler_options *o = screen->get_compiler_options(screen, PIPE_SHADER_IR_NIR, PIPE_SHADER_VERTEX);
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, o, "lv turn");
+      nir_def *id = nir_load_vertex_id_zero_base(&b), *zero = nir_imm_int(&b, 0), *one = nir_imm_float(&b, 1.0f);
+      /* (0,0), (2,0), (0,2): from the upper left of dst */
+      nir_def *u = nir_u2f32(&b, nir_ishl_imm(&b, nir_iand_imm(&b, id, 1), 1)), *v = nir_u2f32(&b, nir_iand_imm(&b, id, 2));
+      nir_def *pos = nir_vec4(&b, nir_fadd_imm(&b, nir_fmul_imm(&b, u, 2.0), -1.0), nir_fsub(&b, one, nir_fmul_imm(&b, v, 2.0)),
+                              nir_imm_float(&b, 0.0f), one);
+      nir_def *const nu = nir_fsub(&b, one, u), *const nv = nir_fsub(&b, one, v);
+      nir_def *at = turn == 0 ? nir_vec2(&b, u, v) : turn == 1 ? nir_vec2(&b, v, nu) : turn == 2 ? nir_vec2(&b, nu, nv) : nir_vec2(&b, nv, u);
+      nir_store_output(&b, pos, zero, .base = 0, .write_mask = 15, .src_type = nir_type_float32,
+                       .io_semantics = { .location = VARYING_SLOT_POS, .num_slots = 1 });
+      nir_store_output(&b, at, zero, .base = 1, .write_mask = 3, .src_type = nir_type_float32,
+                       .io_semantics = { .location = VARYING_SLOT_VAR0, .num_slots = 1 });
+      b.shader->num_outputs = 2;
+      vs[turn] = make_cso(0, b.shader, NULL);
+   }
+   if (!fs) {
+      const nir_shader_compiler_options *o = screen->get_compiler_options(screen, PIPE_SHADER_IR_NIR, PIPE_SHADER_FRAGMENT);
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, o, "lv turn");
+      nir_def *at = nir_load_interpolated_input(&b, 2, 32, nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH),
+                                                nir_imm_int(&b, 0), .base = 0, .dest_type = nir_type_float32,
+                                                .io_semantics = { .location = VARYING_SLOT_VAR0, .num_slots = 1 });
+      nir_tex_instr *tx = nir_tex_instr_create(b.shader, 1);
+      tx->op = nir_texop_tex;
+      tx->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tx->coord_components = 2;
+      tx->dest_type = nir_type_float32;
+      tx->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, at);
+      nir_def_init(&tx->instr, &tx->def, 4, 32);
+      nir_builder_instr_insert(&b, &tx->instr);
+      nir_store_output(&b, &tx->def, nir_imm_int(&b, 0), .base = 0, .write_mask = 15, .src_type = nir_type_float32,
+                       .io_semantics = { .location = FRAG_RESULT_DATA0, .num_slots = 1 });
+      b.shader->num_inputs = b.shader->num_outputs = 1;
+      b.shader->info.num_textures = 1;
+      fs = make_cso(1, b.shader, NULL);
+   }
+   zeros_now(src);
+   UNLOCK;
+   if (!samp) {
+      const struct lvmtl_sampler_desc sd = { .normalized = 1 };
+      struct lvmtl_blend_desc bd = { .rt = { [0] = { .write_mask = 15 } } };
+      const struct lvmtl_depth_desc dd = { .compare = 7 };
+      blend = lvmtl_blend_create(&bd);
+      depth = lvmtl_depth_create(&dd);
+      samp = lvmtl_sampler_create(&sd);
+   }
+   if (!vs[turn] || !fs || !samp || !blend)
+      return;
+   w = MIN2(w, dst->pr->width0 - x);
+   h = MIN2(h, dst->pr->height0 - y);
+   struct lvmtl_pass p;
+   memset(&p, 0, sizeof(p));
+   p.color[0] = dst;
+   p.width = dst->pr->width0;
+   p.height = dst->pr->height0;
+   p.load[0] = w < p.width || h < p.height;
+   struct lvmtl_draw d;
+   memset(&d, 0, sizeof(d));
+   d.vs.shader = vs[turn];
+   d.fs.shader = fs;
+   d.fs.tex[0] = src;
+   d.fs.samp[0] = samp;
+   d.fs.ntex = d.fs.nsamp = 1;
+   d.blend = blend;
+   d.depth = depth;
+   d.prim = 3;
+   d.viewport[2] = p.width;
+   d.viewport[3] = p.height;
+   d.viewport[5] = 1;
+   d.scissor[0] = x;
+   d.scissor[1] = y;
+   d.scissor[2] = w;
+   d.scissor[3] = h;
+   d.count = 3;
+   d.instances = 1;
+   lvmtl_pass_begin(&p);
+   lvmtl_draw(&d);
+   lvmtl_pass_end();
 }
 
 LVMTL_EXPORT void
@@ -1951,6 +2253,7 @@ lvmtl_res_destroy(lvmtl_res *r)
    LOCK;
    if (r->xfer)
       pipe_buffer_unmap(pctx, r->xfer);
+   free(r->shadow);
    pipe_sampler_view_reference(&r->view, NULL);
    pipe_resource_reference(&r->pr, NULL);
    mem_release(r);
@@ -1982,7 +2285,12 @@ lvmtl_texture_view(lvmtl_res *tex, unsigned level, unsigned levels, unsigned sli
    r->levels = levels;
    r->slice = slice;
    r->slices = slices;
-   r->as = format ? mtl_format(format) : PIPE_FORMAT_NONE;
+   r->stencil8 = tex->stencil8;
+   r->as = format && !r->stencil8 ? mtl_format(format) : PIPE_FORMAT_NONE;
+   r->imported = tex->imported;
+   r->pvrtc = tex->pvrtc;
+   r->pvrtc_rgb = tex->pvrtc_rgb;
+   r->a1_low = tex->a1_low;
    if (level && !tex->mips) {
       tex->mips = true;
       pipe_sampler_view_reference(&tex->view, NULL);
@@ -2011,6 +2319,8 @@ fb_release(void)
 }
 
 static lvmtl_res *pass_color[LVMTL_MAX_COLOR];
+
+static void shadow_drop(lvmtl_res *r);
 
 LVMTL_EXPORT void
 lvmtl_pass_begin(const struct lvmtl_pass *p)
@@ -2049,7 +2359,16 @@ lvmtl_pass_begin(const struct lvmtl_pass *p)
       fb.nr_cbufs = i + 1;
       if (p->load[i] == 2) {
          clear |= PIPE_CLEAR_COLOR0 << i;
-         memcpy(cc[i].f, p->clear[i], sizeof(cc[i].f));
+         const enum pipe_format f = fb.cbufs[i]->format;
+         for (unsigned k = 0; k < 4; k++) {
+            const double v = p->clear[i][k];
+            if (util_format_is_pure_uint(f))
+               cc[i].ui[k] = v <= 0 ? 0 : v >= UINT32_MAX ? UINT32_MAX : (uint32_t)v;
+            else if (util_format_is_pure_sint(f))
+               cc[i].i[k] = v <= INT32_MIN ? INT32_MIN : v >= INT32_MAX ? INT32_MAX : (int32_t)v;
+            else
+               cc[i].f[k] = (float)v;
+         }
       }
    }
    if (p->depth) {
@@ -2072,9 +2391,44 @@ lvmtl_pass_begin(const struct lvmtl_pass *p)
    UNLOCK;
 }
 
+void fd5_lv_visible(struct pipe_context *pctx, struct pipe_resource *dst, unsigned offset, int what);
+static lvmtl_res *visible;           /* the samples of what is drawn now are counted for ... */
+static unsigned visible_at;
+
+/* (locked) */
+static void
+count_samples(lvmtl_res *r, unsigned offset)
+{
+   if (r == visible && (!r || offset == visible_at))
+      return;
+   if (visible)
+      fd5_lv_visible(pctx, visible->pr, visible_at, 2);
+   visible = r;
+   visible_at = offset;
+   if (r)
+      fd5_lv_visible(pctx, r->pr, offset, 1);
+}
+
+LVMTL_EXPORT void
+lvmtl_visible_begin(lvmtl_res *r, const uint32_t *offsets, unsigned n)
+{
+   LOCK;
+   mem_order(&r, 1);
+   for (unsigned i = 0; i < n; i++) {
+      if ((uint64_t)offsets[i] + 8 <= r->pr->width0)
+         fd5_lv_visible(pctx, r->pr, offsets[i], 0);
+   }
+   r->gpu_w = r->news = true;
+   shadow_drop(r);
+   UNLOCK;
+}
+
 LVMTL_EXPORT void
 lvmtl_pass_end(void)
 {
+   LOCK;
+   count_samples(NULL, 0);
+   UNLOCK;
    pthread_mutex_unlock(&pass_lock);
 }
 
@@ -2255,6 +2609,81 @@ copy_uncached(void *to, const void *from, size_t n)
    memcpy(t, f, n);
 }
 
+/*
+ * A buffer's bytes as they are at this place of the GPU's work, NULL: not known here.
+ * Veldrid (osu!) never writes a uniform buffer itself: it copies each change there with a blit from a buffer of its own, in the
+ * same command buffer. What such a copy brings is known, so a second set of the bytes is kept beside the buffer, as long
+ * as copies are all that ever writes it. Without that every pixel loaded the parameters from memory.
+ */
+static const uint8_t *
+buffer_bytes(const lvmtl_res *r)
+{
+   return !r || !r->cpu || r->mem ? NULL : r->shadow ? r->shadow : r->gpu_w ? NULL : r->cpu;
+}
+
+#define SHADOW_MOST 65536u
+
+static void
+shadow_drop(lvmtl_res *r)
+{
+   free(r->shadow);
+   r->shadow = NULL;
+}
+
+/* the GPU will copy these bytes into dst (before gpu_w is set for it) */
+static void
+buffer_shadow(lvmtl_res *dst, size_t dst_off, const lvmtl_res *src, size_t src_off, size_t size)
+{
+   const uint8_t *from = buffer_bytes(src);
+   const size_t all = dst->pr->width0;
+   if (!from || dst->seen || dst->mem || !dst->cpu || all > SHADOW_MOST || dst_off + size > all || src_off + size > src->pr->width0) {
+      shadow_drop(dst);
+      return;
+   }
+   if (!dst->shadow) {
+      if (dst->gpu_w || !(dst->shadow = malloc(all)))
+         return;
+      copy_uncached(dst->shadow, dst->cpu, all);
+   }
+   if (src == dst)
+      memmove(dst->shadow + dst_off, from + src_off, size);
+   else
+      copy_uncached(dst->shadow + dst_off, from + src_off, size);
+}
+
+/* a shader wrote it */
+static void
+buffer_written(lvmtl_res *r)
+{
+   r->gpu_w = r->news = true;
+   fd5_lv_buf_written = true;
+   shadow_drop(r);
+}
+
+LVMTL_EXPORT bool
+lvmtl_buffer_news(lvmtl_res *r)
+{
+   if (!r)
+      return false;
+   LOCK;
+   const bool news = r->news;
+   r->news = false;
+   UNLOCK;
+   return news;
+}
+
+/* the program asked for the buffer's address: from now on it may write there, unseen */
+LVMTL_EXPORT void
+lvmtl_buffer_seen(lvmtl_res *r)
+{
+   if (!r)
+      return;
+   LOCK;
+   r->seen = true;
+   shadow_drop(r);
+   UNLOCK;
+}
+
 /* the first bytes of each parameter buffer, for the constants behind the pointers; false: one of them is not to be had here */
 static bool
 params_copy(const struct lv_params *k, const struct lvmtl_stage *s, lvmtl_res *const *ssbo, unsigned nssbo, uint8_t *to)
@@ -2266,9 +2695,10 @@ params_copy(const struct lv_params *k, const struct lvmtl_stage *s, lvmtl_res *c
          return false;
       const unsigned slot = s->ptr[p] >> 32, off = (uint32_t)s->ptr[p];
       const lvmtl_res *r = slot < nssbo ? ssbo[slot] : NULL;
-      if (!r || !r->cpu || r->gpu_w || r->mem || (off & 3) != 0 || (uint64_t)off + k->need[p] > r->pr->width0)
+      const uint8_t *from = buffer_bytes(r);
+      if (!from || (off & 3) != 0 || (uint64_t)off + k->need[p] > r->pr->width0)
          return false;
-      copy_uncached(to + LV_PARAM_AT(p), r->cpu + off, k->need[p]);
+      copy_uncached(to + LV_PARAM_AT(p), from + off, k->need[p]);
    }
    return true;
 }
@@ -2330,11 +2760,11 @@ params_written(const struct cso_info *ci, const struct lvmtl_stage *s, lvmtl_res
    for (unsigned p = 0; p < 16 && p < s->nbuf && ci->k.writes != 0xffff; p++) {
       const unsigned slot = s->ptr[p] >> 32;
       if ((ci->k.writes & (1u << p)) && slot < nssbo && ssbo[slot])
-         ssbo[slot]->gpu_w = true;
+         buffer_written(ssbo[slot]);
    }
    for (unsigned i = 0; i < nssbo && ci->k.writes == 0xffff; i++) {
       if (ssbo[i])
-         ssbo[i]->gpu_w = true;
+         buffer_written(ssbo[i]);
    }
 }
 
@@ -2535,12 +2965,55 @@ draw_direct(const struct draw_job *j)
    return lv5_draw(pctx, &v);
 }
 
+/*
+ * The arguments of an indirect draw or dispatch, at this place of the GPU's work: what it wrote there is waited for. (Draws whose
+ * counts the GPU reads itself would save the wait, but the vertex and instance numbers begin at a base that is in the buffer, too.)
+ */
+static bool
+read_args(lvmtl_res *r, unsigned offset, uint32_t *to, unsigned n)
+{
+   if (!r->cpu || (uint64_t)offset + n * 4 > r->pr->width0)
+      return false;
+   const uint8_t *from = buffer_bytes(r);
+   if (!from) {
+      struct pipe_fence_handle *f = NULL;
+      pctx->flush(pctx, &f, 0);
+      if (f) {
+         screen->fence_finish(screen, NULL, f, OS_TIMEOUT_INFINITE);
+         screen->fence_reference(screen, &f, NULL);
+      }
+      from = r->cpu;
+   }
+   memcpy(to, from + offset, n * 4);
+   return true;
+}
+
 LVMTL_EXPORT void
 lvmtl_draw(const struct lvmtl_draw *d)
 {
    if (!d->vs.shader || !d->fs.shader || d->prim > 4)
       return;
    LOCK;
+   struct lvmtl_draw got;
+   if (d->args) {
+      uint32_t a[5];
+      if (!read_args(d->args, d->args_offset, a, d->index ? 5 : 4) || !a[0] || !a[1]) {
+         UNLOCK;
+         return;
+      }
+      got = *d;
+      got.count = a[0];
+      got.instances = a[1];
+      if (d->index) {
+         got.index_offset += a[2] * d->index_size;
+         got.base_vertex = (int)a[3];
+         got.base_instance = a[4];
+      } else {
+         got.start = a[2];
+         got.base_instance = a[3];
+      }
+      d = &got;
+   }
    /* a [[stage_in]] function draws only with its vertex elements and every buffer they read: the driver takes the
     * buffer of each input it fetches without a check (mediaserverd fell there, run ph1213zk) */
    const struct lv_velems *ve = d->velems;
@@ -2599,6 +3072,7 @@ lvmtl_draw(const struct lvmtl_draw *d)
    j.translate[1] = d->viewport[1] - j.scale[1];
    j.scale[2] = d->viewport[5] - d->viewport[4];
    j.translate[2] = d->viewport[4];
+   count_samples(d->visible && (uint64_t)d->visible_offset + 8 <= d->visible->pr->width0 ? d->visible : NULL, d->visible_offset);
    if (!direct || d->vs.nimg || fs.nimg) {
       draw_gallium(&j);
    } else if (direct == 2) {
@@ -2643,20 +3117,27 @@ sum_stage(uint8_t *to, const uint8_t *end, const struct cso_info *ci, const stru
       return NULL;
    sum_why = "a parameter";
    for (unsigned p = 0; p < 16; p++) {
-      if (!ci->words[p])
+      const uint64_t *words = &ci->words[p * PARAM_MASKS], *half = &ci->half[p * PARAM_MASKS];
+      unsigned size = 0;
+      for (unsigned m = 0; m < PARAM_MASKS; m++)
+         size = words[m] ? (m * 64 + util_last_bit64(words[m])) * 4 : size;
+      if (!size)
          continue;
       const unsigned slot = p < s->nbuf ? s->ptr[p] >> 32 : ~0u, off = (uint32_t)s->ptr[p];
       const lvmtl_res *r = slot < d->nssbo ? d->ssbo[slot] : NULL;
-      const unsigned size = util_last_bit64(ci->words[p]) * 4;
       uint32_t w[LV_PARAM_BYTES / 4];
-      if (!r || !r->cpu || r->gpu_w || r->mem || (off & 3) != 0 || (uint64_t)off + size > r->pr->width0)
+      const uint8_t *from = buffer_bytes(r);
+      if (!from || (off & 3) != 0 || (uint64_t)off + size > r->pr->width0)
          return NULL;
-      copy_uncached(w, r->cpu + off, size);
-      u_foreach_bit64(i, ci->words[p]) {
-         if (ci->half[p] & (1ull << i))
-            w[i] &= 0xffff;
-         memcpy(to, &w[i], 4);
-         to += 4;
+      copy_uncached(w, from + off, size);
+      for (unsigned m = 0; m < PARAM_MASKS; m++) {
+         u_foreach_bit64(i, words[m]) {
+            uint32_t *const v = &w[m * 64 + i];
+            if (half[m] & (1ull << i))
+               *v &= 0xffff;
+            memcpy(to, v, 4);
+            to += 4;
+         }
       }
    }
    to = (uint8_t *)align_uintptr((uintptr_t)to, 8);
@@ -2690,19 +3171,20 @@ sum_stage(uint8_t *to, const uint8_t *end, const struct cso_info *ci, const stru
 static const uint8_t *
 sum_bytes(const lvmtl_res *r, uint64_t off, uint64_t size)
 {
-   return r && r->cpu && !r->gpu_w && !r->mem && off + size <= r->pr->width0 ? r->cpu + off : NULL;
+   const uint8_t *from = buffer_bytes(r);
+   return from && off + size <= r->pr->width0 ? from + off : NULL;
 }
 
 LVMTL_EXPORT uint64_t
 lvmtl_draw_sum(const struct lvmtl_draw *d, lvmtl_res *const *made, const uint64_t *sums, unsigned nmade, uint64_t seed)
 {
-   static uint64_t room[2048];
+   static uint64_t room[4096];
    uint8_t *to = (uint8_t *)room;
    const uint8_t *const end = (uint8_t *)(room + ARRAY_SIZE(room));
    const struct lv_velems *ve = d->velems;
    uint64_t sum = 0;
    sum_why = "its kind";
-   if (!d->vs.shader || !d->fs.shader || !d->blend || !d->depth || !d->count || d->count > 512 || d->fbtex[0] || d->fbtex[1] || d->fbtex[2] || d->fbtex[3])
+   if (!d->vs.shader || !d->fs.shader || !d->blend || !d->depth || !d->count || d->args || d->visible || d->count > 512 || d->fbtex[0] || d->fbtex[1] || d->fbtex[2] || d->fbtex[3])
       return 0;
    struct {
       uint64_t vs, fs, velems;
@@ -3040,6 +3522,7 @@ dispatch_locked(const struct lvmtl_dispatch *d)
    struct cso_info *ci = cso_find(shader);
    uint8_t pc[LV_PARAM_AT(16)] = { 0 };
    const uint8_t *params = NULL;
+   const unsigned params_size = ci ? LV_PARAM_AT(util_last_bit(ci->k.params)) : 0;
    if (ci && ci->k.params) {
       if (params_copy(&ci->k, &d->cs, d->ssbo, d->nssbo, pc)) {
          memcpy(pc, d->cs.ptr, MIN2(d->cs.nbuf, 16) * 8);
@@ -3060,7 +3543,7 @@ dispatch_locked(const struct lvmtl_dispatch *d)
    }
    pctx->set_shader_buffers(pctx, PIPE_SHADER_COMPUTE, 0, d->nssbo, sb, (1u << d->nssbo) - 1);
    struct lvmtl_stage cs = d->cs;
-   bind_stage(PIPE_SHADER_COMPUTE, &cs, params, params ? LV_PARAM_AT(16) : 0);
+   bind_stage(PIPE_SHADER_COMPUTE, &cs, params, params ? params_size : 0);
    params_written(cso_find(d->cs.shader), &d->cs, d->ssbo, d->nssbo);
    u_upload_unmap(pctx->const_uploader);
    struct pipe_grid_info g = { 0 };
@@ -3143,7 +3626,20 @@ lvmtl_dispatch(const struct lvmtl_dispatch *d)
    if (!d->cs.shader || !d->grid[0] || !d->grid[1] || !d->grid[2])
       return;
    LOCK;
+   struct lvmtl_dispatch got;
+   if (d->args) {
+      got = *d;
+      if (!read_args(d->args, d->args_offset, got.grid, 3) || !got.grid[0] || !got.grid[1] || !got.grid[2]) {
+         UNLOCK;
+         return;
+      }
+      d = &got;
+   }
+   if (d->mid)
+      count_samples(NULL, 0);
    dispatch_locked(d);
+   if (d->mid)
+      lv5_split(pctx);
    UNLOCK;
 }
 
@@ -3879,7 +4375,8 @@ lvmtl_buffer_copy(lvmtl_res *dst, size_t dst_off, lvmtl_res *src, size_t src_off
    u_box_1d(src_off, size, &box);
    LOCK;
    pctx->resource_copy_region(pctx, dst->pr, 0, dst_off, 0, 0, src->pr, 0, &box);
-   dst->gpu_w = true;
+   buffer_shadow(dst, dst_off, src, src_off, size);
+   dst->gpu_w = dst->news = true;
    UNLOCK;
 }
 

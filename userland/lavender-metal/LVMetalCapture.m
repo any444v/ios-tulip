@@ -323,7 +323,8 @@ lv_capture(LVRenderEncoder *e, const struct lvmtl_pass *p, const struct lvmtl_ap
 /*
  * tulip: what a process' next command buffers do, asked for while it runs (no boot-arg): the file /private/var/tmp/lvframe
  * holding "NAME N" makes the process NAME write its next N command buffers to /private/var/tmp/lvframe.txt - a line for
- * each encoder and each draw. Looked for once a second.
+ * each encoder and each draw. Looked for once a second. Both files may lie in the process' own temporary directory, too: a
+ * WebKit one sees no other.
  */
 bool lv_frame_timed;
 static FILE *lv_frame_file;
@@ -420,11 +421,17 @@ lv_frame_log(NSArray *passes, NSArray *drawables)
 				fclose(f);
 			}
 		}
-		if (now - last < 1) {
+		static unsigned asked;
+		if (now - last < 1 && ++asked > 64) {   /* (the first ones each time: a WebKit process is short) */
 			return;
 		}
 		last = now;
-		FILE *ask = fopen("/private/var/tmp/lvframe", "r");
+		NSString *path = @"/private/var/tmp/lvframe";
+		FILE *ask = fopen(path.fileSystemRepresentation, "r");
+		if (ask == NULL) {
+			path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"lvframe"];
+			ask = fopen(path.fileSystemRepresentation, "r");
+		}
 		if (ask == NULL) {
 			return;
 		}
@@ -443,7 +450,7 @@ lv_frame_log(NSArray *passes, NSArray *drawables)
 		if (got < 2 || strcmp(who, getprogname()) != 0) {
 			return;
 		}
-		f = lv_frame_file = fopen("/private/var/tmp/lvframe.txt", "w");
+		f = lv_frame_file = fopen([path stringByAppendingString:@".txt"].fileSystemRepresentation, "w");
 		left = f != NULL ? n : 0;
 		no = 0;
 		seen = [NSMutableArray array];

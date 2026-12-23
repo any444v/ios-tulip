@@ -15,7 +15,7 @@ struct pipe_sampler_view;
 #define LV5_TEX 16
 #define LV5_SSBO 16
 #define LV5_VB 16
-#define LV5_UBO (128 + 16 * 256)       /* the most a stage's constant buffer holds (lvlower.c: LV_PARAM_AT(16)) */
+#define LV5_UBO (128 + 16 * 512)       /* the most a stage's constant buffer holds (lvlower.c: LV_PARAM_AT(16)) */
 
 struct lv5_stage {
    void *cso;                          /* the shader (create_vs_state, create_fs_state) */
@@ -50,6 +50,8 @@ bool lv5_draw(struct pipe_context *pctx, const struct lv5_draw *d);
 void lv5_barrier(struct pipe_context *pctx);
 /* a state object or shader is about to be destroyed: another one may come to its address */
 void lv5_forget(struct pipe_context *pctx, void *cso);
+/* what is drawn next goes into a batch of its own, after everything recorded so far */
+void lv5_split(struct pipe_context *pctx);
 /* a WAIT_FOR_IDLE before constants change, as freedreno does (default 1) */
 extern int lv5_wfi;
 

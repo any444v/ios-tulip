@@ -1,0 +1,112 @@
+tulip: a fast clear writes the bits a draw of the same colour writes.
+diff --color '--color=never' -ruN a/src/gallium/drivers/freedreno/a5xx/fd5_draw.c b/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_draw.c	2026-12-24 01:17:36.932651238 +0500
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_draw.c	2026-12-24 01:17:36.942496826 +0500
+@@ -218,6 +218,42 @@
+    fd5_emit_blit(batch, ring);
+ }
+ 
++/* tulip (freedreno-a5xx-clearsame.patch): a colour cleared to and the same colour drawn have to be the same bits
++ * (a program clears with whichever is at hand). What the RB does with a shader's float: to 8 bits, a half always
++ * up; the first of them for a channel of 4, 5 or 6 (not rounded again); to 16 bits. util_format_pack_rgba rounds
++ * a half to even, and to 4 bits straight. color: what it makes those bits of. false: a format whose numbers
++ * are made in some other way (sRGB's curve, 10 bits, small floats) and a colour of more than zeros and ones.
++ */
++static bool
++lv_clear_color(enum pipe_format fmt, const union pipe_color_union *color,
++               union pipe_color_union *to)
++{
++   const struct util_format_description *desc = util_format_description(fmt);
++   *to = *color;
++   if (util_format_is_pure_integer(fmt) || desc->colorspace == UTIL_FORMAT_COLORSPACE_ZS)
++      return true;
++   bool simple = true;
++   for (unsigned c = 0; c < 4; c++)
++      simple &= color->f[c] == 0.0f || color->f[c] == 1.0f;
++   if (simple)
++      return true;
++   if (desc->layout != UTIL_FORMAT_LAYOUT_PLAIN || desc->colorspace != UTIL_FORMAT_COLORSPACE_RGB)
++      return false;
++   for (unsigned c = 0; c < 4; c++) {
++      const unsigned bits = util_format_get_component_bits(fmt, UTIL_FORMAT_COLORSPACE_RGB, c);
++      const unsigned at = desc->swizzle[c];
++      if (bits == 0 || at > PIPE_SWIZZLE_W || desc->channel[at].type != UTIL_FORMAT_TYPE_UNSIGNED)
++         continue;
++      if (bits > 8 && bits != 16)
++         return false;
++      const float v = CLAMP(color->f[c], 0.0f, 1.0f);
++      const unsigned top = bits > 8 ? 65535 : 255;
++      const unsigned n = (unsigned)(v * (float)top + 0.5f) >> (bits > 8 ? 0 : 8 - bits);
++      to->f[c] = (float)n / (float)((1u << bits) - 1);
++   }
++   return true;
++}
++
+ static bool
+ fd5_clear(struct fd_context *ctx, enum fd_buffer_mask buffers,
+           const union pipe_color_union *color, double depth,
+@@ -225,6 +261,13 @@
+ {
+    struct fd_ringbuffer *ring = ctx->batch->draw;
+    struct pipe_framebuffer_state *pfb = &ctx->batch->framebuffer;
++   union pipe_color_union as;
++
++   for (unsigned i = 0; i < pfb->nr_cbufs; i++) {
++      if (pfb->cbufs[i] && (buffers & (PIPE_CLEAR_COLOR0 << i)) &&
++          !lv_clear_color(pfb->cbufs[i]->format, color, &as))
++         return false;           /* (cleared with a draw) */
++   }
+ 
+    if ((buffers & (FD_BUFFER_DEPTH | FD_BUFFER_STENCIL)) &&
+        is_z32(pfb->zsbuf->format))
+@@ -283,33 +326,34 @@
+             continue;
+ 
+          enum pipe_format pfmt = pfb->cbufs[i]->format;
++         lv_clear_color(pfmt, color, &as);
+ 
+          // XXX I think RB_CLEAR_COLOR_DWn wants to take into account SWAP??
+          union pipe_color_union swapped;
+          switch (fd5_pipe2swap(pfmt)) {
+          case WZYX:
+-            swapped.ui[0] = color->ui[0];
+-            swapped.ui[1] = color->ui[1];
+-            swapped.ui[2] = color->ui[2];
+-            swapped.ui[3] = color->ui[3];
++            swapped.ui[0] = as.ui[0];
++            swapped.ui[1] = as.ui[1];
++            swapped.ui[2] = as.ui[2];
++            swapped.ui[3] = as.ui[3];
+             break;
+          case WXYZ:
+-            swapped.ui[2] = color->ui[0];
+-            swapped.ui[1] = color->ui[1];
+-            swapped.ui[0] = color->ui[2];
+-            swapped.ui[3] = color->ui[3];
++            swapped.ui[2] = as.ui[0];
++            swapped.ui[1] = as.ui[1];
++            swapped.ui[0] = as.ui[2];
++            swapped.ui[3] = as.ui[3];
+             break;
+          case ZYXW:
+-            swapped.ui[3] = color->ui[0];
+-            swapped.ui[0] = color->ui[1];
+-            swapped.ui[1] = color->ui[2];
+-            swapped.ui[2] = color->ui[3];
++            swapped.ui[3] = as.ui[0];
++            swapped.ui[0] = as.ui[1];
++            swapped.ui[1] = as.ui[2];
++            swapped.ui[2] = as.ui[3];
+             break;
+          case XYZW:
+-            swapped.ui[3] = color->ui[0];
+-            swapped.ui[2] = color->ui[1];
+-            swapped.ui[1] = color->ui[2];
+-            swapped.ui[0] = color->ui[3];
++            swapped.ui[3] = as.ui[0];
++            swapped.ui[2] = as.ui[1];
++            swapped.ui[1] = as.ui[2];
++            swapped.ui[0] = as.ui[3];
+             break;
+          }
+ 

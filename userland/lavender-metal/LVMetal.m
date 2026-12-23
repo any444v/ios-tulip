@@ -886,8 +886,33 @@ lv_pbdiag_install(void)
 	return [super resolveClassMethod:sel];
 }
 
+/*
+ * What a program says is added to lvstderr.txt in its temporary directory, if LV_STDERR=NAME names it (launchctl setenv), or if that
+ * file is there already: launchd's environment does not come to WebKit's processes. Those may open it only some time after they
+ * have made the device: asked for again with the first textures.
+ */
+static void
+lv_say_to_file(void)
+{
+	static atomic_int tries;
+	if (atomic_load(&tries) >= 64 || atomic_fetch_add(&tries, 1) >= 64) {
+		return;
+	}
+	const char *const who = getenv("LV_STDERR");
+	const bool named = who != NULL && strcmp(who, getprogname()) == 0;
+	NSString *const to = [NSTemporaryDirectory() stringByAppendingPathComponent:@"lvstderr.txt"];
+	const int fd = open(to.fileSystemRepresentation, O_WRONLY | O_APPEND | (named ? O_CREAT : 0), 0666);
+	if (fd >= 0) {
+		atomic_store(&tries, 64);
+		dup2(fd, 2);
+		close(fd);
+		fprintf(stderr, "LVMetal: what %s says\n", getprogname());
+	}
+}
+
 - (instancetype)lv_initCommon:(const char *)how port:(unsigned)port
 {
+	lv_say_to_file();
 	fprintf(stderr, "LVMetal: %s (port %u) in %s\n", how, port, getprogname());
 	lv_camdiag_install();
 	if (!lv_metal_allowed()) {
@@ -1074,11 +1099,14 @@ lv_pbdiag_install(void)
 }
 
 - (id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)p length:(NSUInteger)length options:(MTLResourceOptions)options
-                              deallocator:(void (^)(void *, NSUInteger))dealloc
+                              deallocator:(__unsafe_unretained void (^)(void *, NSUInteger))dealloc
 {
-	(void)dealloc;
-	/* (a copy for now: the caller's memory stays the caller's) */
-	return [[LVBuffer alloc] initWithDevice:(id<MTLDevice>)self length:length options:options bytes:p];
+	return [[LVBuffer alloc] initWithDevice:(id<MTLDevice>)self user:p length:length options:options freed:(__bridge void *)dealloc];
+}
+
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor *> *)list
+{
+	return lv_argument_encoder((id<MTLDevice>)self, list);
 }
 
 /* (MTLDeviceSPI) a buffer whose contents are an IOSurface's memory */
@@ -1096,6 +1124,7 @@ lv_pbdiag_install(void)
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d
 {
+	lv_say_to_file();
 	LVTexture *t = [[LVTexture alloc] initWithDevice:(id<MTLDevice>)self descriptor:d iosurface:NULL plane:0];
 	if (d.width >= 1000 && d.height >= 1000) {
 		fprintf(stderr, "LVMetal: big texture %p %lux%lu fmt %lu usage %lu storage %lu\n", (__bridge void *)t,
@@ -1212,57 +1241,64 @@ lv_mtl_new_library(id self, SEL cmd, id arg, NSError **error)
 	return [self newDefaultLibraryWithBundle:[NSBundle mainBundle] error:NULL];
 }
 
-- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)error
+/* no pipeline: a reason, always (without one some programs take nil for "still being made", or call a method of the error) */
+static id
+lv_pipeline_or_error(id made, const char *why, NSError **error)
 {
 	if (error != NULL) {
-		*error = nil;
+		*error = made != nil ? nil : [NSError errorWithDomain:@"MTLLibraryErrorDomain" code:MTLLibraryErrorCompileFailure
+		    userInfo:@{ @"NSLocalizedDescription": @(why) }];
 	}
+	return made;
+}
+
+#define LV_WANTS_REFLECTION(o)  (((o) & (MTLPipelineOptionArgumentInfo | MTLPipelineOptionBufferTypeInfo)) != 0)
+
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)error
+{
 	/* stage 3: shaders from the cache (LVMetalGPU.m); without them the pipeline draws nothing */
-	return [[LVPipeline alloc] initWithDevice:(id<MTLDevice>)self descriptor:d];
+	return lv_pipeline_or_error(d == nil ? nil : [[LVPipeline alloc] initWithDevice:(id<MTLDevice>)self descriptor:d],
+	    "a render pipeline without a descriptor", error);
 }
 
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)o
                                                         reflection:(MTLAutoreleasedRenderPipelineReflection *)r error:(NSError **)error
 {
-	(void)o;
+	id p = [self newRenderPipelineStateWithDescriptor:d error:error];
 	if (r != NULL) {
-		*r = nil;
+		*r = p != nil && LV_WANTS_REFLECTION(o) ? lv_render_reflection(d) : nil;
 	}
-	return [self newRenderPipelineStateWithDescriptor:d error:error];
+	return p;
 }
 
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)f error:(NSError **)error
 {
-	if (error != NULL) {
-		*error = nil;
-	}
 	/* stage 3: kernels from the cache (LVComputePipeline) */
-	return [[LVComputePipeline alloc] initWithDevice:(id<MTLDevice>)self function:f];
+	return lv_pipeline_or_error(f == nil ? nil : [[LVComputePipeline alloc] initWithDevice:(id<MTLDevice>)self function:f],
+	    "a compute pipeline without a function", error);
 }
 
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)f options:(MTLPipelineOption)o
                                                          reflection:(MTLAutoreleasedComputePipelineReflection *)r error:(NSError **)error
 {
-	(void)o;
+	id p = [self newComputePipelineStateWithFunction:f error:error];
 	if (r != NULL) {
-		*r = nil;
+		*r = p != nil && LV_WANTS_REFLECTION(o) ? lv_compute_reflection(f) : nil;
 	}
-	return [self newComputePipelineStateWithFunction:f error:error];
+	return p;
 }
 
 - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)o
                                                            reflection:(MTLAutoreleasedComputePipelineReflection *)r error:(NSError **)error
 {
-	(void)o;
-	if (r != NULL) {
-		*r = nil;
-	}
-	return [self newComputePipelineStateWithFunction:d.computeFunction error:error];
+	return [self newComputePipelineStateWithFunction:d.computeFunction options:o reflection:r error:error];
 }
 
 - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)f completionHandler:(MTLNewComputePipelineStateCompletionHandler)done
 {
-	done([self newComputePipelineStateWithFunction:f error:NULL], nil);
+	NSError *e = nil;
+	id p = [self newComputePipelineStateWithFunction:f error:&e];
+	done(p, e);
 }
 
 /*
@@ -1277,33 +1313,38 @@ lv_mtl_new_library(id self, SEL cmd, id arg, NSError **error)
 
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d completionHandler:(MTLNewComputePipelineStateCompletionHandler)done
 {
-	done([self newComputePipelineStateWithFunction:d.computeFunction error:NULL], nil);
+	[self newComputePipelineStateWithFunction:d.computeFunction completionHandler:done];
 }
 
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)o
                             completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)done
 {
-	(void)o;
-	done([self newComputePipelineStateWithFunction:d.computeFunction error:NULL], nil, nil);
+	[self newComputePipelineStateWithFunction:d.computeFunction options:o completionHandler:done];
 }
 
 - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)f options:(MTLPipelineOption)o
                           completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)done
 {
-	(void)o;
-	done([self newComputePipelineStateWithFunction:f error:NULL], nil, nil);
+	NSError *e = nil;
+	MTLAutoreleasedComputePipelineReflection r = nil;
+	id p = [self newComputePipelineStateWithFunction:f options:o reflection:&r error:&e];
+	done(p, r, e);
 }
 
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d completionHandler:(MTLNewRenderPipelineStateCompletionHandler)done
 {
-	done([self newRenderPipelineStateWithDescriptor:d error:NULL], nil);
+	NSError *e = nil;
+	id p = [self newRenderPipelineStateWithDescriptor:d error:&e];
+	done(p, e);
 }
 
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)o
                            completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)done
 {
-	(void)o;
-	done([self newRenderPipelineStateWithDescriptor:d error:NULL], nil, nil);
+	NSError *e = nil;
+	MTLAutoreleasedRenderPipelineReflection r = nil;
+	id p = [self newRenderPipelineStateWithDescriptor:d options:o reflection:&r error:&e];
+	done(p, r, e);
 }
 
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)f
@@ -1427,6 +1468,7 @@ lv_metal_make_class(void)
 	lv_spec_hooks();
 	/* the arguments of visible functions (CoreImage's stitchable kernels): from the metallib, no compiler service */
 	lv_stitch_hooks();
+	lv_argument_hooks();
 	lv_pbdiag_install();
 	lv_camdiag_install();
 	lv_exception_handler();

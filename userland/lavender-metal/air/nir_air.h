@@ -573,7 +573,7 @@ struct air_stage_in_attribute {
 struct air_stage_in_layout {
    unsigned buffer_index;
    unsigned stride;
-   unsigned step_function;  /* MTLStepFunction: 5 X, 6 Y, 7 X indexed, 8 Y indexed, 0 constant */
+   unsigned step_function;  /* MTLStepFunction: 5 X, 6 Y, 7 X indexed, 8 Y indexed, 0 constant; 1 vertex, 2 instance (vertex_as_kernel) */
    unsigned step_rate;
 };
 struct air_stage_in {
@@ -591,6 +591,11 @@ struct air_to_nir_options {
 
    /* a kernel's [[stage_in]]: NULL refuses one (the pipeline did not say) */
    const struct air_stage_in *stage_in;
+
+   /* (lavender) A vertex function as a compute shader, for a pipeline that rasterizes nothing: what it returns is dropped, what it
+    * writes to buffers is what it is for (transform feedback), and the GPU has no such writes in its vertex stage. The thread's x is
+    * the vertex, y the instance; load_first_vertex and load_base_instance are the draw's, for the caller to lower. */
+   bool vertex_as_kernel;
 
    /* Translate an air.visible library function by generating an entry point
     * that calls it: argument i read from device buffer 0 at byte 16*i, the

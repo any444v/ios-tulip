@@ -1,0 +1,78 @@
+a5xx: samples that pass are counted into a buffer (Metal's visibility results)
+
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_query.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_query.c
+@@ -110,6 +110,73 @@
+    ctx->occlusion_queries_active--;
+ }
+ 
++/*
++ * tulip: Metal's visibility results (lvmtl.c). what 0: these 8 bytes of a buffer are 0; 1: from here on the samples that pass are counted;
++ * 2: up to here, and added there.
++ */
++void fd5_lv_visible(struct pipe_context *pctx, struct pipe_resource *dst, unsigned offset, int what) in_dt;
++
++void
++fd5_lv_visible(struct pipe_context *pctx, struct pipe_resource *dst, unsigned offset, int what) in_dt
++{
++   static struct pipe_resource *counts;       /* 0: before, 16: after (one context, one after the other) */
++   struct fd_context *ctx = fd_context(pctx);
++
++   if (!counts)
++      counts = pipe_buffer_create(pctx->screen, PIPE_BIND_QUERY_BUFFER, PIPE_USAGE_DEFAULT, 64);
++   struct fd_batch *batch = fd_context_batch(ctx);
++   do {
++      if (batch->flushed) {
++         fd_batch_reference(&batch, NULL);
++         batch = fd_context_batch(ctx);
++      }
++      fd_screen_lock(ctx->screen);
++      fd_batch_resource_write(batch, fd_resource(counts));
++      fd_batch_resource_write(batch, fd_resource(dst));
++      fd_screen_unlock(ctx->screen);
++   } while (batch->flushed);
++
++   struct fd_ringbuffer *ring = batch->draw;
++   struct fd_bo *to = fd_resource(dst)->bo, *bo = fd_resource(counts)->bo;
++
++   if (what != 1) {
++      OUT_PKT7(ring, CP_MEM_WRITE, 4);
++      if (what == 0)
++         OUT_RELOC(ring, to, offset, 0, 0);
++      else
++         OUT_RELOC(ring, bo, 16, 0, 0);
++      OUT_RING(ring, what == 0 ? 0 : 0xffffffff);
++      OUT_RING(ring, what == 0 ? 0 : 0xffffffff);
++      OUT_PKT7(ring, CP_WAIT_MEM_WRITES, 0);
++   }
++   if (what != 0) {
++      OUT_PKT4(ring, REG_A5XX_RB_SAMPLE_COUNT_CONTROL, 1);
++      OUT_RING(ring, A5XX_RB_SAMPLE_COUNT_CONTROL_COPY);
++      OUT_PKT4(ring, REG_A5XX_RB_SAMPLE_COUNT_ADDR_LO, 2);
++      OUT_RELOC(ring, bo, what == 1 ? 0 : 16, 0, 0);
++      fd5_event_write(batch, ring, ZPASS_DONE, false);
++      fd_reset_wfi(batch);
++   }
++   if (what == 2) {
++      OUT_PKT7(ring, CP_WAIT_REG_MEM, 6);
++      OUT_RING(ring, 0x00000014);
++      OUT_RELOC(ring, bo, 16, 0, 0);
++      OUT_RING(ring, 0xffffffff);
++      OUT_RING(ring, 0xffffffff);
++      OUT_RING(ring, 0x00000010);
++      OUT_PKT7(ring, CP_MEM_TO_MEM, 9);
++      OUT_RING(ring, CP_MEM_TO_MEM_0_DOUBLE | CP_MEM_TO_MEM_0_NEG_C);
++      OUT_RELOC(ring, to, offset, 0, 0);
++      OUT_RELOC(ring, to, offset, 0, 0);
++      OUT_RELOC(ring, bo, 16, 0, 0);
++      OUT_RELOC(ring, bo, 0, 0, 0);
++      OUT_PKT7(ring, CP_WAIT_MEM_WRITES, 0);
++   }
++   ctx->occlusion_queries_active = what == 1 ? 1 : what == 2 ? 0 : ctx->occlusion_queries_active;
++   fd_batch_needs_flush(batch);
++   fd_batch_reference(&batch, NULL);
++}
++
+ static void
+ occlusion_counter_result(struct fd_acc_query *aq,
+                          struct fd_acc_query_sample *s,

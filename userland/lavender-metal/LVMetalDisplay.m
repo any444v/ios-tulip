@@ -8,6 +8,8 @@
  *  - at the end of a command buffer that drew on it, what changed is copied to one of four surfaces of our own that the
  *    display does not hold, and CoreAnimation's surface names it (IOSurface value "lv-show": the kernel shows that one).
  * A surface shown before misses the changes since: each has the rectangle it is behind by.
+ *  - when the screen lies on its side CoreAnimation's textures lie on the upright surfaces turned (MTLTextureDescriptor's rotation):
+ *    there is a second canvas that lies so too, and it is turned on its way to the surface.
  * Boot-arg lv_metal_canvas=0: drawn into CoreAnimation's surfaces themselves.
  *  - what a frame begins with, when it is the same as in the frames before (the wallpaper's layers), is kept in a picture
  *    (lv_memo_begin);
@@ -24,7 +26,10 @@
 static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
 static lvmtl_res *canvas, *canvas_srgb;
 static unsigned canvas_w, canvas_h;
-static struct lv_box drawn;                     /* on the canvas since the last copy out */
+static lvmtl_res *aside, *aside_srgb;           /* the canvas of a screen on its side: canvas_h x canvas_w */
+static unsigned aside_turn;                     /* (its textures' rotation) */
+static bool on_aside;                           /* which of the two has the last frame */
+static struct lv_box drawn;                     /* on the canvas since the last copy out, as it lies on the surface */
 static IOSurfaceRef drawn_for;                  /* the surface CoreAnimation meant (+1) */
 static struct {
 	IOSurfaceRef surface;
@@ -51,51 +56,70 @@ lv_box_add(struct lv_box *a, struct lv_box b)
 
 /* the canvas, for a texture of one of the display's surfaces; NULL: this surface is not one */
 lvmtl_res *
-lv_canvas_for(const struct lvmtl_api *g, IOSurfaceRef s, MTLPixelFormat format, NSUInteger w, NSUInteger h)
+lv_canvas_for(const struct lvmtl_api *g, IOSurfaceRef s, MTLPixelFormat format, NSUInteger w, NSUInteger h, unsigned turn, bool target)
 {
 	static int on = -1;
 	if (on < 0) {
 		on = strcmp(getprogname(), "backboardd") == 0 && lv_bootarg("lv_metal_canvas", 1) != 0;
 	}
-	if (!on || (format != MTLPixelFormatBGRA8Unorm && format != MTLPixelFormatBGRA8Unorm_sRGB) || w * h < 1000000 || h < w ||
-	    g->texture_copy_box == NULL) {
+	const bool side = (turn & 1) != 0;
+	const unsigned up_w = (unsigned)(side ? h : w), up_h = (unsigned)(side ? w : h);       /* the surface's */
+	if (!on || (format != MTLPixelFormatBGRA8Unorm && format != MTLPixelFormatBGRA8Unorm_sRGB) || w * h < 1000000 || up_h < up_w ||
+	    turn == 2 || g->texture_copy_box == NULL || (side && g->texture_turn == NULL)) {
 		return NULL;
 	}
-	CFTypeRef pool = IOSurfaceCopyValue(s, CFSTR("lv-pool"));       /* (the kernel says so of the display's: xnu 1209) */
-	if (pool == NULL) {
-		return NULL;
+	/*
+	 * (the kernel says "lv-pool" of the display's, xnu 1209, of the drawables of a full screen app and of CoreAnimation's snapshots
+	 * as large as the screen: those went on the canvas too, and the screen had a poster's picture until all of it was drawn anew)
+	 */
+	for (int i = 0; i < (target ? 2 : 1); i++) {
+		CFTypeRef is = IOSurfaceCopyValue(s, !target ? CFSTR("lv-canvas") : i == 0 ? CFSTR("lv-pool") : CFSTR("CAWindowServerSurface"));
+		if (is == NULL) {
+			return NULL;
+		}
+		CFRelease(is);
 	}
-	CFRelease(pool);
+	if (target) {
+		IOSurfaceSetValue(s, CFSTR("lv-canvas"), (__bridge CFTypeRef)@1);
+	}
 	os_unfair_lock_lock(&lock);
-	if (canvas == NULL) {
-		canvas = g->texture_create(MTLPixelFormatBGRA8Unorm, MTLTextureType2D, (unsigned)w, (unsigned)h, 1, 1, 1,
+	lvmtl_res **const plain = side ? &aside : &canvas, **const srgb = side ? &aside_srgb : &canvas_srgb;
+	if (*plain == NULL && (canvas_w == 0 || (canvas_w == up_w && canvas_h == up_h))) {
+		*plain = g->texture_create(MTLPixelFormatBGRA8Unorm, MTLTextureType2D, (unsigned)w, (unsigned)h, 1, 1, 1,
 		    (unsigned)(MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget));
-		if (canvas != NULL) {
-			canvas_w = (unsigned)w;
-			canvas_h = (unsigned)h;
-			g->texture_zero(canvas);
+		if (*plain != NULL) {
+			canvas_w = up_w;
+			canvas_h = up_h;
+			g->texture_zero(*plain);
 		}
-		fprintf(stderr, "LVMetal: canvas %ux%u for the display: %s\n", (unsigned)w, (unsigned)h, canvas != NULL ? "ok" : "no");
+		fprintf(stderr, "LVMetal: canvas %ux%u for the display, turned %u: %s\n", (unsigned)w, (unsigned)h, turn, *plain != NULL ? "ok" : "no");
 	}
-	lvmtl_res *r = canvas_w == w && canvas_h == h ? canvas : NULL;
+	lvmtl_res *r = canvas_w == up_w && canvas_h == up_h ? *plain : NULL;
+	if (side) {
+		aside_turn = turn;
+	}
 	if (r != NULL && format != MTLPixelFormatBGRA8Unorm) {
-		if (canvas_srgb == NULL) {
-			canvas_srgb = g->texture_view(canvas, 0, 1, 0, 1, (unsigned)format);
+		if (*srgb == NULL) {
+			*srgb = g->texture_view(*plain, 0, 1, 0, 1, (unsigned)format);
 		}
-		r = canvas_srgb;
+		r = *srgb;
 	}
 	os_unfair_lock_unlock(&lock);
 	return r;
 }
 
-/* a pass drew on the canvas in place of surface s, inside this rectangle (no width: all of it) */
+/* a pass drew on the canvas in place of surface s, inside this rectangle (no width: all of it) of the texture */
 void
-lv_canvas_drawn(IOSurfaceRef s, int x, int y, int w, int h)
+lv_canvas_drawn(IOSurfaceRef s, unsigned turn, int x, int y, int w, int h)
 {
 	const struct lv_box all = { 0, 0, (int)canvas_w, (int)canvas_h };
 	struct lv_box b = { x, y, x + w, y + h };
 	if (w <= 0) {
 		b = all;
+	} else if (turn == 1) {
+		b = (struct lv_box){ all.x1 - (y + h), x, all.x1 - y, x + w };
+	} else if (turn == 3) {
+		b = (struct lv_box){ y, all.y1 - (x + w), y + h, all.y1 - x };
 	}
 	b.x0 = MAX(b.x0, 0);
 	b.y0 = MAX(b.y0, 0);
@@ -110,6 +134,44 @@ lv_canvas_drawn(IOSurfaceRef s, int x, int y, int w, int h)
 		drawn_for = (IOSurfaceRef)CFRetain(s);
 	}
 	os_unfair_lock_unlock(&lock);
+}
+
+/*
+ * Before a command buffer's passes: which canvas they draw on. The other one had the frames until now, and CoreAnimation draws what
+ * changed: this one gets the last frame first. false: they are not drawn on the upright canvas (or on none).
+ */
+static bool
+lv_canvas_turned(const struct lvmtl_api *g, NSArray *passes)
+{
+	int side = -1;
+	for (id enc in passes) {
+		LVTexture *const t = [enc isKindOfClass:[LVRenderEncoder class]] ? (LVTexture *)((LVRenderEncoder *)enc).pass.colorAttachments[0].texture : nil;
+		if (t == nil || ![t isKindOfClass:[LVTexture class]] || t->_iosurface == NULL) {
+			continue;
+		}
+		if (!t->_gpuTried) {
+			(void)[t lv_gpuRes];
+		}
+		if (t->_canvas) {
+			side = (t->_turn & 1) != 0;
+		}
+	}
+	if (side < 0) {
+		return false;
+	}
+	os_unfair_lock_lock(&lock);
+	if ((side != 0) != on_aside) {
+		on_aside = side != 0;
+		if (canvas != NULL && aside != NULL) {
+			if (side) {
+				g->texture_turn(aside, canvas, (4 - aside_turn) & 3, 0, 0, canvas_h, canvas_w);
+			} else {
+				g->texture_turn(canvas, aside, aside_turn, 0, 0, canvas_w, canvas_h);
+			}
+		}
+	}
+	os_unfair_lock_unlock(&lock);
+	return side == 0;
 }
 
 static bool
@@ -173,8 +235,13 @@ lv_canvas_show(const struct lvmtl_api *g)
 	if (scans[pick].surface != NULL) {
 		const struct lv_box b = scans[pick].behind;
 		if (b.x1 > b.x0 && b.y1 > b.y0) {
-			g->texture_copy_box(scans[pick].res, 0, 0, (unsigned)b.x0, (unsigned)b.y0, canvas, 0, 0, (unsigned)b.x0, (unsigned)b.y0,
-			    (unsigned)(b.x1 - b.x0), (unsigned)(b.y1 - b.y0));
+			if (on_aside) {
+				g->texture_turn(scans[pick].res, aside, aside_turn, (unsigned)b.x0, (unsigned)b.y0, (unsigned)(b.x1 - b.x0),
+				    (unsigned)(b.y1 - b.y0));
+			} else {
+				g->texture_copy_box(scans[pick].res, 0, 0, (unsigned)b.x0, (unsigned)b.y0, canvas, 0, 0, (unsigned)b.x0,
+				    (unsigned)b.y0, (unsigned)(b.x1 - b.x0), (unsigned)(b.y1 - b.y0));
+			}
 		}
 		scans[pick].behind = (struct lv_box){ 0 };
 		scan_last = pick;
@@ -1361,7 +1428,8 @@ lv_frame_begin(const struct lvmtl_api *g, NSArray *passes)
 	if (cover < 0) {
 		cover = lv_bootarg("lv_metal_cover", 2);        /* (1: only what the same pass draws over, 0: nothing is left out) */
 	}
-	if (canvas == NULL || g->draw_reads == NULL || g->texture_copy_box == NULL || passes.count == 0) {
+	/* (the cells below are of an upright target) */
+	if (!lv_canvas_turned(g, passes) || canvas == NULL || g->draw_reads == NULL || g->texture_copy_box == NULL || passes.count == 0) {
 		return false;
 	}
 	bool shown = false;

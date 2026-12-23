@@ -346,6 +346,21 @@ lv5_forget(struct pipe_context *pctx, void *cso)
    }
 }
 
+/* A batch that has read a buffer goes before the one that writes it, whatever is drawn in it later: the draws after a kernel in
+ * the middle of a pass need another (fd_launch_grid puts the old one back). */
+void
+lv5_split(struct pipe_context *pctx) in_dt
+{
+   struct fd_context *ctx = fd_context(pctx);
+
+   if (!ctx->batch)
+      return;
+   fd_batch_finish_queries(ctx->batch);
+   fd_batch_reference(&ctx->batch, NULL);
+   fd_context_all_dirty(ctx);
+   was.cur = NULL;
+}
+
 void
 lv5_barrier(struct pipe_context *pctx) in_dt
 {

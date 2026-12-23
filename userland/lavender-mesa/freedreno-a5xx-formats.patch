@@ -1,0 +1,9 @@
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_format.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_format.c
+@@ -118,5 +118,6 @@
+    _T(B5G5R5A1_UNORM, 5_5_5_1_UNORM, R5G5B5A1_UNORM, WXYZ),
+    _T(B5G5R5X1_UNORM, 5_5_5_1_UNORM, R5G5B5A1_UNORM, WXYZ),
+    _T(B4G4R4A4_UNORM, 4_4_4_4_UNORM, R4G4B4A4_UNORM, WXYZ),
++   _T(A4B4G4R4_UNORM, 4_4_4_4_UNORM, R4G4B4A4_UNORM, XYZW),   /* tulip: Metal's ABGR4 (OpenGL ES' 4444) */
+ 
+    /* 24-bit */

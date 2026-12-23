@@ -53,7 +53,7 @@ diff --color -ruN a/src/gallium/drivers/freedreno/a5xx/fd5_blitter.c b/src/galli
 +   struct pipe_resource *src = info->src.resource, *dst = info->dst.resource;
 +   const enum pipe_format format = info->src.format, raw = raw_format(format);
 +
-+   if (raw == PIPE_FORMAT_NONE || format != info->dst.format || src->format != format || dst->format != format ||
++   if (raw == PIPE_FORMAT_NONE || format != info->dst.format || raw_format(src->format) != raw || raw_format(dst->format) != raw ||
 +       info->mask != util_format_get_mask(format) || src->target == PIPE_BUFFER || dst->target == PIPE_BUFFER ||
 +       src->nr_samples > 1 || dst->nr_samples > 1)
 +      return false;

@@ -34,9 +34,11 @@ struct lvmtl_api {
 	void (*dispatch)(const struct lvmtl_dispatch *);
 	lvmtl_res *(*texture_view)(lvmtl_res *, unsigned, unsigned, unsigned, unsigned, unsigned);
 	void (*texture_download)(lvmtl_res *, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void *, size_t);
+	void (*texture_aspect)(lvmtl_res *, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void *, size_t, unsigned, bool);
 	void (*texture_copy)(lvmtl_res *, unsigned, unsigned, lvmtl_res *, unsigned, unsigned);
 	void (*texture_copy_box)(lvmtl_res *, unsigned, unsigned, unsigned, unsigned, lvmtl_res *, unsigned, unsigned, unsigned,
 	    unsigned, unsigned, unsigned);
+	void (*texture_turn)(lvmtl_res *, lvmtl_res *, unsigned, unsigned, unsigned, unsigned, unsigned);
 	unsigned (*shader_flags)(void *);
 	void *(*velems_create)(void *, const struct lvmtl_attr *, unsigned);
 	void *(*air_nir)(const void *, size_t, const struct lvmtl_spec *, unsigned, struct lvmtl_air_info *, size_t *);
@@ -49,7 +51,11 @@ struct lvmtl_api {
 	                            lvmtl_res *, size_t, size_t, size_t);
 	void *(*shader_empty_fs)(void);
 	void (*buffer_copy)(lvmtl_res *, size_t, lvmtl_res *, size_t, size_t);
+	void (*buffer_seen)(lvmtl_res *);
+	bool (*buffer_news)(lvmtl_res *);
+	void (*visible_begin)(lvmtl_res *, const uint32_t *, unsigned);
 	void (*yuv)(const struct lvmtl_yuv *);
+	char *(*air_reflect)(const void *, size_t);
 };
 
 /* NULL: CPU-only (no libOSMesa entry points, no GPU in this process, or boot-arg lv_metal_gpu=0) */
@@ -95,6 +101,16 @@ void lv_air_base(id made, id base);
 /* specs: lv_function_specs's, a kernel's threadgroup size and memory lengths before them. nil: no bitcode of it, or
  * not translated (the reason is logged once) */
 LVAirShader *lv_air_shader(id<MTLFunction> f, NSData *specs);
+/* the function's bitcode, NULL: not to be had; *owner keeps it */
+const uint8_t *lv_air_code(id<MTLFunction> f, size_t *size, id __strong *owner);
+/* a pipeline's arguments (LVMetalReflect.m) */
+id lv_render_reflection(MTLRenderPipelineDescriptor *d);
+id lv_compute_reflection(id<MTLFunction> f);
+/* the argument at a buffer index of a function */
+id lv_function_argument(id<MTLFunction> f, NSUInteger index);
+/* LVMetalArgs.m: Metal's functions make our argument encoders */
+void lv_argument_hooks(void);
+id lv_argument_encoder(id<MTLDevice> device, NSArray *list);
 /* the gallium shader; a fragment function's is made for the vertex function it is drawn with (kept for ever) */
 void *lv_air_cso(LVAirShader *s, LVAirShader *vs);
 /* -arguments / -returnType of visible functions from that reflection (Metal asks the compiler service, we have none) */
