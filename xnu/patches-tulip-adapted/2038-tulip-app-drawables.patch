@@ -1,0 +1,124 @@
+tulip 2038: the drawables of an app's CAMetalLayer come from the GPU pool, and the display scans them
+
+CoreAnimation gives the display a full screen Metal layer's own surface (2036). Only a surface of the pool can be scanned, and
+those of applications were not in it: the processor composed each frame, 24 ms (PPSSPP: 20 frames a second). They are told by their
+name, "CAMetalLayer Display Drawable", whatever their size: on a screen that lies on its side, or for a game that draws smaller,
+the MDP turns nothing but scales. Such a layer alone on the screen, not of the canvas's size, goes to VIG1 as a video does.
+The pool's 224 MB are the camera's too: lv_drawable_mb=96 is what drawables may take, the others are made as before.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index dfa077f..05c6911 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -3255,7 +3255,9 @@ AppleCLCD::directPresent(const uint8_t *rec)
+ 	}
+ 	if (n == 1 && lv_hwcam_enabled() && sweet_fb_fit_on() && fScanPhys != 0) {      /* (mk_vidsolo.py) a video alone */
+ 		SweetSurface *v = sweet_surface_copy(get32(rec, 0x54 + 4 * layer));
+-		if (v != NULL && lv_cam_surface(v)) {
++		/* tulip (2038): or an app's Metal layer alone (a game, nothing over it) that has not the canvas's size */
++		if (v != NULL && (lv_cam_surface(v) || (lv_rgb_surface(v) && (v->width != fLogicalW || v->height != fLogicalH) &&
++		    (v->width < fWidth || v->height < fHeight)))) {
+ 			(void)topaz_surface_drawn(v, 100);
+ 			const bool shown = lv_cam_program(fCtl0, fVig0, v, rec + 0x64 + 16 * layer, rec + 0xc4 + 16 * layer, fWidth, fHeight,
+ 			    fLogicalW, fLogicalH, true);
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 39d167d..9e55a95 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -114,6 +114,7 @@ enum {
+ static IOLock       *sweet_surface_lock;
+ static SweetSurface *sweet_surface_table[SWEET_SURFACE_MAX_ID];
+ static uint32_t      sweet_surface_users[SWEET_SURFACE_MAX_ID];
++static volatile SInt64 sweet_drawable_bytes;    /* tulip (2038): of the GPU pool, taken by the apps' CAMetalLayer drawables */
+ static uint32_t      sweet_surface_next_id = 1;
+ static uint32_t      sweet_surface_creates_logged;
+ static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
+@@ -552,6 +553,9 @@ SweetSurface::free()
+ 	if (gpuPool && memory != NULL) {
+ 		OSSafeReleaseNULL(memory);
+ 		topaz_gpu_pool_free(scanoutPhys, poolSize);
++		if (drawable) {
++			OSAddAtomic64(-(SInt64)poolSize, &sweet_drawable_bytes);
++		}
+ 	}
+ 	if (wrapped && memory != NULL) {
+ 		memory->complete();
+@@ -849,8 +853,28 @@ static IOReturn sweet_surface_use_task_memory(SweetSurface *s, task_t task, uint
+ #define SWEET_SCREEN_W  800     /* tulip: a screen-sized surface: the iPhone XR canvas is 828x1792 (was 1000x2000, as eagl's */
+ #define SWEET_SCREEN_H  1700    /* patch_xr.py): its frames were not in the pool, the CPU copied each one to the panel */
+ 
++/*
++ * tulip (2038): the drawables of an app's CAMetalLayer. CoreAnimation gives the display such a layer's own surface (2036), and only
++ * a surface of the pool can be scanned: the others the processor composed, 24 ms a frame (PPSSPP: 20 frames a second). Whatever
++ * their size: the MDP scales. The pool is 224 MB and the camera's buffers come from it too, so they get lv_drawable_mb=96 of it.
++ */
+ static bool
+-sweet_gpu_pool_eligible(const SweetSurface *s)
++sweet_drawable_eligible(const SweetSurface *s, OSDictionary *props)
++{
++	static uint32_t most = ~0u;
++	if (most == ~0u) {
++		most = 96;
++		PE_parse_boot_argn("lv_drawable_mb", &most, sizeof(most));
++	}
++	OSString *name = OSDynamicCast(OSString, props->getObject("IOSurfaceName"));
++	return name != NULL && strncmp(name->getCStringNoCopy(), "CAMetalLayer", 12) == 0 && s->pixelFormat == 0x42475241u &&
++	       s->bytesPerElement == 4 && s->planeCount <= 1 && s->elementWidth == 1 && s->elementHeight == 1 &&
++	       (uint64_t)s->width * s->height >= 200000 && s->width <= 2560 && s->height <= 2560 &&
++	       (uint64_t)sweet_drawable_bytes + s->allocSize + 64ull * s->bytesPerRow <= ((uint64_t)most << 20);
++}
++
++static bool
++sweet_gpu_pool_eligible(const SweetSurface *s, OSDictionary *props, bool *drawable)
+ {
+ 	static int gpu = -1;
+ 	if (gpu < 0) {
+@@ -901,6 +925,10 @@ sweet_gpu_pool_eligible(const SweetSurface *s)
+ 			return true;
+ 		}
+ 	}
++	if (gpu && sweet_drawable_eligible(s, props)) {
++		*drawable = true;
++		return true;
++	}
+ 	if (!(gpu && s->bytesPerElement == 4 && s->planeCount <= 1 && s->elementWidth == 1 && s->elementHeight == 1 &&
+ 	    s->width >= SWEET_SCREEN_W && s->height >= SWEET_SCREEN_H && s->allocSize <= (48u << 20))) {
+ 		return false;
+@@ -1439,7 +1467,8 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 			    client_address->unsigned64BitValue(), used, s->width, s->height, s->pixelFormat, ret);
+ 		}
+ 	}
+-	if (ret == kIOReturnSuccess && s->memory == NULL && sweet_gpu_pool_eligible(s)) {
++	bool drawable = false;
++	if (ret == kIOReturnSuccess && s->memory == NULL && sweet_gpu_pool_eligible(s, props, &drawable)) {
+ 		void *va = NULL;
+ 		/*
+ 		 * The GPU writes whole tiles: rows past the surface's height land after its end (2436 is
+@@ -1451,6 +1480,15 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 		IOMemoryDescriptor *md = pa != 0 ? topaz_gpu_pool_md(pa, s->allocSize) : NULL;
+ 		if (md != NULL) {
+ 			s->poolSize = take;
++			s->drawable = drawable;
++			if (drawable) {
++				OSAddAtomic64((SInt64)take, &sweet_drawable_bytes);
++				static uint32_t told;
++				if (told++ < 12) {
++					IOLog("SWEET SURF: a %ux%u drawable from the GPU pool (%lld MB of it are drawables)\n", s->width,
++					    s->height, sweet_drawable_bytes >> 20);
++				}
++			}
+ 			for (uint64_t i = 0; i < take; i += 8) {
+ 				*(volatile uint64_t *)((uint8_t *)va + i) = 0;
+ 			}
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 34855bd..dd8bd50 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -47,6 +47,7 @@ public:
+ 	bool                      wrapped;      /* memory is a prepared range of a task (IOSurfaceWrapClient*) */
+ 	bool                      gpuPool;      /* topaz GPU: memory from the GPU pool below 4 GiB (scanoutPhys = its address) */
+ 	uint64_t                  poolSize;     /* bytes taken from the GPU pool (allocSize and a guard) */
++	bool                      drawable;     /* tulip (2038): an app's CAMetalLayer drawable from that pool */
+ 	int                       arenaChunk;   /* lavender: memory from the contiguous arena (-1: not), mk_arena.py */
+ 	uint32_t                  arenaFirst, arenaUnits;       /* ... its 16 KB units there */
+ 	char                      creator[20];  /* lavender: the creating process (xnu/src/mk_surfstat.py) */
