@@ -1,0 +1,16 @@
+Half and full registers are two files before a6xx, but the count of the nops between instructions took them for one: six
+nops after every write of a half register whose number is a source's of the next instruction (six varyings read as halves: 24
+nops), and none where a texture had just written the full register of the same number and the half one was not ready yet.
+
+--- a/src/freedreno/ir3/ir3_legalize.c
++++ b/src/freedreno/ir3/ir3_legalize.c
+@@ -279,7 +279,8 @@
+             continue;
+ 
+          for (unsigned consumer_alu = 0; consumer_alu < 2; consumer_alu++) {
+-            for (unsigned matching_size = 0; matching_size < 2; matching_size++) {
++            /* (half and full registers are two files before a6xx: a write to one is nothing to those who read the other) */
++            for (unsigned matching_size = !mergedregs; matching_size < 2; matching_size++) {
+                unsigned *ready_slot =
+                   get_ready_slot(state, dst, num, consumer_alu, matching_size);
+ 
