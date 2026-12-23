@@ -33,12 +33,15 @@
 int
 lv_bootarg(const char *name, int def)
 {
-	char args[1024] = "", key[64];
-	size_t len = sizeof(args) - 1;
-	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) {
-		return def;
-	}
-	args[len] = 0;
+	static char args[1024];
+	static dispatch_once_t once;
+	char key[64];
+	dispatch_once(&once, ^{
+		size_t len = sizeof(args) - 1;
+		if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) {
+			args[0] = 0;
+		}
+	});
 	snprintf(key, sizeof(key), "%s=", name);
 	for (const char *p = args; (p = strstr(p, key)) != NULL; p++) {
 		if (p == args || p[-1] == ' ') {

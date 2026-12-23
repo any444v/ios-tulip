@@ -119,9 +119,8 @@ half32_unround(nir_builder *b, nir_alu_instr *a, void *data)
 }
 
 static int
-lower_arg(const char *name)     /* the boot-arg NAME= (1 without it); 1 off the phone */
+lower_num(const char *name, int value)     /* the boot-arg NAME=; `value` without it and off the phone */
 {
-   int on = 1;
 #ifdef __APPLE__
    char ba[1024];
    size_t n = sizeof(ba) - 1;
@@ -129,10 +128,16 @@ lower_arg(const char *name)     /* the boot-arg NAME= (1 without it); 1 off the 
       ba[n] = 0;
       const char *p = strstr(ba, name);
       if (p != NULL && (p == ba || p[-1] == ' '))
-         on = atoi(p + strlen(name)) != 0;
+         value = atoi(p + strlen(name));
    }
 #endif
-   return on;
+   return value;
+}
+
+static int
+lower_arg(const char *name)     /* the boot-arg NAME= is not 0 (or not there) */
+{
+   return lower_num(name, 1) != 0;
 }
 
 static int

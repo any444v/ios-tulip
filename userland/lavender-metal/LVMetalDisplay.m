@@ -183,17 +183,69 @@ lv_canvas_show(const struct lvmtl_api *g)
 	CFRelease(s);
 }
 
+/*
+ * Matrices, indices and positions are in the GPU's memory, which the CPU does not cache: a load takes 170 ns whatever its size,
+ * and only loads of 8 bytes or more, one after the other, share it. A rectangle was 120 loads, 5 % of a core while scrolling:
+ * now each thing is read once and as wide as it goes, and the matrix (the same for a whole pass) once a pass.
+ */
+static inline void
+lv_read(void *to, const void *from, size_t n)
+{
+	uint8_t *t = to;
+	const uint8_t *f = from;
+	for (; n >= 16; n -= 16, t += 16, f += 16) {
+		__asm__ volatile("ldr q0, [%1]\n str q0, [%0]" : : "r"(t), "r"(f) : "v0", "memory");
+	}
+	if (n >= 8) {
+		*(uint64_t *)(void *)t = *(const volatile uint64_t *)(const void *)f;
+		n -= 8, t += 8, f += 8;
+	}
+	if (n >= 4) {
+		*(uint32_t *)(void *)t = *(const volatile uint32_t *)(const void *)f;
+	}
+}
+
+/* what lv_rect_of read last */
+struct lv_seen {
+	const float *matrix;
+	float m[16];
+};
+
 /* the pixels all of whose area a draw covers, when it is a rectangle along the axes; NO: it is something else */
 static bool
-lv_rect_of(const struct lv_rec *r, struct lv_box *b)
+lv_rect_of(const struct lv_rec *r, struct lv_box *b, struct lv_seen *seen)
 {
-	float x[6], y[6], x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
-	const float *m = r->matrix;
+	float x[6], y[6], x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f, corner[6][4];
+	const float *const m = seen->m;
+	uint32_t ix[6];
+	if (seen->matrix != r->matrix) {
+		seen->matrix = r->matrix;
+		lv_read(seen->m, r->matrix, sizeof(seen->m));
+	}
+	if (r->idx == NULL) {
+		for (unsigned i = 0; i < 6; i++) {
+			ix[i] = r->d.start + i;
+		}
+	} else if (r->d.index_size == 4) {
+		lv_read(ix, r->idx, 24);
+	} else {
+		uint16_t half[6];
+		lv_read(half, r->idx, 12);
+		for (unsigned i = 0; i < 6; i++) {
+			ix[i] = half[i];
+		}
+	}
 	for (unsigned i = 0; i < 6; i++) {
-		size_t v = r->idx == NULL ? r->d.start + i : r->d.index_size == 4 ? ((const uint32_t *)r->idx)[i] : ((const uint16_t *)r->idx)[i];
-		v += (size_t)r->d.base_vertex;
-		float q[4];
-		memcpy(q, r->pos + v * r->stride, sizeof(q));
+		unsigned same = 0;
+		while (same < i && ix[same] != ix[i]) {
+			same++;
+		}
+		float *const q = corner[i];
+		if (same < i) {
+			memcpy(q, corner[same], 16);
+		} else {
+			lv_read(q, r->pos + ((size_t)ix[i] + (size_t)r->d.base_vertex) * r->stride, 16);
+		}
 		const float w = m[3] * q[0] + m[7] * q[1] + m[11] * q[2] + m[15] * q[3];
 		const float z = m[2] * q[0] + m[6] * q[1] + m[10] * q[2] + m[14] * q[3];
 		if (!(w > 0.999f && w < 1.001f) || !(z >= 0 && z <= 1)) {
@@ -239,12 +291,13 @@ lv_rect_of(const struct lv_rec *r, struct lv_box *b)
  * before it is left out for what comes after.
  */
 unsigned
-lv_covered(NSArray *records, int w, int h, uint8_t *skip)
+lv_covered(const struct lv_recs *records, int w, int h, uint8_t *skip)
 {
 	struct lv_box over[4];
+	struct lv_seen seen = { .matrix = NULL };
 	unsigned nover = 0, n = 0;
-	for (NSUInteger i = records.count; i-- > 0;) {
-		const struct lv_rec *r = ((NSData *)records[i]).bytes;
+	for (unsigned i = records->n; i-- > 0;) {
+		const struct lv_rec *r = lv_rec_at(records, i);
 		const struct lvmtl_draw *d = &r->d;
 		/* where it can write at all */
 		struct lv_box b = { MAX(0, (int)floorf(d->viewport[0])), MAX(0, (int)floorf(d->viewport[1])),
@@ -256,7 +309,8 @@ lv_covered(NSArray *records, int w, int h, uint8_t *skip)
 			b.y1 = MIN(b.y1, d->scissor[1] + d->scissor[3]);
 		}
 		struct lv_box q;
-		const bool rect = r->matrix != NULL && lv_rect_of(r, &q);
+		/* (nothing over it that could cover it, and it covers nothing itself: where it is does not matter) */
+		const bool rect = r->matrix != NULL && (nover > 0 || r->opaque) && lv_rect_of(r, &q, &seen);
 		if (rect) {             /* (its edge pixels too: those it covers in part) */
 			b.x0 = MAX(b.x0, q.x0 - 1);
 			b.y0 = MAX(b.y0, q.y0 - 1);

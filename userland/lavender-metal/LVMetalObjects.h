@@ -46,6 +46,7 @@ NSUInteger lv_bpp(MTLPixelFormat f);
 	IOSurfaceRef _iosurface;
 	NSUInteger _iosurfacePlane, _rowBytes, _slices, _rows;
 	lvmtl_res *_gpu;                /* stage 3: made at first GPU use; CPU writes uploaded when _dirty */
+	lvmtl_res *_Atomic _ready;      /* _gpu while nothing has to be done before a use (lv_tex_gpu); else NULL */
 	BOOL _dirty, _gpuTried;
 	BOOL _gpuWritten;               /* the GPU drew into it (render target, image): getBytes reads the GPU's copy */
 	BOOL _staged;                   /* an IOSurface the GPU cannot take as it is: a GPU copy, kept in step (lv_gpuRes) */
@@ -134,16 +135,32 @@ NSUInteger lv_bpp(MTLPixelFormat f);
 	struct lvmtl_blend_desc _bd;     /* (for a capture) */
 	BOOL _caVertex, _opaque;         /* CoreAnimation's vertex function (matrix: its first buffer, position: attribute 0) */
 	BOOL _unwanted;         /* its draws are left out (CoreAnimation's luma boost) */
+	const uint8_t *_maps[2];         /* the bytes of _map (NULL: none), and how many image slots the functions take */
+	unsigned _nimg;
 	struct lvmtl_attr _at[LVMTL_MAX_ATTR];
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(MTLRenderPipelineDescriptor *)d;
 - (BOOL)lv_drawable;                     /* both shaders there */
 @end
 
+/*
+ * A pass's draws, in order. (Each was an NSData in an array, and everything it uses was put into another array for every
+ * draw: that took twice as long as making the GPU's commands of it.)
+ */
+#define LV_CHUNK 16
+struct lv_rec;
+struct lv_recs {
+	struct lv_rec **chunk;
+	unsigned n, chunks;
+};
+struct lv_rec *lv_rec_next(struct lv_recs *r);  /* room for the next one, all zero (NULL: no memory); r->n is the caller's to raise */
+void lv_recs_free(struct lv_recs *r);
+
 @interface LVRenderEncoder : LVObject <MTLRenderCommandEncoder> {
 @public
-	NSMutableArray *_records;        /* NSData of struct lvmtl_draw, in order */
+	struct lv_recs _recs;
 	NSMutableArray *_keep;           /* what the records point at */
+	__unsafe_unretained id _kept[64];       /* some of what is in _keep, by address (lv_keep) */
 	id _buf[2][31];                  /* bound buffers (vertex, fragment) */
 	NSUInteger _off[2][31];
 	id _tex[2][31], _samp[2][16];
@@ -255,8 +272,13 @@ struct lv_rec {
 	uint32_t stride;
 	bool opaque;                    /* writes every pixel it covers whatever was there */
 };
+static inline struct lv_rec *
+lv_rec_at(const struct lv_recs *r, unsigned i)
+{
+	return &r->chunk[i / LV_CHUNK][i % LV_CHUNK];
+}
 /* skip[i] = 1: draw i of a pass on one w x h colour target is covered by later ones */
-unsigned lv_covered(NSArray *records, int w, int h, uint8_t *skip);
+unsigned lv_covered(const struct lv_recs *records, int w, int h, uint8_t *skip);
 void lv_frame_log(NSArray *passes, NSArray *drawables);
 extern bool lv_frame_timed;              /* its command buffer now: every pass submitted and waited for by itself */
 void lv_frame_took(unsigned pass, double seconds, id<MTLTexture> target);

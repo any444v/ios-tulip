@@ -194,7 +194,7 @@ lv_capture(LVRenderEncoder *e, const struct lvmtl_pass *p, const struct lvmtl_ap
 	static CFAbsoluteTime last;
 	const CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
 	const int at = lv_capture_on();
-	if (at == 0 || (int)e->_records.count < at || count >= 20 || now - last < 3) {
+	if (at == 0 || (int)e->_recs.n < at || count >= 20 || now - last < 3) {
 		return;
 	}
 	@synchronized ([LVRenderEncoder class]) {
@@ -240,9 +240,9 @@ lv_capture(LVRenderEncoder *e, const struct lvmtl_pass *p, const struct lvmtl_ap
 		    (unsigned long)dt.height, p->depth_load, p->stencil_load, p->clear_depth, p->clear_stencil];
 		text(j);
 		unsigned n = 0;
-		for (NSData *rec in e->_records) {
+		while (n < e->_recs.n) {
 			@autoreleasepool {
-				const struct lvmtl_draw *d = rec.bytes;
+				const struct lvmtl_draw *d = &lv_rec_at(&e->_recs, n)->d;
 				LVPipeline *pi = pipes[[NSValue valueWithPointer:d->blend]];
 				LVDepthState *ds = depths[[NSValue valueWithPointer:d->depth]];
 				NSString *vs = cap_stage(&d->vs, bufs, d), *fs = cap_stage(&d->fs, bufs, d);
@@ -471,7 +471,7 @@ lv_frame_log(NSArray *passes, NSArray *drawables)
 				bufs[[NSValue valueWithPointer:((LVBuffer *)o)->_gpu]] = o;
 			}
 		}
-		fprintf(f, "  pass %lu draws:", (unsigned long)e->_records.count);
+		fprintf(f, "  pass %lu draws:", (unsigned long)e->_recs.n);
 		for (unsigned i = 0; i < LVMTL_MAX_COLOR; i++) {
 			MTLRenderPassColorAttachmentDescriptor *a = e.pass.colorAttachments[i];
 			id<MTLTexture> t = a.texture;
@@ -483,8 +483,8 @@ lv_frame_log(NSArray *passes, NSArray *drawables)
 			}
 		}
 		fprintf(f, "\n");
-		for (NSData *r in e->_records) {
-			const struct lvmtl_draw *d = r.bytes;
+		for (unsigned k = 0; k < e->_recs.n; k++) {
+			const struct lvmtl_draw *d = &lv_rec_at(&e->_recs, k)->d;
 			LVPipeline *p = pipes[[NSValue valueWithPointer:d->blend]];
 			if (p != nil && ![seen containsObject:p]) {
 				[seen addObject:p];

@@ -573,6 +573,7 @@ lv_swizzle(const struct lvmtl_api *g, lvmtl_res *r, MTLTextureSwizzleChannels c)
 					    (unsigned long)_parent->_height, (unsigned long)_pixelFormat, (unsigned long)_viewLevel, (unsigned long)_viewSlice);
 				}
 			}
+			atomic_store_explicit(&_ready, _gpu, memory_order_release);
 			return _gpu;
 		}
 	}
@@ -711,6 +712,9 @@ lv_swizzle(const struct lvmtl_api *g, lvmtl_res *r, MTLTextureSwizzleChannels c)
 					    _mem + _rowBytes * _rows * sl, _rowBytes, _rowBytes * _rows);
 				}
 			}
+		}
+		if (!_staged && !_dirty && _yuv[0] == nil) {
+			atomic_store_explicit(&_ready, _gpu, memory_order_release);
 		}
 		return _gpu;
 	}
@@ -1081,7 +1085,10 @@ lv_diag_check(id enc, const struct lvmtl_api *g)
 			memcpy(to + (oy + y) * _rowBytes + ox, (const uint8_t *)bytes + z * bpi + y * bpr, MIN(w, bpr ? bpr : w));
 		}
 	}
-	_dirty = YES;
+	@synchronized (self) {          /* (-lv_gpuRes of another thread is not to call it ready in between) */
+		_dirty = YES;
+		atomic_store_explicit(&_ready, NULL, memory_order_release);
+	}
 }
 
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)bpr
@@ -1441,6 +1448,8 @@ lv_srgb_pair(MTLPixelFormat a, MTLPixelFormat b)
 }
 @end
 
+static unsigned lv_image_slots(const struct lvmc_rec *rec, const uint8_t *map);
+
 @implementation LVPipeline
 - (instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(MTLRenderPipelineDescriptor *)d
 {
@@ -1530,6 +1539,10 @@ lv_srgb_pair(MTLPixelFormat a, MTLPixelFormat b)
 			}
 			_rec[1] = &nothing;
 			_shader[1] = g->shader_empty_fs();
+		}
+		for (int st = 0; st < 2 && _shader[0] != NULL && _shader[1] != NULL; st++) {
+			_maps[st] = _map[st].length >= LVMTL_SLOTMAP_SIZE ? _map[st].bytes : NULL;
+			_nimg = MAX(_nimg, lv_image_slots(_rec[st], _maps[st]));
 		}
 		for (int st = 0; st < 2; st++) {
 			for (unsigned e = 0; _rec[st] != NULL && _air[st] == nil && e < _rec[st]->nemb && e < 32; e++) {
@@ -1767,16 +1780,113 @@ lv_ssbo_slot(lvmtl_res **tab, unsigned *n, __unsafe_unretained id *ids, unsigned
 	return j;
 }
 
+/* a buffer's and a texture's GPU side: read as it is where nothing has to be done first */
+static inline lvmtl_res *
+lv_buf_gpu(__unsafe_unretained id o)
+{
+	static Class ours;
+	if (ours == Nil) {
+		ours = [LVBuffer class];
+	}
+	if (o != nil && object_getClass(o) == ours) {
+		__unsafe_unretained LVBuffer *b = o;
+		if (atomic_load_explicit(&b->_backed, memory_order_acquire) != NULL) {
+			return b->_gpu;
+		}
+	}
+	return [o respondsToSelector:@selector(lv_gpuRes)] ? [o lv_gpuRes] : NULL;
+}
+
+static inline lvmtl_res *
+lv_tex_gpu(__unsafe_unretained id o)
+{
+	static Class ours;
+	if (ours == Nil) {
+		ours = [LVTexture class];
+	}
+	if (o != nil && object_getClass(o) == ours) {
+		__unsafe_unretained LVTexture *t = o, *p = t;
+		while (p != nil && atomic_load_explicit(&p->_ready, memory_order_acquire) != NULL) {
+			p = p->_parent;         /* (what the CPU wrote into the whole goes up before a view is used) */
+		}
+		if (p == nil) {
+			return atomic_load_explicit(&t->_ready, memory_order_relaxed);
+		}
+	}
+	return [o respondsToSelector:@selector(lv_gpuRes)] ? [o lv_gpuRes] : NULL;
+}
+
+/* chunks of records that are free, for the next encoder (malloc gives memory of their size back to the kernel each time) */
+static struct lv_rec *lv_rec_pool[64];
+static unsigned lv_rec_pooled;
+static os_unfair_lock lv_rec_lock = OS_UNFAIR_LOCK_INIT;
+
+struct lv_rec *
+lv_rec_next(struct lv_recs *r)
+{
+	if (r->n == r->chunks * LV_CHUNK) {
+		struct lv_rec *c = NULL;
+		if ((r->chunks & 7) == 0) {
+			struct lv_rec **more = realloc(r->chunk, (r->chunks + 8) * sizeof(*more));
+			if (more == NULL) {
+				return NULL;
+			}
+			r->chunk = more;
+		}
+		os_unfair_lock_lock(&lv_rec_lock);
+		if (lv_rec_pooled > 0) {
+			c = lv_rec_pool[--lv_rec_pooled];
+		}
+		os_unfair_lock_unlock(&lv_rec_lock);
+		if (c == NULL && (c = malloc(LV_CHUNK * sizeof(*c))) == NULL) {
+			return NULL;
+		}
+		r->chunk[r->chunks++] = c;
+	}
+	struct lv_rec *to = lv_rec_at(r, r->n);
+	memset(to, 0, sizeof(*to));
+	return to;
+}
+
+void
+lv_recs_free(struct lv_recs *r)
+{
+	os_unfair_lock_lock(&lv_rec_lock);
+	while (r->chunks > 0 && lv_rec_pooled < sizeof(lv_rec_pool) / sizeof(lv_rec_pool[0])) {
+		lv_rec_pool[lv_rec_pooled++] = r->chunk[--r->chunks];
+	}
+	os_unfair_lock_unlock(&lv_rec_lock);
+	while (r->chunks > 0) {
+		free(r->chunk[--r->chunks]);
+	}
+	free(r->chunk);
+	memset(r, 0, sizeof(*r));
+}
+
 /* ---- the render encoder: state; draws recorded for commit (stage 3), else counted ---- */
 @implementation LVRenderEncoder
 - (instancetype)initWithDevice:(id<MTLDevice>)device
 {
 	if ((self = [super initWithDevice:device])) {
-		_records = [NSMutableArray array];
 		_keep = [NSMutableArray array];
 		_winding = MTLWindingClockwise;
 	}
 	return self;
+}
+- (void)dealloc
+{
+	lv_recs_free(&_recs);
+}
+/* `o` lives as long as the encoder: into _keep, unless it was seen to be there */
+static inline void
+lv_keep(__unsafe_unretained LVRenderEncoder *e, __unsafe_unretained id o)
+{
+	const uintptr_t a = (uintptr_t)(__bridge void *)o;
+	__unsafe_unretained id *const at = &e->_kept[(a >> 4 ^ a >> 10) & 63];
+	if (*at != o) {
+		*at = o;
+		[e->_keep addObject:o];
+	}
 }
 - (void)endEncoding
 {
@@ -1920,7 +2030,7 @@ lv_ssbo_slot(lvmtl_res **tab, unsigned *n, __unsafe_unretained id *ids, unsigned
 	(void)s;
 	[self useResources:r count:n usage:u];
 }
-- (void)lv_use:(id)r { if (r != nil) { [_keep addObject:r]; } }
+- (void)lv_use:(id)r { if (r != nil) { lv_keep(self, r); } }
 - (void)useHeap:(id<MTLHeap>)h { [self lv_use:h]; }
 - (void)useHeap:(id<MTLHeap>)h stages:(MTLRenderStages)s { (void)s; [self lv_use:h]; }
 - (void)useHeaps:(id<MTLHeap> const *)h count:(NSUInteger)n { (void)h; (void)n; }
@@ -1944,7 +2054,7 @@ lv_ssbo_slot(lvmtl_res **tab, unsigned *n, __unsafe_unretained id *ids, unsigned
 - (void)lv_record:(MTLPrimitiveType)t start:(NSUInteger)start count:(NSUInteger)count instances:(NSUInteger)n
             index:(id<MTLBuffer>)ib indexType:(MTLIndexType)it indexOffset:(NSUInteger)io
 {
-	self.draws++;
+	_draws++;
 	if (_pipe != nil && ![_pipe lv_drawable] && !_pipe->_toldNoShaders) {
 		/* what a process really draws with among the pipelines it makes: the functions to add to the cache */
 		_pipe->_toldNoShaders = YES;
@@ -1954,40 +2064,44 @@ lv_ssbo_slot(lvmtl_res **tab, unsigned *n, __unsafe_unretained id *ids, unsigned
 	if (_pipe == nil || ![_pipe lv_drawable] || count == 0 || n == 0 || _pipe->_unwanted) {
 		return;
 	}
+	static Class sampler, buffer;
+	if (sampler == Nil || buffer == Nil) {
+		sampler = [LVSampler class];
+		buffer = [LVBuffer class];
+	}
 	static int ccwflip = -1;
 	if (ccwflip < 0) {
 		ccwflip = lv_bootarg("lv_metal_ccwflip", 0) != 0;
 	}
-	struct lvmtl_draw d;
-	memset(&d, 0, sizeof(d));
-	__unsafe_unretained id ssbo[LVMTL_ALL_SLOTS] = { nil };
-	const uint8_t *maps[2];
-	unsigned nimg = 0;
-	for (int st = 0; st < 2; st++) {
-		maps[st] = _pipe->_map[st].length >= LVMTL_SLOTMAP_SIZE ? _pipe->_map[st].bytes : NULL;
-		nimg = MAX(nimg, lv_image_slots(_pipe->_rec[st], maps[st]));
+	struct lv_rec *const out = lv_rec_next(&_recs);
+	if (out == NULL) {
+		return;
 	}
+	struct lvmtl_draw *const d = &out->d;
+	__unsafe_unretained id ssbo[LVMTL_ALL_SLOTS] = { nil };
+	const unsigned nimg = _pipe->_nimg;
 	for (int st = 0; st < 2; st++) {
 		const struct lvmc_rec *rec = _pipe->_rec[st];
-		struct lvmtl_stage *sg = st ? &d.fs : &d.vs;
+		struct lvmtl_stage *sg = st ? &d->fs : &d->vs;
 		sg->shader = _pipe->_shader[st];
 		sg->nbuf = MIN(rec->nbuf, LVMTL_MAX_BUF);
 		for (unsigned i = 0; i < sg->nbuf; i++) {
 			unsigned m = (uint8_t)rec->buf[i];
-			id b = m < 31 ? _buf[st][m] : nil;
-			lvmtl_res *r = [b respondsToSelector:@selector(lv_gpuRes)] ? [b lv_gpuRes] : NULL;
+			__unsafe_unretained id b = m < 31 ? _buf[st][m] : nil;
+			lvmtl_res *r = lv_buf_gpu(b);
 			if (r == NULL) {
 				if (_pipe->_air[st] != nil && (_pipe->_air[st]->_info.nullcmp & (1u << i))) {
 					sg->ptr[i] = LVMTL_NULL_PTR;
 				}
 				continue;
 			}
-			const int j = lv_ssbo_slot(d.ssbo, &d.nssbo, ssbo, nimg, b, r, _keep);
+			const int j = lv_ssbo_slot(d->ssbo, &d->nssbo, ssbo, nimg, b, r, nil);
 			if (j >= 0) {
+				lv_keep(self, b);
 				sg->ptr[i] = ((uint64_t)j << 32) | (uint32_t)_off[st][m];
 			}
 		}
-		const uint8_t *map = maps[st];
+		const uint8_t *map = _pipe->_maps[st];
 		for (unsigned i = 0; i < rec->ntex && i < 64; i++) {
 			int mi = lv_tex_index(rec, i, _pipe->_fspecs[st]);
 			unsigned m = mi >= 0 ? (unsigned)mi : LV_KERNEL_TEXTURES, slot = rec->tex[i].slot;
@@ -2001,14 +2115,14 @@ lv_ssbo_slot(lvmtl_res **tab, unsigned *n, __unsafe_unretained id *ids, unsigned
 			if (mi <= -4000) {      /* the colour attachment the function reads: lvmtl_draw binds its copy */
 				unsigned n = (unsigned)(-(mi + 4000));
 				if (st == 1 && n < LVMTL_MAX_COLOR && !(slot & 0x80) && slot < LVMTL_MAX_TEX) {
-					d.fbtex[n] = slot + 1;
+					d->fbtex[n] = slot + 1;
 				}
 				continue;
 			}
-			id tx = m < 31 ? _tex[st][m] : nil;
-			lvmtl_res *tr = [tx respondsToSelector:@selector(lv_gpuRes)] ? [tx lv_gpuRes] : NULL;
+			__unsafe_unretained id tx = m < 31 ? _tex[st][m] : nil;
+			lvmtl_res *tr = lv_tex_gpu(tx);
 			if (tx != nil) {
-				[_keep addObject:tx];
+				lv_keep(self, tx);
 				if ([tx isKindOfClass:[LVTexture class]] && ((LVTexture *)tx)->_yuv[0] != nil) {
 					tr = [(LVTexture *)tx lv_yuvOwn];
 					_yuvs = _yuvs ?: [NSMutableArray array];
@@ -2043,9 +2157,13 @@ lv_ssbo_slot(lvmtl_res **tab, unsigned *n, __unsafe_unretained id *ids, unsigned
 			void *cso = NULL;
 			if (m < 0) {
 				cso = _pipe->_emb[st][rec->samp[i].emb & 31];
-			} else if (m < 16 && [_samp[st][m] isKindOfClass:[LVSampler class]]) {
-				cso = ((LVSampler *)_samp[st][m])->_cso;
-				[_keep addObject:_samp[st][m]];
+			} else if (m < 16) {
+				__unsafe_unretained id sm = _samp[st][m];
+				if (sm != nil && (object_getClass(sm) == sampler || [sm isKindOfClass:sampler])) {
+					__unsafe_unretained LVSampler *own = sm;
+					cso = own->_cso;
+					lv_keep(self, sm);
+				}
 			}
 			sg->samp[slot] = cso;
 			sg->nsamp = MAX(sg->nsamp, slot + 1);
@@ -2057,85 +2175,84 @@ lv_ssbo_slot(lvmtl_res **tab, unsigned *n, __unsafe_unretained id *ids, unsigned
 		}
 	}
 	if (_pipe->_velems != NULL) {
-		d.velems = _pipe->_velems;
+		d->velems = _pipe->_velems;
 		for (unsigned k = 0; k < _pipe->_nvb; k++) {
 			unsigned m = _pipe->_vbidx[k];
-			id b = _buf[0][m];
-			lvmtl_res *r = [b respondsToSelector:@selector(lv_gpuRes)] ? [b lv_gpuRes] : NULL;
+			__unsafe_unretained id b = _buf[0][m];
+			lvmtl_res *r = lv_buf_gpu(b);
 			if (r != NULL) {
-				d.vb[k] = r;
-				d.vb_offset[k] = (uint32_t)_off[0][m];
-				[_keep addObject:b];
+				d->vb[k] = r;
+				d->vb_offset[k] = (uint32_t)_off[0][m];
+				lv_keep(self, b);
 			}
 		}
 	}
-	[_keep addObject:_pipe];
-	d.blend = _pipe->_blend;
+	lv_keep(self, _pipe);
+	d->blend = _pipe->_blend;
 	static int nozs = -1;
 	if (nozs < 0) {
 		nozs = lv_bootarg("lv_metal_nozs", 0);          /* (1: no depth and stencil tests, to see what they take away) */
 	}
-	d.depth = _depth != nil && _depth->_cso != NULL && !nozs ? _depth->_cso : lv_default_depth();
+	d->depth = _depth != nil && _depth->_cso != NULL && !nozs ? _depth->_cso : lv_default_depth();
 	if (_depth != nil) {
-		[_keep addObject:_depth];
+		lv_keep(self, _depth);
 	}
-	d.prim = (uint8_t)t;
-	d.cull = (uint8_t)_cull;
-	d.front_ccw = (_winding == MTLWindingCounterClockwise) ^ ccwflip;
-	d.fill_lines = _fill == MTLTriangleFillModeLines;
-	id<MTLTexture> rt = self.pass.colorAttachments[0].texture ?: self.pass.depthAttachment.texture;
+	d->prim = (uint8_t)t;
+	d->cull = (uint8_t)_cull;
+	d->front_ccw = (_winding == MTLWindingCounterClockwise) ^ ccwflip;
+	d->fill_lines = _fill == MTLTriangleFillModeLines;
 	if (_hasViewport) {
-		d.viewport[0] = _viewport.originX; d.viewport[1] = _viewport.originY;
-		d.viewport[2] = _viewport.width; d.viewport[3] = _viewport.height;
-		d.viewport[4] = _viewport.znear; d.viewport[5] = _viewport.zfar;
+		d->viewport[0] = _viewport.originX; d->viewport[1] = _viewport.originY;
+		d->viewport[2] = _viewport.width; d->viewport[3] = _viewport.height;
+		d->viewport[4] = _viewport.znear; d->viewport[5] = _viewport.zfar;
 	} else {
-		d.viewport[2] = rt.width; d.viewport[3] = rt.height; d.viewport[5] = 1.0f;
+		id<MTLTexture> rt = self.pass.colorAttachments[0].texture ?: self.pass.depthAttachment.texture;
+		d->viewport[2] = rt.width; d->viewport[3] = rt.height; d->viewport[5] = 1.0f;
 	}
 	if (_hasScissor) {
-		d.scissor[0] = (int)_scissor.x; d.scissor[1] = (int)_scissor.y;
-		d.scissor[2] = (int)_scissor.width; d.scissor[3] = (int)_scissor.height;
+		d->scissor[0] = (int)_scissor.x; d->scissor[1] = (int)_scissor.y;
+		d->scissor[2] = (int)_scissor.width; d->scissor[3] = (int)_scissor.height;
 	}
-	memcpy(d.blend_color, _blendColor, sizeof(d.blend_color));
-	d.stencil_ref[0] = (uint8_t)_stencilRef[0];
-	d.stencil_ref[1] = (uint8_t)_stencilRef[1];
-	d.bias = _bias;
-	d.bias_slope = _biasSlope;
-	d.bias_clamp = _biasClamp;
-	d.base_vertex = (int)_baseVertex;
-	d.base_instance = (unsigned)_baseInstance;
-	d.start = (unsigned)start;
-	d.count = (unsigned)count;
-	d.instances = (unsigned)n;
+	memcpy(d->blend_color, _blendColor, sizeof(d->blend_color));
+	d->stencil_ref[0] = (uint8_t)_stencilRef[0];
+	d->stencil_ref[1] = (uint8_t)_stencilRef[1];
+	d->bias = _bias;
+	d->bias_slope = _biasSlope;
+	d->bias_clamp = _biasClamp;
+	d->base_vertex = (int)_baseVertex;
+	d->base_instance = (unsigned)_baseInstance;
+	d->start = (unsigned)start;
+	d->count = (unsigned)count;
+	d->instances = (unsigned)n;
 	if (ib != nil) {
-		lvmtl_res *r = [(id)ib respondsToSelector:@selector(lv_gpuRes)] ? [(id)ib lv_gpuRes] : NULL;
+		lvmtl_res *r = lv_buf_gpu(ib);
 		if (r == NULL) {
 			return;
 		}
-		d.index = r;
-		d.index_size = it == MTLIndexTypeUInt32 ? 4 : 2;
-		d.index_offset = (unsigned)io;
-		[_keep addObject:ib];
+		d->index = r;
+		d->index_size = it == MTLIndexTypeUInt32 ? 4 : 2;
+		d->index_offset = (unsigned)io;
+		lv_keep(self, ib);
 	}
-	struct lv_rec rec = { .d = d };
-	if (_pipe->_caVertex && d.count == 6 && d.instances == 1 && t == MTLPrimitiveTypeTriangle && d.base_vertex >= 0) {
+	if (_pipe->_caVertex && d->count == 6 && d->instances == 1 && t == MTLPrimitiveTypeTriangle && d->base_vertex >= 0) {
 		const unsigned m = (uint8_t)_pipe->_rec[0]->buf[0], v = _pipe->_vbidx[0];
-		LVBuffer *mb = m < 31 && [_buf[0][m] isKindOfClass:[LVBuffer class]] ? _buf[0][m] : nil;
-		LVBuffer *vb = [_buf[0][v] isKindOfClass:[LVBuffer class]] ? _buf[0][v] : nil;
-		LVBuffer *xb = [(id)ib isKindOfClass:[LVBuffer class]] ? (LVBuffer *)ib : nil;
-		if (mb->_mem != NULL && _off[0][m] + 64 <= mb.length && vb->_mem != NULL && (ib == nil || (xb->_mem != NULL &&
-		    io + (start + 6) * d.index_size <= xb.length))) {
-			rec.matrix = (const float *)((const uint8_t *)mb->_mem + _off[0][m]);
-			rec.pos = (const uint8_t *)vb->_mem + _off[0][v] + _pipe->_at[0].offset;
-			rec.stride = _pipe->_at[0].stride;
-			rec.idx = ib != nil ? (const uint8_t *)xb->_mem + io + start * d.index_size : NULL;
-			rec.opaque = _pipe->_opaque && _depth == nil && _fill == MTLTriangleFillModeFill && _cull == MTLCullModeNone &&
-			    d.fbtex[0] == 0 && d.fbtex[1] == 0 && d.fbtex[2] == 0 && d.fbtex[3] == 0;
+		__unsafe_unretained LVBuffer *mb = m < 31 && _buf[0][m] != nil && object_getClass(_buf[0][m]) == buffer ? _buf[0][m] : nil;
+		__unsafe_unretained LVBuffer *vb = _buf[0][v] != nil && object_getClass(_buf[0][v]) == buffer ? _buf[0][v] : nil;
+		__unsafe_unretained LVBuffer *xb = ib != nil && object_getClass(ib) == buffer ? (LVBuffer *)ib : nil;
+		if (mb != nil && mb->_mem != NULL && _off[0][m] + 64 <= mb.length && vb != nil && vb->_mem != NULL && (ib == nil || (xb != nil && xb->_mem != NULL &&
+		    io + (start + 6) * d->index_size <= xb.length))) {
+			out->matrix = (const float *)((const uint8_t *)mb->_mem + _off[0][m]);
+			out->pos = (const uint8_t *)vb->_mem + _off[0][v] + _pipe->_at[0].offset;
+			out->stride = _pipe->_at[0].stride;
+			out->idx = ib != nil ? (const uint8_t *)xb->_mem + io + start * d->index_size : NULL;
+			out->opaque = _pipe->_opaque && _depth == nil && _fill == MTLTriangleFillModeFill && _cull == MTLCullModeNone &&
+			    d->fbtex[0] == 0 && d->fbtex[1] == 0 && d->fbtex[2] == 0 && d->fbtex[3] == 0;
 		}
 	}
-	[_records addObject:[NSData dataWithBytes:&rec length:sizeof(rec)]];
-	self.gpuDraws++;
+	_recs.n++;
+	_gpuDraws++;
 	if (lv_capture_on() != 0) {
-		const uint64_t sum = lv_capture_sum(&d, _keep);
+		const uint64_t sum = lv_capture_sum(d, _keep);
 		_sums = _sums ?: [NSMutableArray array];
 		[_sums addObject:[NSData dataWithBytes:&sum length:sizeof(sum)]];
 	}
@@ -2183,6 +2300,7 @@ lv_ssbo_slot(lvmtl_res **tab, unsigned *n, __unsafe_unretained id *ids, unsigned
 			    _pipe->_names, (unsigned long)i]);
 		}
 	}
+	id<MTLTexture> rt = mst > 0 || logged < drawlog ? self.pass.colorAttachments[0].texture ?: self.pass.depthAttachment.texture : nil;
 	if (mst > 0 && rt.width >= 1000) {
 		char line[900];
 		int len = snprintf(line, sizeof(line), "LVMetal: still draw %s -> %lux%lu fmt %lu IOSurface %u | fs:",
@@ -2197,8 +2315,8 @@ lv_ssbo_slot(lvmtl_res **tab, unsigned *n, __unsafe_unretained id *ids, unsigned
 		}
 		fprintf(stderr, "%s\n", line);
 		/* the geometry: primitive, counts, index size, the first vertex buffer's first 6 float4s */
-		len = snprintf(line, sizeof(line), "LVMetal: still draw   prim %u start %u count %u inst %u idx %u vb %u:", d.prim, d.start,
-		    d.count, d.instances, d.index_size, _pipe->_nvb);
+		len = snprintf(line, sizeof(line), "LVMetal: still draw   prim %u start %u count %u inst %u idx %u vb %u:", d->prim, d->start,
+		    d->count, d->instances, d->index_size, _pipe->_nvb);
 		id vb0 = _pipe->_nvb > 0 ? _buf[0][_pipe->_vbidx[0]] : nil;
 		const float *vf = [vb0 respondsToSelector:@selector(contents)] ? (const float *)((const uint8_t *)[vb0 contents] +
 		    _off[0][_pipe->_vbidx[0]]) : NULL;
@@ -2212,12 +2330,12 @@ lv_ssbo_slot(lvmtl_res **tab, unsigned *n, __unsafe_unretained id *ids, unsigned
 		MTLRenderPassColorAttachmentDescriptor *c0 = self.pass.colorAttachments[0];
 		fprintf(stderr, "LVMetal: draw %d %s prim %u start %u count %u inst %u idx %u | vp %.0f,%.0f %.0fx%.0f z %.1f-%.1f | rt %lux%lu "
 		    "fmt %lu load %lu store %lu resolve %p | vs buf %u tex %u samp %u, fs buf %u tex %u samp %u, ssbo %u | cull %u ccw %u "
-		    "depth %p | ptr0 %#llx %#llx\n", logged, _pipe->_names.UTF8String, d.prim, d.start, d.count, d.instances,
-		    d.index_size, d.viewport[0], d.viewport[1], d.viewport[2], d.viewport[3], d.viewport[4], d.viewport[5],
+		    "depth %p | ptr0 %#llx %#llx\n", logged, _pipe->_names.UTF8String, d->prim, d->start, d->count, d->instances,
+		    d->index_size, d->viewport[0], d->viewport[1], d->viewport[2], d->viewport[3], d->viewport[4], d->viewport[5],
 		    (unsigned long)rt.width, (unsigned long)rt.height, (unsigned long)rt.pixelFormat, (unsigned long)c0.loadAction,
-		    (unsigned long)c0.storeAction, (__bridge void *)c0.resolveTexture, d.vs.nbuf, d.vs.ntex, d.vs.nsamp,
-		    d.fs.nbuf, d.fs.ntex, d.fs.nsamp, d.nssbo, d.cull, d.front_ccw, d.depth,
-		    (unsigned long long)d.vs.ptr[0], (unsigned long long)d.vs.ptr[1]);
+		    (unsigned long)c0.storeAction, (__bridge void *)c0.resolveTexture, d->vs.nbuf, d->vs.ntex, d->vs.nsamp,
+		    d->fs.nbuf, d->fs.ntex, d->fs.nsamp, d->nssbo, d->cull, d->front_ccw, d->depth,
+		    (unsigned long long)d->vs.ptr[0], (unsigned long long)d->vs.ptr[1]);
 	}
 }
 
@@ -3285,8 +3403,8 @@ lv_finish_upto(LVCommandBuffer *cb)
 		if (p.load[i] == MTLLoadActionClear) {
 			lv_canvas_drawn(t->_iosurface, 0, 0, 0, 0);
 		}
-		for (NSData *r in e->_records) {
-			const int *sc = ((const struct lvmtl_draw *)r.bytes)->scissor;
+		for (unsigned k = 0; k < e->_recs.n; k++) {
+			const int *sc = lv_rec_at(&e->_recs, k)->d.scissor;
 			lv_canvas_drawn(t->_iosurface, sc[0], sc[1], sc[2], sc[3]);
 		}
 	}
@@ -3301,9 +3419,9 @@ lv_finish_upto(LVCommandBuffer *cb)
 	}
 	const uint64_t area = (uint64_t)p.width * p.height;
 	unsigned bands = kpix > 0 && area >= 3000000 && dr == NULL ? (unsigned)(area / ((unsigned)kpix * 1000u)) : 1;
-	for (NSData *r in e->_records) {
+	for (unsigned k = 0; k < e->_recs.n && bands > 1; k++) {
 		for (unsigned i = 0; i < LVMTL_MAX_COLOR; i++) {
-			bands = ((const struct lvmtl_draw *)r.bytes)->fbtex[i] != 0 ? 1 : bands;    /* (reads the target: in one go) */
+			bands = lv_rec_at(&e->_recs, k)->d.fbtex[i] != 0 ? 1 : bands;       /* (reads the target: in one go) */
 		}
 	}
 	const unsigned rows = bands > 1 ? (p.height / bands + 31) & ~31u : p.height;
@@ -3312,10 +3430,10 @@ lv_finish_upto(LVCommandBuffer *cb)
 		cover = lv_bootarg("lv_metal_cover", 1);        /* (0: every draw is made, also those nothing shows of) */
 	}
 	uint8_t *skip = NULL, few[64];
-	const NSUInteger nrec = e->_records.count;
+	const unsigned nrec = e->_recs.n;
 	if (cover && bands <= 1 && nrec > 1 && dr == NULL && p.color[0] != NULL && p.color[1] == NULL && p.color[2] == NULL && p.color[3] == NULL) {
 		skip = nrec <= sizeof(few) ? few : malloc(nrec);
-		if (skip != NULL && lv_covered(e->_records, (int)p.width, (int)p.height, skip) == 0) {
+		if (skip != NULL && lv_covered(&e->_recs, (int)p.width, (int)p.height, skip) == 0) {
 			if (skip != few) {
 				free(skip);
 			}
@@ -3327,15 +3445,14 @@ lv_finish_upto(LVCommandBuffer *cb)
 			memset(p.load, 1 /* load */, sizeof(p.load));
 		}
 		g->pass_begin(&p);
-		unsigned at = 0;
-		for (NSData *r in e->_records) {
+		for (unsigned at = 0; at < nrec; at++) {
 			if (bands <= 1) {
-				if (skip == NULL || !skip[at++]) {
-					g->draw(r.bytes);
+				if (skip == NULL || !skip[at]) {
+					g->draw(&lv_rec_at(&e->_recs, at)->d);
 				}
 				continue;
 			}
-			struct lvmtl_draw d = *(const struct lvmtl_draw *)r.bytes;
+			struct lvmtl_draw d = lv_rec_at(&e->_recs, at)->d;
 			if (d.scissor[2] == 0) {
 				d.scissor[2] = (int)p.width;
 				d.scissor[3] = (int)p.height;

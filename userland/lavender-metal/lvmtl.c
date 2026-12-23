@@ -35,6 +35,7 @@
 #include "compiler/nir/nir_serialize.h"
 #include "compiler/glsl_types.h"
 #include <xf86drm.h>
+#include "freedreno/a5xx/lv5.h"
 
 #include "lvmtl.h"
 #include "lvlower.c"
@@ -118,8 +119,8 @@ static unsigned cso_n, cso_cap;
 static struct cso_info *
 cso_find(const void *cso)
 {
-   static uint16_t hint[256];           /* (where it was last time: every draw asks twice) */
-   uint16_t *h = &hint[((uintptr_t)cso >> 5 ^ (uintptr_t)cso >> 13) & 255];
+   static uint16_t hint[1024];          /* (where it was last time: every draw asks for both of its shaders) */
+   uint16_t *h = &hint[(uint32_t)((uintptr_t)cso >> 4) * 2654435769u >> 22];
    if (*h < cso_n && cso_infos[*h].cso == cso)
       return &cso_infos[*h];
    for (unsigned i = 0; i < cso_n; i++) {
@@ -263,6 +264,10 @@ lvmtl_abi(void)
    return LVMTL_ABI;
 }
 
+/* draws: 0 Gallium's, 1 lv5.c's (Gallium's where it leaves them), 2 both, compared (boot-arg lv_metal_direct=, or LVMTL_DIRECT) */
+static int direct;
+static void *no_blend, *no_zsa;        /* bound when the bound one is destroyed */
+
 LVMTL_EXPORT int
 lvmtl_init(void)
 {
@@ -283,6 +288,12 @@ lvmtl_init(void)
          velems = pctx->create_vertex_elements_state(pctx, 0, NULL);
          pctx->bind_vertex_elements_state(pctx, velems);
          pctx->set_sample_mask(pctx, ~0u);
+         const struct pipe_blend_state b0 = { 0 };
+         const struct pipe_depth_stencil_alpha_state z0 = { 0 };
+         no_blend = pctx->create_blend_state(pctx, &b0);
+         no_zsa = pctx->create_depth_stencil_alpha_state(pctx, &z0);
+         direct = getenv("LVMTL_DIRECT") ? atoi(getenv("LVMTL_DIRECT")) : lower_num("lv_metal_direct=", 1);
+         lv5_wfi = getenv("LVMTL_WFI") ? atoi(getenv("LVMTL_WFI")) : lower_num("lv_metal_wfi=", 1);
       }
       fprintf(stderr, "lvmtl: fd %d screen %p (%s) context %p\n", query_fd, (void *)screen,
               screen ? screen->get_name(screen) : "-", (void *)pctx);
@@ -842,6 +853,11 @@ lvmtl_shader_destroy(void *shader, int stage)
 {
    LOCK;
    struct cso_info *ci = cso_find(shader);
+   if (stage != 2) {
+      lv5_forget(pctx, shader);
+      if (ci && ci->slow)
+         lv5_forget(pctx, ci->slow);
+   }
    if (ci) {
       if (ci->slow && ci->stage == 2)
          pctx->delete_compute_state(pctx, ci->slow);
@@ -1082,16 +1098,22 @@ lvmtl_state_destroy(void *state, int kind)
       pctx->bind_sampler_states(pctx, PIPE_SHADER_COMPUTE, 0, LVMTL_MAX_TEX, none);
       pctx->delete_sampler_state(pctx, state);
    }
-   else if (kind == 1)
+   else if (kind == 1) {
+      lv5_forget(pctx, state);
+      pctx->bind_blend_state(pctx, no_blend);
       pctx->delete_blend_state(pctx, state);
-   else if (kind == 3) {
+   } else if (kind == 3) {
       struct lv_velems *ve = state;
+      lv5_forget(pctx, ve->cso);
       pctx->bind_vertex_elements_state(pctx, velems);
       pctx->delete_vertex_elements_state(pctx, ve->cso);
       free(ve);
    }
-   else
+   else {
+      lv5_forget(pctx, state);
+      pctx->bind_depth_stencil_alpha_state(pctx, no_zsa);
       pctx->delete_depth_stencil_alpha_state(pctx, state);
+   }
    UNLOCK;
 }
 
@@ -1795,6 +1817,7 @@ rasterizer(const struct lvmtl_draw *d)
       at++;
    if (at == ARRAY_SIZE(rast)) {       /* (an app that changes the bias all the time: the oldest one goes) */
       at = next++ % ARRAY_SIZE(rast);
+      lv5_forget(pctx, rast[at].cso);
       pctx->bind_rasterizer_state(pctx, NULL);
       pctx->delete_rasterizer_state(pctx, rast[at].cso);
       rast[at].cso = NULL;
@@ -1903,6 +1926,28 @@ fb_in_place(unsigned n, const struct lvmtl_draw *d)
    return r;
 }
 
+/*
+ * Out of memory the CPU does not cache (the GPU's: write-combined). A read there takes about 200 ns for its 64 bytes, and
+ * as long again for the next one, unless the loads go up in order and are 8 bytes or wider: memcpy's do not.
+ */
+static inline void
+copy_uncached(void *to, const void *from, size_t n)
+{
+   uint8_t *t = to;
+   const uint8_t *f = from;
+#ifdef __aarch64__
+   for (; n >= 16; n -= 16, t += 16, f += 16)
+      __asm__ volatile("ldr q0, [%1]\n str q0, [%0]" : : "r"(t), "r"(f) : "v0", "memory");
+   if (n & 8) {
+      uint64_t x;
+      __asm__ volatile("ldr %0, [%1]" : "=r"(x) : "r"(f));
+      memcpy(t, &x, 8);
+      n -= 8, t += 8, f += 8;
+   }
+#endif
+   memcpy(t, f, n);
+}
+
 /* the first bytes of each parameter buffer, for the constants behind the pointers; false: one of them is not to be had here */
 static bool
 params_copy(const struct lv_params *k, const struct lvmtl_stage *s, lvmtl_res *const *ssbo, unsigned nssbo, uint8_t *to)
@@ -1916,7 +1961,7 @@ params_copy(const struct lv_params *k, const struct lvmtl_stage *s, lvmtl_res *c
       const lvmtl_res *r = slot < nssbo ? ssbo[slot] : NULL;
       if (!r || !r->cpu || r->gpu_w || r->mem || (uint64_t)off + k->need[p] > r->pr->width0)
          return false;
-      memcpy(to + LV_PARAM_AT(p), r->cpu + off, k->need[p]);
+      copy_uncached(to + LV_PARAM_AT(p), r->cpu + off, k->need[p]);
    }
    return true;
 }
@@ -1954,10 +1999,9 @@ cso_slow(struct cso_info *ci)
 
 /* a draw's stage: its parameters' copy in `to` (its size in *size, 0: the pointers only), or the shader without need of one */
 static void *
-stage_shader(const struct lvmtl_stage *s, lvmtl_res *const *ssbo, unsigned nssbo, uint8_t *to, unsigned *size)
+stage_shader(struct cso_info *ci, const struct lvmtl_stage *s, lvmtl_res *const *ssbo, unsigned nssbo, uint8_t *to, unsigned *size)
 {
    *size = 0;
-   struct cso_info *ci = cso_find(s->shader);
    if (!ci || !ci->k.params)
       return s->shader;
    if (!params_copy(&ci->k, s, ssbo, nssbo, to))
@@ -1965,16 +2009,15 @@ stage_shader(const struct lvmtl_stage *s, lvmtl_res *const *ssbo, unsigned nssbo
    memcpy(to, s->ptr, MIN2(s->nbuf, 16) * 8);
    for (unsigned p = 0; p < 16; p++) {
       if (ci->k.params & (1u << p))
-         *size = LV_PARAM_AT(p) + ci->k.need[p];
+         *size = align(LV_PARAM_AT(p) + ci->k.need[p], 16);
    }
    return s->shader;
 }
 
 /* the buffers a shader writes: what the CPU sees of them may be behind from now on */
 static void
-params_written(const void *cso, const struct lvmtl_stage *s, lvmtl_res *const *ssbo, unsigned nssbo)
+params_written(const struct cso_info *ci, const struct lvmtl_stage *s, lvmtl_res *const *ssbo, unsigned nssbo)
 {
-   const struct cso_info *ci = cso_find(cso);
    if (!ci || !ci->k.writes)
       return;
    for (unsigned p = 0; p < 16 && p < s->nbuf && ci->k.writes != 0xffff; p++) {
@@ -2037,6 +2080,154 @@ bind_stage(enum pipe_shader_type st, const struct lvmtl_stage *s, const uint8_t 
 static const enum mesa_prim prims[] = { MESA_PRIM_POINTS, MESA_PRIM_LINES, MESA_PRIM_LINE_STRIP, MESA_PRIM_TRIANGLES,
                                         MESA_PRIM_TRIANGLE_STRIP };
 
+/* a draw as lvmtl_draw prepared it: the shaders, their constant buffers, the fragment stage with its framebuffer textures */
+struct draw_job {
+   const struct lvmtl_draw *d;
+   const struct lvmtl_stage *fs;
+   void *vs_cso, *fs_cso, *rast;
+   const uint8_t *vsp, *fsp;
+   unsigned vs_size, fs_size, nvb;
+   float scale[3], translate[3];
+};
+
+static void
+draw_gallium(const struct draw_job *j)
+{
+   const struct lvmtl_draw *d = j->d;
+   const struct lv_velems *ve = d->velems;
+
+   pctx->bind_vs_state(pctx, j->vs_cso);
+   pctx->bind_fs_state(pctx, j->fs_cso);
+   pctx->bind_blend_state(pctx, d->blend);
+   pctx->bind_depth_stencil_alpha_state(pctx, d->depth);
+   pctx->bind_rasterizer_state(pctx, j->rast);
+   if (ve) {
+      struct pipe_vertex_buffer vb[LVMTL_MAX_VB];
+      memset(vb, 0, sizeof(vb));
+      for (unsigned i = 0; i < j->nvb; i++) {
+         /* (a slot no element reads still gets a buffer: the driver walks all of them) */
+         lvmtl_res *r = d->vb[i] ? d->vb[i] : d->vb[ffs(ve->vbmask) - 1];
+         pipe_resource_reference(&vb[i].buffer.resource, r->pr);   /* (set_vertex_buffers takes the reference) */
+         vb[i].buffer_offset = d->vb[i] ? d->vb_offset[i] : 0;
+      }
+      pctx->set_vertex_buffers(pctx, j->nvb, vb);
+      pctx->bind_vertex_elements_state(pctx, ve->cso);
+   } else {
+      pctx->bind_vertex_elements_state(pctx, velems);
+   }
+
+   struct pipe_viewport_state vp = { 0 };
+   memcpy(vp.scale, j->scale, sizeof(vp.scale));
+   memcpy(vp.translate, j->translate, sizeof(vp.translate));
+   vp.swizzle_x = PIPE_VIEWPORT_SWIZZLE_POSITIVE_X;
+   vp.swizzle_y = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Y;
+   vp.swizzle_z = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Z;
+   vp.swizzle_w = PIPE_VIEWPORT_SWIZZLE_POSITIVE_W;
+   pctx->set_viewport_states(pctx, 0, 1, &vp);
+   if (d->scissor[2]) {
+      struct pipe_scissor_state sc = { d->scissor[0], d->scissor[1], d->scissor[0] + d->scissor[2],
+                                       d->scissor[1] + d->scissor[3] };
+      pctx->set_scissor_states(pctx, 0, 1, &sc);
+   }
+   struct pipe_blend_color bc;
+   memcpy(bc.color, d->blend_color, sizeof(bc.color));
+   pctx->set_blend_color(pctx, &bc);
+   pctx->set_stencil_ref(pctx, (struct pipe_stencil_ref){ .ref_value = { d->stencil_ref[0], d->stencil_ref[1] } });
+
+   struct pipe_shader_buffer sb[LVMTL_ALL_SLOTS] = { 0 };
+   for (unsigned i = 0; i < d->nssbo; i++) {
+      if (!d->ssbo[i])
+         continue;
+      sb[i].buffer = d->ssbo[i]->pr;
+      sb[i].buffer_size = d->ssbo[i]->pr->width0;
+   }
+   pctx->set_shader_buffers(pctx, PIPE_SHADER_FRAGMENT, 0, d->nssbo, sb, 0);
+   pctx->set_shader_buffers(pctx, PIPE_SHADER_VERTEX, 0, d->nssbo, sb, 0);
+   bind_stage(PIPE_SHADER_VERTEX, &d->vs, j->vsp, j->vs_size);
+   bind_stage(PIPE_SHADER_FRAGMENT, j->fs, j->fsp, j->fs_size);
+   u_upload_unmap(pctx->const_uploader);
+
+   struct pipe_draw_info info = { 0 };
+   struct pipe_draw_start_count_bias dc = { 0 };
+   info.mode = prims[d->prim];
+   info.start_instance = d->base_instance;
+   info.instance_count = d->instances ? d->instances : 1;
+   dc.start = d->start;
+   dc.count = d->count;
+   if (d->index) {
+      info.index_size = d->index_size;
+      info.index.resource = d->index->pr;
+      dc.start = d->start + d->index_offset / d->index_size;
+      dc.index_bias = d->base_vertex;
+      /* Metal's strips always begin anew after the highest index (Maps: each letter of a label, each piece of a road) */
+      info.primitive_restart = d->prim == 2 || d->prim == 4;
+      info.restart_index = d->index_size == 4 ? 0xffffffffu : 0xffffu;
+   }
+   pctx->draw_vbo(pctx, &info, 0, NULL, &dc, 1);
+   if (ve) {               /* (the batch holds the buffers it reads; the context lets them go) */
+      pctx->set_vertex_buffers(pctx, 0, NULL);
+      pctx->bind_vertex_elements_state(pctx, velems);
+   }
+}
+
+static void
+direct_stage(struct lv5_stage *t, void *cso, const struct lvmtl_stage *s, const uint8_t *params, unsigned size)
+{
+   t->cso = cso;
+   t->ubo = size ? (const void *)params : s->ptr;        /* (as bind_stage) */
+   t->ubo_size = size ? size : s->nbuf * 8;
+   t->nview = s->ntex;
+   for (unsigned i = 0; i < s->ntex; i++)
+      t->view[i] = s->tex[i] ? view(s->tex[i]) : NULL;
+   t->nsamp = s->nsamp;
+   for (unsigned i = 0; i < s->nsamp; i++)
+      t->samp[i] = s->samp[i];
+}
+
+/* false: Gallium's */
+static bool
+draw_direct(const struct draw_job *j)
+{
+   STATIC_ASSERT(LV5_TEX == LVMTL_MAX_TEX && LV5_SSBO == LVMTL_ALL_SLOTS && LV5_VB == LVMTL_MAX_VB && LV5_UBO == LV_PARAM_AT(16));
+   const struct lvmtl_draw *d = j->d;
+   const struct lv_velems *ve = d->velems;
+   struct lv5_draw v;
+
+   direct_stage(&v.st[0], j->vs_cso, &d->vs, j->vsp, j->vs_size);
+   direct_stage(&v.st[1], j->fs_cso, j->fs, j->fsp, j->fs_size);
+   v.blend = d->blend;
+   v.zsa = d->depth;
+   v.rast = j->rast;
+   v.velems = ve ? ve->cso : NULL;
+   memcpy(v.scale, j->scale, sizeof(v.scale));
+   memcpy(v.translate, j->translate, sizeof(v.translate));
+   v.scissor[0] = d->scissor[0];
+   v.scissor[1] = d->scissor[1];
+   v.scissor[2] = d->scissor[0] + d->scissor[2];
+   v.scissor[3] = d->scissor[1] + d->scissor[3];
+   memcpy(v.blend_color, d->blend_color, sizeof(v.blend_color));
+   memcpy(v.stencil_ref, d->stencil_ref, sizeof(v.stencil_ref));
+   v.nssbo = d->nssbo;
+   for (unsigned i = 0; i < d->nssbo; i++)
+      v.ssbo[i] = d->ssbo[i] ? d->ssbo[i]->pr : NULL;
+   for (unsigned i = 0; ve && i < LV5_VB; i++) {
+      const bool used = (ve->vbmask >> i) & 1;
+      v.vb[i] = used ? d->vb[i]->pr : NULL;
+      v.vb_offset[i] = used ? d->vb_offset[i] : 0;
+   }
+   v.index = d->index ? d->index->pr : NULL;
+   v.index_size = d->index_size;
+   v.index_offset = d->index_offset;
+   v.mode = prims[d->prim];
+   v.start = d->start;
+   v.count = d->count;
+   v.instances = d->instances ? d->instances : 1;
+   v.base_instance = d->base_instance;
+   v.base_vertex = d->base_vertex;
+   v.restart = d->prim == 2 || d->prim == 4;
+   return lv5_draw(pctx, &v);
+}
+
 LVMTL_EXPORT void
 lvmtl_draw(const struct lvmtl_draw *d)
 {
@@ -2079,93 +2270,40 @@ lvmtl_draw(const struct lvmtl_draw *d)
       }
    }
    if (barrier)
-      pctx->texture_barrier(pctx, PIPE_TEXTURE_BARRIER_FRAMEBUFFER);
-   uint8_t vsp[LV_PARAM_AT(16)], fsp[LV_PARAM_AT(16)];
+      lv5_barrier(pctx);
+   static uint8_t vsp[LV_PARAM_AT(16)], fsp[LV_PARAM_AT(16)];        /* (what lies between two parameters stays the same) */
    unsigned vs_size, fs_size;
-   void *vs_cso = stage_shader(&d->vs, d->ssbo, d->nssbo, vsp, &vs_size);
-   void *fs_cso = stage_shader(&d->fs, d->ssbo, d->nssbo, fsp, &fs_size);
+   struct cso_info *vi = cso_find(d->vs.shader), *fi = cso_find(d->fs.shader);
+   void *vs_cso = stage_shader(vi, &d->vs, d->ssbo, d->nssbo, vsp, &vs_size);
+   void *fs_cso = stage_shader(fi, &d->fs, d->ssbo, d->nssbo, fsp, &fs_size);
    if (!vs_cso || !fs_cso) {
       UNLOCK;
       return;
    }
-   pctx->bind_vs_state(pctx, vs_cso);
-   pctx->bind_fs_state(pctx, fs_cso);
-   pctx->bind_blend_state(pctx, d->blend);
-   pctx->bind_depth_stencil_alpha_state(pctx, d->depth);
-   pctx->bind_rasterizer_state(pctx, rasterizer(d));
-   if (ve) {
-      struct pipe_vertex_buffer vb[LVMTL_MAX_VB];
-      memset(vb, 0, sizeof(vb));
-      for (unsigned i = 0; i < nvb; i++) {
-         /* (a slot no element reads still gets a buffer: the driver walks all of them) */
-         lvmtl_res *r = d->vb[i] ? d->vb[i] : d->vb[ffs(ve->vbmask) - 1];
-         pipe_resource_reference(&vb[i].buffer.resource, r->pr);   /* (set_vertex_buffers takes the reference) */
-         vb[i].buffer_offset = d->vb[i] ? d->vb_offset[i] : 0;
+   struct draw_job j = { .d = d, .fs = &fs, .vs_cso = vs_cso, .fs_cso = fs_cso, .rast = rasterizer(d), .vsp = vsp, .fsp = fsp,
+                         .vs_size = vs_size, .fs_size = fs_size, .nvb = nvb };
+   j.scale[0] = d->viewport[2] * 0.5f;
+   j.translate[0] = d->viewport[0] + j.scale[0];
+   j.scale[1] = -d->viewport[3] * 0.5f;
+   j.translate[1] = d->viewport[1] - j.scale[1];
+   j.scale[2] = d->viewport[5] - d->viewport[4];
+   j.translate[2] = d->viewport[4];
+   if (!direct || d->vs.nimg || fs.nimg) {
+      draw_gallium(&j);
+   } else if (direct == 2) {
+      lv5_check_begin(pctx);
+      draw_gallium(&j);
+      if (lv5_check_middle(pctx)) {
+         const bool drawn = draw_direct(&j);
+         lv5_check_end(pctx, drawn);
+         if (!drawn)
+            draw_gallium(&j);
       }
-      pctx->set_vertex_buffers(pctx, nvb, vb);
-      pctx->bind_vertex_elements_state(pctx, ve->cso);
-   } else {
-      pctx->bind_vertex_elements_state(pctx, velems);
+   } else if (!draw_direct(&j)) {
+      draw_gallium(&j);
    }
-
-   struct pipe_viewport_state vp = { 0 };
-   vp.scale[0] = d->viewport[2] * 0.5f;
-   vp.translate[0] = d->viewport[0] + vp.scale[0];
-   vp.scale[1] = -d->viewport[3] * 0.5f;
-   vp.translate[1] = d->viewport[1] - vp.scale[1];
-   vp.scale[2] = d->viewport[5] - d->viewport[4];
-   vp.translate[2] = d->viewport[4];
-   vp.swizzle_x = PIPE_VIEWPORT_SWIZZLE_POSITIVE_X;
-   vp.swizzle_y = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Y;
-   vp.swizzle_z = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Z;
-   vp.swizzle_w = PIPE_VIEWPORT_SWIZZLE_POSITIVE_W;
-   pctx->set_viewport_states(pctx, 0, 1, &vp);
-   if (d->scissor[2]) {
-      struct pipe_scissor_state sc = { d->scissor[0], d->scissor[1], d->scissor[0] + d->scissor[2],
-                                       d->scissor[1] + d->scissor[3] };
-      pctx->set_scissor_states(pctx, 0, 1, &sc);
-   }
-   struct pipe_blend_color bc;
-   memcpy(bc.color, d->blend_color, sizeof(bc.color));
-   pctx->set_blend_color(pctx, &bc);
-   pctx->set_stencil_ref(pctx, (struct pipe_stencil_ref){ .ref_value = { d->stencil_ref[0], d->stencil_ref[1] } });
-
-   struct pipe_shader_buffer sb[LVMTL_ALL_SLOTS] = { 0 };
-   for (unsigned i = 0; i < d->nssbo; i++) {
-      if (!d->ssbo[i])
-         continue;
-      sb[i].buffer = d->ssbo[i]->pr;
-      sb[i].buffer_size = d->ssbo[i]->pr->width0;
-   }
-   pctx->set_shader_buffers(pctx, PIPE_SHADER_FRAGMENT, 0, d->nssbo, sb, 0);
-   pctx->set_shader_buffers(pctx, PIPE_SHADER_VERTEX, 0, d->nssbo, sb, 0);
-   bind_stage(PIPE_SHADER_VERTEX, &d->vs, vsp, vs_size);
-   bind_stage(PIPE_SHADER_FRAGMENT, &fs, fsp, fs_size);
-   params_written(d->vs.shader, &d->vs, d->ssbo, d->nssbo);
-   params_written(d->fs.shader, &d->fs, d->ssbo, d->nssbo);
-   u_upload_unmap(pctx->const_uploader);
-
-   struct pipe_draw_info info = { 0 };
-   struct pipe_draw_start_count_bias dc = { 0 };
-   info.mode = prims[d->prim];
-   info.start_instance = d->base_instance;
-   info.instance_count = d->instances ? d->instances : 1;
-   dc.start = d->start;
-   dc.count = d->count;
-   if (d->index) {
-      info.index_size = d->index_size;
-      info.index.resource = d->index->pr;
-      dc.start = d->start + d->index_offset / d->index_size;
-      dc.index_bias = d->base_vertex;
-      /* Metal's strips always begin anew after the highest index (Maps: each letter of a label, each piece of a road) */
-      info.primitive_restart = d->prim == 2 || d->prim == 4;
-      info.restart_index = d->index_size == 4 ? 0xffffffffu : 0xffffu;
-   }
-   pctx->draw_vbo(pctx, &info, 0, NULL, &dc, 1);
-   if (ve) {               /* (the batch holds the buffers it reads; the context lets them go) */
-      pctx->set_vertex_buffers(pctx, 0, NULL);
-      pctx->bind_vertex_elements_state(pctx, velems);
-   }
+   params_written(vi, &d->vs, d->ssbo, d->nssbo);
+   params_written(fi, &d->fs, d->ssbo, d->nssbo);
    UNLOCK;
 }
 
@@ -2410,7 +2548,7 @@ dispatch_locked(const struct lvmtl_dispatch *d)
    pctx->set_shader_buffers(pctx, PIPE_SHADER_COMPUTE, 0, d->nssbo, sb, (1u << d->nssbo) - 1);
    struct lvmtl_stage cs = d->cs;
    bind_stage(PIPE_SHADER_COMPUTE, &cs, params, params ? LV_PARAM_AT(16) : 0);
-   params_written(d->cs.shader, &d->cs, d->ssbo, d->nssbo);
+   params_written(cso_find(d->cs.shader), &d->cs, d->ssbo, d->nssbo);
    u_upload_unmap(pctx->const_uploader);
    struct pipe_grid_info g = { 0 };
    g.work_dim = 3;
