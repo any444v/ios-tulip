@@ -289,12 +289,10 @@ lv_call_handlers(NSArray *list, id arg)
 /*
  * Buffers on the program's own memory (newBufferWithBytesNoCopy:). The GPU cannot see that memory, so it has a copy: what the program
  * changed since is copied before a commit's work, in pieces of 16 KB told by their sums, and what the GPU wrote goes back after
- * it. All of those used in the last commits are looked at, whichever command buffer uses them.
+ * it. Only those the command buffer uses are looked at: the memory of others may be gone, a program may free it as soon as the
+ * work that uses it is done, whatever still holds the buffer.
  */
 #define LV_USER_PIECE 16384u
-extern volatile unsigned lv_commits;
-static os_unfair_lock lv_users_lock = OS_UNFAIR_LOCK_INIT;
-static NSHashTable *lv_users;
 static _Atomic unsigned lv_nusers;
 
 static uint64_t
@@ -315,28 +313,6 @@ lv_sum(const uint8_t *p, size_t n)
 	return (h[0] ^ h[1] * 3) + (h[2] ^ h[3] * 5) * 7;
 }
 
-static inline void
-lv_user_used(__unsafe_unretained LVBuffer *b)
-{
-	if (b->_user != NULL) {
-		b->_usedAt = lv_commits;
-	}
-}
-
-static NSArray<LVBuffer *> *
-lv_users_now(void)
-{
-	NSMutableArray *a = [NSMutableArray array];
-	os_unfair_lock_lock(&lv_users_lock);
-	for (LVBuffer *b in lv_users) {
-		if (lv_commits - b->_usedAt < 240) {
-			[a addObject:b];
-		}
-	}
-	os_unfair_lock_unlock(&lv_users_lock);
-	return a;
-}
-
 @implementation LVBuffer
 - (instancetype)initWithDevice:(id<MTLDevice>)device user:(void *)p length:(NSUInteger)length options:(MTLResourceOptions)options
                         freed:(const void *)block
@@ -352,12 +328,7 @@ lv_users_now(void)
 		_sums = calloc((length + LV_USER_PIECE - 1) / LV_USER_PIECE, sizeof(*_sums));
 		if (_sums != NULL && _gpu != NULL && lv_gpu()->buffer_seen != NULL) {
 			_user = p;
-			_usedAt = lv_commits;
 			lv_gpu()->buffer_seen(_gpu);
-			os_unfair_lock_lock(&lv_users_lock);
-			lv_users = lv_users ?: [NSHashTable weakObjectsHashTable];
-			[lv_users addObject:self];
-			os_unfair_lock_unlock(&lv_users_lock);
 			lv_nusers++;
 		}
 	}
@@ -464,7 +435,7 @@ lv_users_now(void)
 	free(_sums);
 }
 
-- (lvmtl_res *)lv_gpuRes { (void)[self lv_back]; lv_user_used(self); return _gpu; }
+- (lvmtl_res *)lv_gpuRes { (void)[self lv_back]; return _gpu; }
 
 /* the surface's bytes into the GPU's copy, when the surface changed since the copy was made or written back */
 - (void)lv_surfaceIn
@@ -2281,7 +2252,6 @@ lv_buf_gpu(__unsafe_unretained id o)
 	if (o != nil && object_getClass(o) == ours) {
 		__unsafe_unretained LVBuffer *b = o;
 		if (atomic_load_explicit(&b->_backed, memory_order_acquire) != NULL) {
-			lv_user_used(b);
 			return b->_gpu;
 		}
 	}
@@ -3082,6 +3052,14 @@ lv_aspect(MTLPixelFormat f, MTLBlitOption o)
 		}
 	}
 }
+/* a buffer it reads or writes: kept in mind if it is on the program's own memory */
+- (void)lv_usesBuffer:(id)b
+{
+	if ([b isKindOfClass:[LVBuffer class]] && ((LVBuffer *)b)->_user != NULL) {
+		_users = _users ?: [NSMutableArray array];
+		[_users addObject:b];
+	}
+}
 /*
  * Texture copies (NRF's still pipeline uses copyFromTexture:sourceSlice:...; it went to forwardInvocation and nothing
  * was copied). They run on the GPU when the command buffer is committed, in order with its passes and kernels.
@@ -3158,6 +3136,8 @@ lv_aspect(MTLPixelFormat f, MTLBlitOption o)
 	    d + n > dst.length) {
 		return;
 	}
+	[self lv_usesBuffer:src];
+	[self lv_usesBuffer:dst];
 	_ops = _ops ?: [NSMutableArray array];
 	[_ops addObject:^(const struct lvmtl_api *g) {
 		lvmtl_res *sr = [src lv_gpuRes], *dr = [dst lv_gpuRes];
@@ -3207,6 +3187,7 @@ lv_aspect(MTLPixelFormat f, MTLBlitOption o)
 		return;
 	}
 	[self lv_uses:dst and:nil];
+	[self lv_usesBuffer:src];
 	_ops = _ops ?: [NSMutableArray array];
 	[_ops addObject:^(const struct lvmtl_api *g) {
 		LVBuffer *b = (LVBuffer *)src;
@@ -3282,6 +3263,7 @@ lv_aspect(MTLPixelFormat f, MTLBlitOption o)
 		return;
 	}
 	[self lv_uses:src and:nil];
+	[self lv_usesBuffer:dst];
 	_back++;
 	_ops = _ops ?: [NSMutableArray array];
 	[_ops addObject:^(const struct lvmtl_api *g) {
@@ -3975,6 +3957,51 @@ lv_between(MTLRenderPassAttachmentDescriptor *a, BOOL first, BOOL last)
 - (void)popDebugGroup { }
 @end
 
+/* the buffers on the program's own memory that the passes use (each once) */
+static void
+lv_user_add(NSMutableArray<LVBuffer *> *to, __unsafe_unretained id o)
+{
+	if ([o isKindOfClass:[LVTexture class]]) {
+		__unsafe_unretained LVTexture *t = o;
+		while (t->_parent != nil) {
+			t = t->_parent;
+		}
+		o = t->_memOwner;
+	}
+	if ([o isKindOfClass:[LVBuffer class]] && ((LVBuffer *)o)->_user != NULL && ![to containsObject:o]) {
+		[to addObject:o];
+	}
+}
+
+static NSArray<LVBuffer *> *
+lv_users_of(NSArray *passes)
+{
+	NSMutableArray<LVBuffer *> *const a = [NSMutableArray array];
+	for (id enc in passes) {
+		if ([enc isKindOfClass:[LVComputeEncoder class]]) {
+			for (id o in ((LVComputeEncoder *)enc)->_keep) {
+				lv_user_add(a, o);
+			}
+		} else if ([enc isKindOfClass:[LVBlitEncoder class]]) {
+			for (id o in ((LVBlitEncoder *)enc)->_users) {
+				lv_user_add(a, o);
+			}
+			for (id o in ((LVBlitEncoder *)enc)->_used) {
+				lv_user_add(a, o);
+			}
+		} else if ([enc isKindOfClass:[LVRenderEncoder class]]) {
+			LVRenderEncoder *const e = enc;
+			for (id o in e->_keep) {
+				lv_user_add(a, o);
+			}
+			for (NSUInteger i = 0; i < 8; i++) {
+				lv_user_add(a, e.pass.colorAttachments[i].texture);
+			}
+		}
+	}
+	return a;
+}
+
 @implementation LVCommandBuffer
 /* on the queue only: the ends of the commits in their order, up to and with cb (nil: all there are) */
 static void
@@ -4574,19 +4601,17 @@ lv_thumb(id enc, unsigned commit)
 	lv_own_written = (__bridge void *)own;
 	lv_still_written = NO;
 	lv_frame_log(_passes, _drawables);
-	if (g != NULL && lv_nusers != 0) {
-		NSArray<LVBuffer *> *users = lv_users_now();
-		if (users.count != 0) {
-			void *const mine = lv_staged_written, *const own_mine = lv_own_written;
-			for (LVBuffer *b in users) {
-				if (b->_behind) {
-					lv_finish_all();        /* (what the GPU wrote there is back first) */
-				}
-				[b lv_userIn];
+	NSArray<LVBuffer *> *const users = g != NULL && lv_nusers != 0 ? lv_users_of(_passes) : nil;
+	if (users.count != 0) {
+		void *const mine = lv_staged_written, *const own_mine = lv_own_written;
+		for (LVBuffer *b in users) {
+			if (b->_behind) {
+				lv_finish_all();        /* (what the GPU wrote there is back first) */
 			}
-			lv_staged_written = mine;
-			lv_own_written = own_mine;
+			[b lv_userIn];
 		}
+		lv_staged_written = mine;
+		lv_own_written = own_mine;
 	}
 	const bool memo = g != NULL && lv_frame_begin(g, _passes);
 again:
@@ -4713,13 +4738,11 @@ again:
 	if (memo) {
 		lv_memo_end();
 	}
-	if (g != NULL && lv_nusers != 0) {
-		for (LVBuffer *b in lv_users_now()) {
-			if (g->buffer_news(b->_gpu) && ![surfaceBuffers containsObject:b]) {
-				surfaceBuffers = surfaceBuffers ?: [NSMutableArray array];
-				[surfaceBuffers addObject:b];
-				b->_behind = true;
-			}
+	for (LVBuffer *b in users) {
+		if (g->buffer_news(b->_gpu) && ![surfaceBuffers containsObject:b]) {
+			surfaceBuffers = surfaceBuffers ?: [NSMutableArray array];
+			[surfaceBuffers addObject:b];
+			b->_behind = true;
 		}
 	}
 	lv_own_written = NULL;

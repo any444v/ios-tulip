@@ -1,0 +1,58 @@
+tulip: a flush whose batches are still pending does not hand out the fence of another one.
+diff --color -ruN a/src/gallium/drivers/freedreno/freedreno_batch_cache.c b/src/gallium/drivers/freedreno/freedreno_batch_cache.c
+--- a/src/gallium/drivers/freedreno/freedreno_batch_cache.c	2026-12-24 01:43:29.678921219 +0500
++++ b/src/gallium/drivers/freedreno/freedreno_batch_cache.c	2026-12-24 01:43:29.696343942 +0500
+@@ -173,6 +173,24 @@
+    return last_batch;
+ }
+ 
++/* tulip (freedreno-lvlastfence.patch): is there a batch of this context with something in it that was not submitted? */
++bool
++fd_bc_pending(struct fd_context *ctx)
++{
++   struct fd_batch_cache *cache = &ctx->screen->batch_cache;
++   struct fd_batch *batch;
++   bool pending = false;
++
++   fd_screen_lock(ctx->screen);
++   foreach_batch (batch, cache, cache->batch_mask) {
++      if (batch->ctx == ctx && batch->needs_flush && !batch->flushed)
++         pending = true;
++   }
++   fd_screen_unlock(ctx->screen);
++
++   return pending;
++}
++
+ /* Make the current batch depend on all other batches.  So all other
+  * batches will be flushed before the current batch.
+  */
+diff --color -ruN a/src/gallium/drivers/freedreno/freedreno_batch_cache.h b/src/gallium/drivers/freedreno/freedreno_batch_cache.h
+--- a/src/gallium/drivers/freedreno/freedreno_batch_cache.h	2026-12-24 01:43:29.680442357 +0500
++++ b/src/gallium/drivers/freedreno/freedreno_batch_cache.h	2026-12-24 01:43:29.696224945 +0500
+@@ -51,6 +51,7 @@
+ void fd_bc_fini(struct fd_batch_cache *cache);
+ 
+ struct fd_batch *fd_bc_last_batch(struct fd_context *ctx) assert_dt;
++bool fd_bc_pending(struct fd_context *ctx) assert_dt;
+ void fd_bc_add_flush_deps(struct fd_context *ctx, struct fd_batch *last_batch) assert_dt;
+ void fd_bc_flush_writer(struct fd_context *ctx, struct fd_resource *rsc) assert_dt;
+ void fd_bc_flush_readers(struct fd_context *ctx, struct fd_resource *rsc) assert_dt;
+diff --color -ruN a/src/gallium/drivers/freedreno/freedreno_context.c b/src/gallium/drivers/freedreno/freedreno_context.c
+--- a/src/gallium/drivers/freedreno/freedreno_context.c	2026-12-24 01:43:29.677619837 +0500
++++ b/src/gallium/drivers/freedreno/freedreno_context.c	2026-12-24 01:43:29.696499119 +0500
+@@ -45,6 +45,14 @@
+       return;
+    }
+ 
++   /* tulip (freedreno-lvlastfence.patch): before gen 6 every batch has a fence of its own, and a batch that goes out alone
++    * (something it reads is written) leaves it as the context's last one. The others are still here then: that fence says
++    * nothing about them. A second thread's work was said to be done before it was submitted, and came milliseconds later
++    * over what the processor had written meanwhile (empty ImageBitmaps in WebGL).
++    */
++   if (ctx->last_fence && fd_bc_pending(ctx))
++      fd_pipe_fence_ref(&ctx->last_fence, NULL);
++
+    /* With TC_FLUSH_ASYNC, the fence will have been pre-created from
+     * the front-end thread.  But not yet associated with a batch,
+     * because we cannot safely access ctx->batch outside of the driver

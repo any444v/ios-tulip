@@ -4,8 +4,12 @@
  */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <IOSurface/IOSurfaceRef.h>
 #import <objc/runtime.h>
 #include <math.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <stdatomic.h>
 
 static id<MTLDevice> dev;
 static id<MTLCommandQueue> q;
@@ -872,10 +876,149 @@ shadow(void)
 	}
 }
 
+static void
+lv_flush(const uint8_t *p, size_t n)
+{
+	for (size_t i = 0; i < n; i += 64) {
+		__asm__ volatile("dc civac, %0" : : "r"(p + i));
+	}
+	__asm__ volatile("dsb sy");
+}
+
 static NSString *const evenly = @"#include <metal_stdlib>\n"
 "using namespace metal;\n"
 "vertex float4 full(uint i [[vertex_id]]) { return float4(float2(i & 1, i >> 1) * 4 - 1, 0, 1); }\n"
 "fragment float4 row(float4 p [[position]], constant float *v [[buffer(0)]]) { float a = v[uint(p.x)]; return float4(a, 1 - a, a * 0.5f, a); }\n";
+
+/* surfaces made one after the other lie side by side in memory: what the GPU clears or draws in one leaves the others alone */
+static void
+neighbours(void)
+{
+	if (only != NULL && strncmp(only, "neighbours", 10) != 0) {
+		return;
+	}
+	enum { n = 24 };
+	static const unsigned sizes[][2] = { { 32, 32 }, { 2, 2 }, { 16, 16 }, { 100, 7 }, { 17, 5 }, { 1, 1 }, { 64, 3 }, { 300, 33 } };
+	NSError *err = nil;
+	id<MTLLibrary> l = [(id)dev newLibraryWithSource:evenly options:nil error:&err];
+	MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+	pd.vertexFunction = [l newFunctionWithName:@"full"];
+	pd.fragmentFunction = [l newFunctionWithName:@"row"];
+	pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+	id<MTLRenderPipelineState> fill = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+	id<MTLBuffer> zeros = [dev newBufferWithLength:8192 options:0];
+	for (unsigned how = 0; how < 2; how++) {
+		IOSurfaceRef sf[n];
+		id<MTLTexture> t[n];
+		for (unsigned k = 0; k < n; k++) {
+			sf[k] = IOSurfaceCreate((__bridge CFDictionaryRef)@{ @"IOSurfaceWidth": @(sizes[k % 8][0]), @"IOSurfaceHeight": @(sizes[k % 8][1]),
+			    @"IOSurfaceBytesPerElement": @4, @"IOSurfacePixelFormat": @((unsigned)'BGRA') });
+			MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:sizes[k % 8][0]
+			    height:sizes[k % 8][1] mipmapped:NO];
+			d.usage = 5;
+			t[k] = [dev newTextureWithDescriptor:d iosurface:sf[k] plane:0];
+		}
+		unsigned wrong = 0;
+		NSString *say = @"";
+		for (unsigned k = 0; k < n; k++) {
+			for (unsigned i = 0; i < n; i++) {
+				IOSurfaceLock(sf[i], 0, NULL);
+				memset(IOSurfaceGetBaseAddress(sf[i]), 0x55, IOSurfaceGetAllocSize(sf[i]));
+				IOSurfaceUnlock(sf[i], 0, NULL);
+			}
+			id<MTLCommandBuffer> cb = [q commandBuffer];
+			MTLRenderPassDescriptor *p = pass(t[k], (MTLClearColor){ 0, 0, 0, 0 });
+			p.colorAttachments[0].loadAction = how ? MTLLoadActionLoad : MTLLoadActionClear;
+			id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:p];
+			if (how) {
+				[e setRenderPipelineState:fill];
+				[e setFragmentBuffer:zeros offset:0 atIndex:0];
+				[e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+			}
+			[e endEncoding];
+			[cb commit];
+			[cb waitUntilCompleted];
+			for (unsigned i = 0; i < n; i++) {
+				if (i == k) {
+					continue;
+				}
+				IOSurfaceLock(sf[i], kIOSurfaceLockReadOnly, NULL);
+				/* (what the cache has of it is what was written above: the memory is looked at) */
+				lv_flush(IOSurfaceGetBaseAddress(sf[i]), IOSurfaceGetAllocSize(sf[i]));
+				const uint8_t *b = IOSurfaceGetBaseAddress(sf[i]);
+				unsigned lost = 0;
+				for (size_t q0 = 0; q0 < IOSurfaceGetAllocSize(sf[i]); q0++) {
+					lost += b[q0] != 0x55;
+				}
+				IOSurfaceUnlock(sf[i], kIOSurfaceLockReadOnly, NULL);
+				if (lost != 0 && wrong++ == 0) {
+					say = [NSString stringWithFormat:@"the %u-th, %ux%u, takes %u bytes of the %u-th, %ux%u", k, sizes[k % 8][0], sizes[k % 8][1], lost,
+					    i, sizes[i % 8][0], sizes[i % 8][1]];
+				}
+			}
+		}
+		for (unsigned k = 0; k < n; k++) {
+			t[k] = nil;
+			CFRelease(sf[k]);
+		}
+		result(how ? "neighbours: a draw stays inside" : "neighbours: a clear stays inside", wrong, n * (n - 1), say);
+	}
+}
+
+/*
+ * A buffer on the program's own memory, which the program takes back as soon as the work is done, with the buffer still there; and
+ * another thread that gives the GPU work meanwhile. (The commits of the other looked at that memory, too: WebKit's GPU process died.)
+ */
+static void
+borrowed(void)
+{
+	if (only != NULL && strncmp(only, "borrowed", 8) != 0) {
+		return;
+	}
+	enum { size = 65536, times = 600 };
+	__block atomic_bool stop = false;
+	dispatch_group_t other = dispatch_group_create();
+	dispatch_group_async(other, dispatch_get_global_queue(0, 0), ^{
+		id<MTLCommandQueue> q2 = [dev newCommandQueue];
+		id<MTLTexture> t = tex(MTLPixelFormatBGRA8Unorm, 32, 32, 5);
+		while (!atomic_load(&stop)) {
+			@autoreleasepool {
+				id<MTLCommandBuffer> cb = [q2 commandBuffer];
+				[[cb renderCommandEncoderWithDescriptor:pass(t, (MTLClearColor){ 0, 1, 0, 1 })] endEncoding];
+				[cb commit];
+				[cb waitUntilCompleted];
+			}
+		}
+	});
+	id<MTLBuffer> to = [dev newBufferWithLength:size options:0];
+	unsigned wrong = 0;
+	for (unsigned n = 0; n < times; n++) {
+		@autoreleasepool {
+			uint8_t *const p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+			id<MTLBuffer> b = [dev newBufferWithBytesNoCopy:p length:size options:0 deallocator:nil];
+			memset(p, (int)(n & 0xff), size);
+			id<MTLCommandBuffer> cb = [q commandBuffer];
+			id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+			[e copyFromBuffer:b sourceOffset:0 toBuffer:to destinationOffset:0 size:size];
+			[e endEncoding];
+			[cb commit];
+			[cb waitUntilCompleted];
+			munmap(p, size);
+			usleep(200);
+			const uint8_t *const got = to.contents;
+			for (unsigned i = 0; i < size; i += 4096) {
+				if (got[i] != (n & 0xff)) {
+					wrong++;
+					break;
+				}
+			}
+			b = nil;
+		}
+	}
+	atomic_store(&stop, true);
+	dispatch_group_wait(other, DISPATCH_TIME_FOREVER);
+	result("borrowed: memory taken back after the work", wrong, times, @"");
+}
 
 /* a colour cleared to and the same colour drawn are the same bits */
 static void
@@ -928,6 +1071,109 @@ rounding(void)
 			}
 		}
 		result([NSString stringWithFormat:@"rounding: %s", f[i].name].UTF8String, wrong, n, say);
+	}
+}
+
+/*
+ * A surface the GPU clears, then written by the processor inside a lock: the processor's pixels stay (xnu 2039). Alone after some
+ * work of the GPU's; and with another thread that keeps the GPU busy with small work of its own, as the two halves of WebKit do.
+ */
+static void
+locks(void)
+{
+	if (only != NULL && strncmp(only, "locks", 5) != 0) {
+		return;
+	}
+	id<MTLTexture> large = tex(MTLPixelFormatRGBA8Unorm, 2048, 2048, 5);
+	NSError *err = nil;
+	id<MTLLibrary> l = [(id)dev newLibraryWithSource:evenly options:nil error:&err];
+	MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+	pd.vertexFunction = [l newFunctionWithName:@"full"];
+	pd.fragmentFunction = [l newFunctionWithName:@"row"];
+	pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+	id<MTLRenderPipelineState> fill = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+	id<MTLBuffer> zeros = [dev newBufferWithLength:8192 options:0];
+	static const unsigned sizes[] = { 2, 32, 300, 1200, 2, 32 };
+	for (unsigned k = 0; k < 6; k++) {
+		const unsigned w = sizes[k], times = k < 4 ? 24 : 400;
+		__block atomic_bool stop = false;
+		dispatch_group_t other = dispatch_group_create();
+		if (k >= 4) {
+			dispatch_group_async(other, dispatch_get_global_queue(0, 0), ^{
+				id<MTLCommandQueue> q2 = [dev newCommandQueue];
+				id<MTLTexture> t = tex(MTLPixelFormatBGRA8Unorm, 32, 32, 5), u = tex(MTLPixelFormatBGRA8Unorm, 32, 32, 5);
+				for (unsigned n = 0; !atomic_load(&stop); n++) {
+					@autoreleasepool {
+						id<MTLCommandBuffer> cb = [q2 commandBuffer];
+						/* (written after it was read: the driver sends some of its work on its own, before the rest) */
+						for (unsigned i = 0; i < 4; i++) {
+							id<MTLTexture> from = i & 1 ? u : t, to = i & 1 ? t : u;
+							[[cb renderCommandEncoderWithDescriptor:pass(from, (MTLClearColor){ n % 7 * 0.1, 0, 0, 1 })] endEncoding];
+							id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+							[b copyFromTexture:from sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(32, 32, 1)
+							    toTexture:to destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+							[b endEncoding];
+						}
+						[cb commit];
+						[cb waitUntilCompleted];
+						usleep(n % 5 * 100);
+					}
+				}
+			});
+		}
+		unsigned wrong = 0;
+		double waited = 0;
+		NSString *say = @"";
+		for (unsigned n = 0; n < times; n++) {
+			@autoreleasepool {
+				IOSurfaceRef sf = IOSurfaceCreate((__bridge CFDictionaryRef)@{ @"IOSurfaceWidth": @(w), @"IOSurfaceHeight": @(w),
+				    @"IOSurfaceBytesPerElement": @4, @"IOSurfacePixelFormat": @((unsigned)'BGRA') });
+				MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:w mipmapped:NO];
+				d.usage = 5;
+				id<MTLTexture> t = [dev newTextureWithDescriptor:d iosurface:sf plane:0];
+				id<MTLCommandBuffer> cb = [q commandBuffer];
+				for (unsigned i = 0; i < 4 && k < 4; i++) {
+					[[cb renderCommandEncoderWithDescriptor:pass(large, (MTLClearColor){ i * 0.25, 0, 0, 1 })] endEncoding];
+				}
+				MTLRenderPassDescriptor *p = pass(t, (MTLClearColor){ 0, 0, 0, 0 });
+				p.colorAttachments[0].loadAction = n & 1 ? MTLLoadActionClear : MTLLoadActionLoad;
+				id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:p];
+				if ((n & 1) == 0) {             /* (cleared with a draw, as CoreGraphics does it: through the colour cache) */
+					[e setRenderPipelineState:fill];
+					[e setFragmentBuffer:zeros offset:0 atIndex:0];
+					[e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+				}
+				[e endEncoding];
+				[cb commit];
+				[cb waitUntilScheduled];
+				const double t0 = CFAbsoluteTimeGetCurrent();
+				IOSurfaceLock(sf, 0, NULL);
+				waited += (CFAbsoluteTimeGetCurrent() - t0) * 1e3;
+				uint8_t *const at = IOSurfaceGetBaseAddress(sf);
+				const size_t row = IOSurfaceGetBytesPerRow(sf);
+				for (unsigned y = 0; y < w; y++) {
+					memset(at + y * row, 0x55, w * 4);
+				}
+				IOSurfaceUnlock(sf, 0, NULL);
+				if (k >= 4) {
+					usleep(n % 4 * 300);
+				}
+				[cb waitUntilCompleted];
+				const uint32_t *const px = bytes(t, 4).bytes;
+				unsigned lost = 0;
+				for (unsigned i = 0; i < w * w; i++) {
+					lost += px[i] != 0x55555555;
+				}
+				if (lost && wrong++ == 0) {
+					say = [NSString stringWithFormat:@"%u: %u pixels are the GPU's", n, lost];
+				}
+				CFRelease(sf);
+			}
+		}
+		atomic_store(&stop, true);
+		dispatch_group_wait(other, DISPATCH_TIME_FOREVER);
+		result([NSString stringWithFormat:@"locks: %ux%u%s, %.2f ms each", w, w, k < 4 ? "" : " beside others", waited / times].UTF8String, wrong,
+		    times, say);
 	}
 }
 
@@ -1748,6 +1994,9 @@ main(int argc, char **argv)
 		views();
 		shadow();
 		rounding();
+		locks();
+		neighbours();
+		borrowed();
 		stencil_out();
 		printf("%d bad\n", bad);
 	}

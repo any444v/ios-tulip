@@ -36,7 +36,6 @@ NSUInteger lv_bpp(MTLPixelFormat f);
 	id _userFree;
 	_Atomic bool _behind;           /* what the GPU wrote is still to come back */
 	uint64_t *_sums;                /* of each 16 KB of the program's memory when they were last the same */
-	_Atomic unsigned _usedAt;       /* the commit it was last recorded before */
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)device user:(void *)p length:(NSUInteger)length options:(MTLResourceOptions)options
                         freed:(const void *)block;
@@ -256,6 +255,7 @@ void lv_recs_free(struct lv_recs *r);
 @public
 	NSMutableArray *_ops;           /* texture copies, run by commit in order with the other encoders' work */
 	NSMutableArray *_used;          /* the textures they read and write */
+	NSMutableArray *_users;         /* the buffers among them on the program's own memory */
 	unsigned _back;                 /* how many of them go to memory the CPU reads */
 }
 @end
