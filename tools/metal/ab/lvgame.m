@@ -965,6 +965,207 @@ neighbours(void)
 	}
 }
 
+static NSString *const placed = @"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"vertex float4 full(uint i [[vertex_id]]) { return float4(float2(i & 1, i >> 1) * 4 - 1, 0, 1); }\n"
+"fragment float4 place(float4 p [[position]]) { uint2 a = uint2(p.xy); return float4(a.x & 255, a.y & 255, (a.x >> 8) * 16 + (a.y >> 8), 255) / 255; }\n"
+"fragment float4 same(float4 p [[position]], texture2d<float> t [[texture(0)]]) { return t.read(uint2(p.xy)); }\n";
+
+/* a layer's drawable: a surface with CoreAnimation's name for it, which the kernel may put into the display's memory, when it is made or
+ * when it gets the name. The processor and the GPU see the same pixels there, both ways, and it can be made and let go again and again */
+static void
+drawables(void)
+{
+	if (only != NULL && strncmp(only, "drawables", 9) != 0) {
+		return;
+	}
+	static const unsigned sizes[][2] = { { 828, 1792 }, { 1792, 828 }, { 500, 900 }, { 1280, 720 } };
+	NSError *err = nil;
+	id<MTLLibrary> l = [(id)dev newLibraryWithSource:placed options:nil error:&err];
+	id<MTLRenderPipelineState> way[2];
+	for (unsigned i = 0; i < 2; i++) {
+		MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+		pd.vertexFunction = [l newFunctionWithName:@"full"];
+		pd.fragmentFunction = [l newFunctionWithName:i ? @"same" : @"place"];
+		pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+		way[i] = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+	}
+	for (unsigned named = 0; named < 3; named++) {          /* never, from the start, a moment later */
+		unsigned wrong = 0, all = 0, pool = 0;
+		NSString *say = @"";
+		for (unsigned k = 0; k < 24; k++) {
+			const unsigned w = sizes[k % 4][0], h = sizes[k % 4][1];
+			NSMutableDictionary *how = [@{ @"IOSurfaceWidth": @(w), @"IOSurfaceHeight": @(h), @"IOSurfaceBytesPerElement": @4,
+			    @"IOSurfacePixelFormat": @((unsigned)'BGRA') } mutableCopy];
+			if (named == 1) {
+				how[@"IOSurfaceName"] = @"CAMetalLayer Display Drawable";
+			}
+			IOSurfaceRef sf[2] = { IOSurfaceCreate((__bridge CFDictionaryRef)how), NULL };
+			if (named == 2) {
+				IOSurfaceSetValue(sf[0], CFSTR("IOSurfaceName"), CFSTR("CAMetalLayer Display Drawable"));
+			}
+			CFTypeRef in = IOSurfaceCopyValue(sf[0], CFSTR("lv-pool"));
+			if (in != NULL) {
+				pool++;
+				CFRelease(in);
+			}
+			[how removeObjectForKey:@"IOSurfaceName"];
+			sf[1] = IOSurfaceCreate((__bridge CFDictionaryRef)how);
+			MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h
+			    mipmapped:NO];
+			d.usage = 5;
+			id<MTLTexture> t[2] = { [dev newTextureWithDescriptor:d iosurface:sf[0] plane:0], [dev newTextureWithDescriptor:d iosurface:sf[1] plane:0] };
+			/* k even: the GPU draws into the drawable; odd: the processor writes there, and the GPU copies it to the other */
+			const bool cpu = (k / 4) & 1;
+			const size_t row = IOSurfaceGetBytesPerRow(sf[0]);
+			if (cpu) {
+				IOSurfaceLock(sf[0], 0, NULL);
+				uint8_t *b = IOSurfaceGetBaseAddress(sf[0]);
+				for (unsigned y = 0; y < h; y++) {
+					uint32_t *o = (uint32_t *)(b + y * row);
+					for (unsigned x = 0; x < w; x++) {
+						o[x] = 0xff000000u | (x & 255) << 16 | (y & 255) << 8 | ((x >> 8) * 16 + (y >> 8));
+					}
+				}
+				IOSurfaceUnlock(sf[0], 0, NULL);
+			}
+			id<MTLCommandBuffer> cb = [q commandBuffer];
+			id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(t[cpu], (MTLClearColor){ 0, 0, 0, 0 })];
+			[e setRenderPipelineState:way[cpu]];
+			[e setFragmentTexture:t[0] atIndex:0];
+			[e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+			[e endEncoding];
+			[cb commit];
+			[cb waitUntilCompleted];
+			IOSurfaceLock(sf[cpu], kIOSurfaceLockReadOnly, NULL);
+			const uint8_t *b = IOSurfaceGetBaseAddress(sf[cpu]);
+			const size_t back = IOSurfaceGetBytesPerRow(sf[cpu]);
+			unsigned bad = 0;
+			for (unsigned y = 0; y < h; y += 3) {
+				uint32_t line[2560];
+				memcpy(line, b + y * back, w * 4);
+				for (unsigned x = 0; x < w; x++) {
+					const uint32_t want = 0xff000000u | (x & 255) << 16 | (y & 255) << 8 | ((x >> 8) * 16 + (y >> 8));
+					if (line[x] != want && bad++ == 0 && wrong == 0) {
+						say = [NSString stringWithFormat:@"%ux%u, %s, at %u,%u: %08x for %08x", w, h, cpu ? "written by the processor" :
+						    "drawn by the GPU", x, y, line[x], want];
+					}
+				}
+			}
+			IOSurfaceUnlock(sf[cpu], kIOSurfaceLockReadOnly, NULL);
+			wrong += bad != 0;
+			all++;
+			t[0] = t[1] = nil;
+			CFRelease(sf[0]);
+			CFRelease(sf[1]);
+		}
+		result([NSString stringWithFormat:@"drawables: %s (%u of %u in the display's memory)", named == 0 ? "without a name" : named == 1 ?
+		    "with the name from the start" : "named a moment later", pool, all].UTF8String, wrong, all, say);
+	}
+}
+
+static NSString *const numbered = @"#include <metal_stdlib>\nusing namespace metal;\n"
+"constant uint OUT [[function_constant(0)]];\nconstant uint IN [[function_constant(1)]];\nconstant bool TWO [[function_constant(2)]];\n"
+"constant bool two = is_function_constant_defined(TWO);\n"
+"vertex float4 full(uint i [[vertex_id]]) { return float4(float2(i & 1, i >> 1) * 4 - 1, 0, 1); }\n"
+"struct O { float4 c [[color(OUT)]]; };\n"
+"struct T { float4 c [[color(OUT)]]; float4 d [[color(3), function_constant(two)]]; };\n"
+"fragment O into(constant float4 &c [[buffer(0)]]) { return { c }; }\n"
+"fragment O copied(float4 s [[color(IN)]]) { return { s }; }\n"
+"fragment T both(constant float4 &c [[buffer(0)]]) { T t; t.c = c; if (two) t.d = 1 - c; return t; }\n";
+
+/* four attachments of two formats, and functions whose attachment is a function constant: the one is written, the others stay as
+ * they were (PencilKit draws ink so) */
+static void
+unwritten(void)
+{
+	if (only != NULL && strncmp(only, "unwritten", 9) != 0) {
+		return;
+	}
+	static const MTLPixelFormat fmt[4] = { MTLPixelFormatBGRA8Unorm, MTLPixelFormatR8Unorm, MTLPixelFormatR8Unorm, MTLPixelFormatRGBA8Unorm };
+	static const unsigned sizes[][2] = { { 64, 48 }, { 828, 1792 } };
+	/* the pass's draws: the function, OUT, IN, TWO defined */
+	static const struct { const char *f; unsigned out, in, two; } draws[][3] = {
+		{ { "into", 0 } }, { { "into", 1 } }, { { "into", 2 } }, { { "into", 3 } },
+		{ { "into", 2 }, { "copied", 1, 2 } }, { { "into", 1 }, { "copied", 3, 1 }, { "into", 2 } }, { { "copied", 0, 3 }, { "into", 1 } },
+		{ { "both", 0, 0, 0 } }, { { "both", 1, 0, 1 } }, { { "both", 2, 0, 0 }, { "both", 0, 0, 1 } },
+	};
+	static const float c[4] = { 0.8f, 0.6f, 0.4f, 1.0f };
+	NSError *err = nil;
+	id<MTLLibrary> l = [(id)dev newLibraryWithSource:numbered options:nil error:&err];
+	unsigned wrong = 0, of = 0;
+	NSString *say = err.localizedDescription ?: @"";
+	for (unsigned s = 0; s < 2; s++) {
+		id<MTLTexture> t[4];
+		MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor new];
+		for (unsigned i = 0; i < 4; i++) {
+			t[i] = tex(fmt[i], sizes[s][0], sizes[s][1], 5);
+			p.colorAttachments[i].texture = t[i];
+			p.colorAttachments[i].loadAction = MTLLoadActionClear;
+			p.colorAttachments[i].storeAction = MTLStoreActionStore;
+			p.colorAttachments[i].clearColor = (MTLClearColor){ (i + 1) / 5.0, 0.2, 0.2, 0.2 };
+		}
+		for (unsigned k = 0; k < sizeof(draws) / sizeof(draws[0]); k++) {
+			float want[4][4];
+			for (unsigned i = 0; i < 4; i++) {
+				want[i][0] = (i + 1) / 5.0f;
+				want[i][1] = want[i][2] = want[i][3] = 0.2f;
+			}
+			id<MTLCommandBuffer> cb = [q commandBuffer];
+			id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:p];
+			[e setFragmentBytes:c length:16 atIndex:0];
+			for (unsigned n = 0; n < 3 && draws[k][n].f != NULL; n++) {
+				const unsigned out = draws[k][n].out, in = draws[k][n].in;
+				const bool yes = true;
+				MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
+				[v setConstantValue:&out type:(MTLDataType)33 /* uint */ atIndex:0];
+				[v setConstantValue:&in type:(MTLDataType)33 atIndex:1];
+				if (draws[k][n].two) {
+					[v setConstantValue:&yes type:(MTLDataType)53 /* bool */ atIndex:2];
+				}
+				MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+				d.vertexFunction = [l newFunctionWithName:@"full"];
+				d.fragmentFunction = [l newFunctionWithName:@(draws[k][n].f) constantValues:v error:&err];
+				for (unsigned i = 0; i < 4; i++) {
+					d.colorAttachments[i].pixelFormat = fmt[i];
+				}
+				id<MTLRenderPipelineState> ps = [dev newRenderPipelineStateWithDescriptor:d error:&err];
+				if (ps != nil) {
+					[e setRenderPipelineState:ps];
+					[e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+				}
+				float got[4];
+				for (unsigned i = 0; i < 4; i++) {
+					/* (one channel: the others read as 0, 0, 1) */
+					got[i] = draws[k][n].f[0] != 'c' ? c[i] : fmt[in] == MTLPixelFormatR8Unorm && i != 0 ? i == 3 : want[in][i];
+				}
+				memcpy(want[out], got, sizeof(got));
+				for (unsigned i = 0; i < 4 && draws[k][n].two; i++) {
+					want[3][i] = 1 - c[i];
+				}
+			}
+			[e endEncoding];
+			[cb commit];
+			for (unsigned i = 0; i < 4; i++) {
+				const unsigned bpp = fmt[i] == MTLPixelFormatR8Unorm ? 1 : 4;
+				const NSUInteger px = sizes[s][0] * sizes[s][1];
+				const uint8_t *b = bytes(t[i], bpp).bytes;
+				unsigned lost = 0;
+				for (NSUInteger x = 0; x < px * bpp; x++) {
+					const unsigned ch = bpp == 1 ? 0 : fmt[i] == MTLPixelFormatBGRA8Unorm && x % 4 != 3 ? 2 - x % 4 : x % 4;
+					lost += fabsf(b[x] - want[i][ch] * 255) > 1.1f;
+				}
+				of++;
+				if (lost != 0 && wrong++ == 0) {
+					say = [NSString stringWithFormat:@"%ux%u, pass %u, attachment %u: %u bytes, the first %02x%02x%02x%02x", sizes[s][0], sizes[s][1], k, i,
+					    lost, b[0], b[1], b[2], b[3]];
+				}
+			}
+		}
+	}
+	result("unwritten: the attachments without an output", wrong, of, say);
+}
+
 /*
  * A buffer on the program's own memory, which the program takes back as soon as the work is done, with the buffer still there; and
  * another thread that gives the GPU work meanwhile. (The commits of the other looked at that memory, too: WebKit's GPU process died.)
@@ -1984,6 +2185,7 @@ main(int argc, char **argv)
 		depths("depth 16 filtered", MTLPixelFormatDepth16Unorm);
 		depths("depth 32F filtered", MTLPixelFormatDepth32Float);
 		depths("depth 32F_S8 filtered", MTLPixelFormatDepth32Float_Stencil8);
+		unwritten();
 		reflection();
 		engines();
 		argument_buffers();
@@ -1996,6 +2198,7 @@ main(int argc, char **argv)
 		rounding();
 		locks();
 		neighbours();
+		drawables();
 		borrowed();
 		stencil_out();
 		printf("%d bad\n", bad);
