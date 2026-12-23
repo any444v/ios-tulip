@@ -236,7 +236,7 @@ lv_gpu(void)
 		SYM(res_destroy); SYM(shader_flags); SYM(pass_begin); SYM(draw); SYM(pass_end); SYM(flush); SYM(dispatch); SYM(texture_download); SYM(texture_view); SYM(texture_copy); SYM(texture_copy_box); SYM(shader_spirv2); SYM(spirv_nir);
 		SYM(velems_create); SYM(flush_fence); SYM(submit); SYM(wait); SYM(air_nir); SYM(shader_create_fs);
 		SYM(shader_create_kept); SYM(texture_zero); SYM(texture_swizzle); SYM(texture_mips); SYM(texture_from_buffer);
-		SYM(shader_empty_fs); SYM(buffer_copy); SYM(yuv);
+		SYM(shader_empty_fs); SYM(buffer_copy); SYM(yuv); SYM(draw_sum); SYM(draw_sum_why); SYM(draw_reads);
 #undef SYM
 		if (api.init == NULL || api.flush == NULL || api.draw == NULL || api.shader_spirv == NULL) {
 			fprintf(stderr, "LVMetal: libOSMesa has no lvmtl entry points\n");
@@ -252,6 +252,13 @@ lv_gpu(void)
 		}
 		if (!lv_bootarg("lv_endnop", 1)) {
 			setenv("FD_IR3_ENDNOP", "0", 1);        /* freedreno-a5xx-enddelay.patch: no delay before the end of compute programs */
+		}
+		/*
+		 * Halves are computed in 32 bits for the camera's sake (lvlower.c, half32_size). CoreAnimation's shaders have colours for
+		 * a screen of 8 bits in them: 16 bits are enough, and the heaviest frames take a tenth less. lv_metal_half=0: 32 bits.
+		 */
+		if (strcmp(getprogname(), "backboardd") == 0 && lv_bootarg("lv_metal_half", 1)) {
+			setenv("LVMTL_HALF32", "0", 0);
 		}
 		ok = api.init();
 		fprintf(stderr, "LVMetal: GPU path %s\n", ok ? "on" : "not available (lvmtl_init failed)");
@@ -472,6 +479,10 @@ lv_mesa_id(void)
 				}
 				lc += l->cmdsize;
 			}
+		}
+		const char *wide = getenv("LVMTL_HALF32");      /* (other shaders of the same functions) */
+		if (wide != NULL && atoi(wide) == 0) {
+			mesa_id = (mesa_id ^ 16) * 1099511628211ull;
 		}
 	});
 	return mesa_id;

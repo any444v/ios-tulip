@@ -15,7 +15,7 @@ struct pipe_sampler_view;
 #define LV5_TEX 16
 #define LV5_SSBO 16
 #define LV5_VB 16
-#define LV5_UBO (128 + 16 * 128)       /* the most a stage's constant buffer holds (lvlower.c: LV_PARAM_AT(16)) */
+#define LV5_UBO (128 + 16 * 256)       /* the most a stage's constant buffer holds (lvlower.c: LV_PARAM_AT(16)) */
 
 struct lv5_stage {
    void *cso;                          /* the shader (create_vs_state, create_fs_state) */

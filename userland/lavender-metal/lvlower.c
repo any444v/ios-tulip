@@ -144,8 +144,10 @@ static int
 half32_on(void)
 {
    static int on = -1;
-   if (on < 0)
-      on = lower_arg("lv_half32=");
+   if (on < 0) {
+      const char *e = getenv("LVMTL_HALF32");           /* (LVMetal sets it: backboardd's shaders are not the camera's) */
+      on = e ? atoi(e) != 0 : lower_arg("lv_half32=");
+   }
    return on;
 }
 
@@ -668,7 +670,7 @@ lv_spirv_lower_map(const uint32_t *words, size_t nwords, gl_shader_stage stage, 
  * copy of the buffer's first bytes behind the pointers (bind_stage).
  * params: the pointers read so (need: how many bytes of each); writes: the pointers the kernel writes through (~0: not known).
  */
-#define LV_PARAM_BYTES 128u
+#define LV_PARAM_BYTES 256u     /* (CoreAnimation puts a colour matrix, 40 bytes, at 128) */
 #define LV_PARAM_AT(p) (128u + (p) * LV_PARAM_BYTES)
 
 struct lv_params {
@@ -734,13 +736,31 @@ lv_ptr64(nir_scalar s, unsigned *p, uint64_t *off)
    return false;
 }
 
-/* the address of an SSBO access (slot, offset: the halves of one pointer, constants added to either form) */
+/* half of a pointer, the low one (its constant offset too) or the high one */
 static bool
-lv_ptr(nir_src *slot, nir_src *offset, unsigned *p, uint64_t *off)
+lv_ptr_half(nir_scalar s, bool high, unsigned *p, uint64_t *off)
 {
-   nir_scalar hi = nir_scalar_chase_movs(nir_get_scalar(slot->ssa, 0)), lo = nir_get_scalar(offset->ssa, 0);
-   uint64_t add = 0, a, b;
-   unsigned ph;
+   s = nir_scalar_chase_movs(s);
+   *off = 0;
+   if (nir_scalar_is_alu(s))
+      return nir_scalar_alu_op(s) == (high ? nir_op_unpack_64_2x32_split_y : nir_op_unpack_64_2x32_split_x) &&
+             lv_ptr64(nir_scalar_chase_alu_src(s, 0), p, off);
+   if (!nir_scalar_is_intrinsic(s))
+      return false;
+   nir_intrinsic_instr *in = nir_instr_as_intrinsic(s.def->parent_instr);
+   if (in->intrinsic != nir_intrinsic_load_ubo || s.def->bit_size != 32 || !nir_src_is_const(in->src[0]) ||
+       nir_src_as_uint(in->src[0]) != 1 || !nir_src_is_const(in->src[1]))
+      return false;
+   const unsigned at = nir_src_as_uint(in->src[1]) + s.comp * 4;
+   *p = at / 8;
+   return at % 8 == (high ? 4 : 0) && at < 128;
+}
+
+/* the low half of a pointer with constants added to it */
+static bool
+lv_ptr_low(nir_scalar lo, unsigned *p, uint64_t *off)
+{
+   uint64_t add = 0, b;
    for (int i = 0; i < 8; i++) {
       lo = nir_scalar_chase_movs(lo);
       if (!nir_scalar_is_alu(lo) || nir_scalar_alu_op(lo) != nir_op_iadd)
@@ -756,12 +776,34 @@ lv_ptr(nir_src *slot, nir_src *offset, unsigned *p, uint64_t *off)
          return false;
       }
    }
-   if (!nir_scalar_is_alu(hi) || nir_scalar_alu_op(hi) != nir_op_unpack_64_2x32_split_y || !nir_scalar_is_alu(lo) ||
-       nir_scalar_alu_op(lo) != nir_op_unpack_64_2x32_split_x)
-      return false;
-   if (!lv_ptr64(nir_scalar_chase_alu_src(hi, 0), &ph, &a) || !lv_ptr64(nir_scalar_chase_alu_src(lo, 0), p, &b) || ph != *p)
+   if (!lv_ptr_half(lo, false, p, &b))
       return false;
    *off = b + add;
+   return true;
+}
+
+/*
+ * The address of an SSBO access (slot, offset: the halves of one pointer, constants added to either form). A 16-bit value is
+ * loaded as the word around it, `offset & ~3`: the pointers themselves are multiples of 4 here (params_copy sees to that).
+ */
+static bool
+lv_ptr(nir_src *slot, nir_src *offset, unsigned *p, uint64_t *off)
+{
+   nir_scalar lo = nir_scalar_chase_movs(nir_get_scalar(offset->ssa, 0));
+   uint64_t a;
+   unsigned ph;
+   bool down = false;
+   if (nir_scalar_is_alu(lo) && nir_scalar_alu_op(lo) == nir_op_iand) {
+      nir_scalar x = nir_scalar_chase_alu_src(lo, 0), y = nir_scalar_chase_alu_src(lo, 1);
+      if (!nir_scalar_is_const(y) || nir_scalar_as_uint(y) != 0xfffffffcu)
+         return false;
+      lo = x;
+      down = true;
+   }
+   if (!lv_ptr_half(nir_get_scalar(slot->ssa, 0), true, &ph, &a) || !lv_ptr_low(lo, p, off) || ph != *p)
+      return false;
+   if (down)
+      *off &= ~3ull;
    return true;
 }
 
@@ -824,6 +866,42 @@ lv_params_lower(nir_builder *b, nir_intrinsic_instr *in, void *data)
    return true;
 }
 
+/*
+ * ... and the place of such a value in its word, `word >> ((address & 3) * 8)`: known. (CoreAnimation's gradients: a half,
+ * loaded by every pixel of the wallpaper.)
+ */
+static bool
+lv_params_shift(nir_builder *b, nir_alu_instr *a, void *data)
+{
+   const struct lv_params *k = data;
+   if ((a->op != nir_op_ushr && a->op != nir_op_ishl && a->op != nir_op_ishr) || a->def.num_components != 1)
+      return false;
+   nir_scalar s = nir_scalar_chase_movs(nir_get_scalar(a->src[1].src.ssa, a->src[1].swizzle[0]));
+   if (!nir_scalar_is_alu(s) || (nir_scalar_alu_op(s) != nir_op_ishl && nir_scalar_alu_op(s) != nir_op_imul))
+      return false;
+   nir_scalar by = nir_scalar_chase_alu_src(s, 1), lo = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+   if (!nir_scalar_is_const(by) || nir_scalar_as_uint(by) != (nir_scalar_alu_op(s) == nir_op_ishl ? 3 : 8))
+      return false;
+   if (nir_scalar_is_alu(lo) && nir_scalar_alu_op(lo) == nir_op_iand) {         /* (left out when nothing sees the difference) */
+      nir_scalar three = nir_scalar_chase_alu_src(lo, 1);
+      if (!nir_scalar_is_const(three) || nir_scalar_as_uint(three) != 3)
+         return false;
+      lo = nir_scalar_chase_alu_src(lo, 0);
+   }
+   unsigned p;
+   uint64_t off;
+   if (!lv_ptr_low(lo, &p, &off) || !(k->params & (1u << p)))
+      return false;
+   b->cursor = nir_before_instr(&a->instr);
+   if ((off & 3) == 0) {
+      nir_def_replace(&a->def, nir_mov_alu(b, a->src[0], 1));
+      return true;
+   }
+   nir_src_rewrite(&a->src[1].src, nir_imm_int(b, (int)(off & 3) * 8));
+   a->src[1].swizzle[0] = 0;
+   return true;
+}
+
 /* true: some loads are constants now, k says which copies the dispatch has to bring */
 static bool
 lv_params_to_consts(nir_shader *s, struct lv_params *k)
@@ -839,8 +917,11 @@ lv_params_to_consts(nir_shader *s, struct lv_params *k)
    } while (progress && ++rounds < 8);
    nir_shader_intrinsics_pass(s, lv_params_scan, nir_metadata_all, k);
    NIR_PASS_V(s, nir_shader_intrinsics_pass, lv_params_lower, nir_metadata_control_flow, k);
-   if (k->params)
+   if (k->params) {
+      NIR_PASS_V(s, nir_shader_alu_pass, lv_params_shift, nir_metadata_control_flow, k);
+      NIR_PASS_V(s, nir_copy_prop);
       NIR_PASS_V(s, nir_opt_dce);
+   }
    return k->params != 0;
 }
 

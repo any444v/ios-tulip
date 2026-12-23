@@ -1615,6 +1615,8 @@ static unsigned lv_image_slots(const struct lvmc_rec *rec, const uint8_t *map);
 		_unwanted = !boost && [d.fragmentFunction.name hasPrefix:@"luma_boost"];
 		_opaque = !bd.rt[0].enable && bd.rt[0].write_mask == 15 && !bd.alpha_to_coverage && _shader[1] != NULL &&
 		    g->shader_flags != NULL && g->shader_flags(_shader[1]) == 0;
+		_plain = _nimg == 0 && _shader[0] != NULL && _shader[1] != NULL && g->shader_flags != NULL &&
+		    ((g->shader_flags(_shader[0]) | g->shader_flags(_shader[1])) & 2) == 0;
 		fprintf(stderr, "LVMetal: pipeline %s: vs %p fs %p, vertex elements %p (%u buffers)\n", _names.UTF8String,
 		    _shader[0], _shader[1], _velems, _nvb);
 	}
@@ -1876,6 +1878,7 @@ lv_recs_free(struct lv_recs *r)
 - (void)dealloc
 {
 	lv_recs_free(&_recs);
+	free(_skip);
 }
 /* `o` lives as long as the encoder: into _keep, unless it was seen to be there */
 static inline void
@@ -2234,6 +2237,7 @@ lv_keep(__unsafe_unretained LVRenderEncoder *e, __unsafe_unretained id o)
 		d->index_offset = (unsigned)io;
 		lv_keep(self, ib);
 	}
+	out->plain = _pipe->_plain && _depth == nil;
 	if (_pipe->_caVertex && d->count == 6 && d->instances == 1 && t == MTLPrimitiveTypeTriangle && d->base_vertex >= 0) {
 		const unsigned m = (uint8_t)_pipe->_rec[0]->buf[0], v = _pipe->_vbidx[0];
 		__unsafe_unretained LVBuffer *mb = m < 31 && _buf[0][m] != nil && object_getClass(_buf[0][m]) == buffer ? _buf[0][m] : nil;
@@ -2395,6 +2399,16 @@ lv_keep(__unsafe_unretained LVRenderEncoder *e, __unsafe_unretained id o)
 
 @implementation LVBlitEncoder
 - (void)endEncoding { }
+- (void)lv_uses:(id)a and:(id)b
+{
+	_used = _used ?: [NSMutableArray array];
+	for (int i = 0; i < 2; i++) {
+		id t = i ? b : a;
+		if (t != nil && ![_used containsObject:t]) {
+			[_used addObject:t];
+		}
+	}
+}
 /*
  * Texture copies (NRF's still pipeline uses copyFromTexture:sourceSlice:...; it went to forwardInvocation and nothing
  * was copied). They run on the GPU when the command buffer is committed, in order with its passes and kernels.
@@ -2406,6 +2420,7 @@ lv_keep(__unsafe_unretained LVRenderEncoder *e, __unsafe_unretained id o)
 	if (src == nil || dst == nil) {
 		return;
 	}
+	[self lv_uses:src and:dst];
 	_ops = _ops ?: [NSMutableArray array];
 	[_ops addObject:^(const struct lvmtl_api *g) {
 		lvmtl_res *sr = [(id)src respondsToSelector:@selector(lv_gpuRes)] ? [(id)src lv_gpuRes] : NULL;
@@ -2512,6 +2527,7 @@ lv_keep(__unsafe_unretained LVRenderEncoder *e, __unsafe_unretained id o)
 	if (![(id)src isKindOfClass:[LVBuffer class]] || ![(id)dst isKindOfClass:[LVTexture class]]) {
 		return;
 	}
+	[self lv_uses:dst and:nil];
 	_ops = _ops ?: [NSMutableArray array];
 	[_ops addObject:^(const struct lvmtl_api *g) {
 		LVBuffer *b = (LVBuffer *)src;
@@ -2565,6 +2581,8 @@ lv_keep(__unsafe_unretained LVRenderEncoder *e, __unsafe_unretained id o)
 	if (![(id)src isKindOfClass:[LVTexture class]] || dst == nil) {
 		return;
 	}
+	[self lv_uses:src and:nil];
+	_back++;
 	_ops = _ops ?: [NSMutableArray array];
 	[_ops addObject:^(const struct lvmtl_api *g) {
 		lvmtl_res *sr = [(LVTexture *)src lv_gpuRes];
@@ -2596,6 +2614,7 @@ lv_keep(__unsafe_unretained LVRenderEncoder *e, __unsafe_unretained id o)
 	if (![(id)t isKindOfClass:[LVTexture class]] || t.mipmapLevelCount < 2) {
 		return;
 	}
+	[self lv_uses:t and:nil];
 	_ops = _ops ?: [NSMutableArray array];
 	[_ops addObject:^(const struct lvmtl_api *g) {
 		lvmtl_res *r = [(LVTexture *)t lv_gpuRes];
@@ -3382,19 +3401,6 @@ lv_finish_upto(LVCommandBuffer *cb)
 	if (!any) {
 		return all;
 	}
-	for (LVTexture *t in e->_yuvs) {
-		struct lvmtl_yuv u;
-		/* (once for each change of the surface: a layer of the wallpaper, 1105 x 1160, is one of these in every frame) */
-		const uint32_t seed = IOSurfaceGetSeed(t->_iosurface);
-		if (t->_yuvMade && t->_yuvSeed == seed && !t->_gpuShared) {
-			continue;
-		}
-		if (g->yuv != NULL && [t lv_yuv:&u]) {
-			g->yuv(&u);
-			t->_yuvMade = YES;
-			t->_yuvSeed = seed;
-		}
-	}
 	for (NSUInteger i = 0; i < LVMTL_MAX_COLOR; i++) {
 		LVTexture *t = (LVTexture *)e.pass.colorAttachments[i].texture;
 		if (t == nil || ![t isKindOfClass:[LVTexture class]] || !t->_canvas) {
@@ -3406,6 +3412,22 @@ lv_finish_upto(LVCommandBuffer *cb)
 		for (unsigned k = 0; k < e->_recs.n; k++) {
 			const int *sc = lv_rec_at(&e->_recs, k)->d.scissor;
 			lv_canvas_drawn(t->_iosurface, sc[0], sc[1], sc[2], sc[3]);
+		}
+	}
+	if (e->_out) {
+		return all;
+	}
+	for (LVTexture *t in e->_yuvs) {
+		struct lvmtl_yuv u;
+		/* (once for each change of the surface: a layer of the wallpaper, 1105 x 1160, is one of these in every frame) */
+		const uint32_t seed = IOSurfaceGetSeed(t->_iosurface);
+		if (t->_yuvMade && t->_yuvSeed == seed && !t->_gpuShared) {
+			continue;
+		}
+		if (g->yuv != NULL && [t lv_yuv:&u]) {
+			g->yuv(&u);
+			t->_yuvMade = YES;
+			t->_yuvSeed = seed;
 		}
 	}
 	/*
@@ -3425,30 +3447,26 @@ lv_finish_upto(LVCommandBuffer *cb)
 		}
 	}
 	const unsigned rows = bands > 1 ? (p.height / bands + 31) & ~31u : p.height;
-	static int cover = -1;
-	if (cover < 0) {
-		cover = lv_bootarg("lv_metal_cover", 1);        /* (0: every draw is made, also those nothing shows of) */
-	}
-	uint8_t *skip = NULL, few[64];
 	const unsigned nrec = e->_recs.n;
-	if (cover && bands <= 1 && nrec > 1 && dr == NULL && p.color[0] != NULL && p.color[1] == NULL && p.color[2] == NULL && p.color[3] == NULL) {
-		skip = nrec <= sizeof(few) ? few : malloc(nrec);
-		if (skip != NULL && lv_covered(&e->_recs, (int)p.width, (int)p.height, skip) == 0) {
-			if (skip != few) {
-				free(skip);
-			}
-			skip = NULL;
-		}
+	if (bands <= 1 && nrec > 1 && dr == NULL && p.color[0] != NULL && p.color[1] == NULL && p.color[2] == NULL && p.color[3] == NULL) {
+		lv_find_covered(e, (int)p.width, (int)p.height);
 	}
+	const uint8_t *const skip = e->_skip;
 	for (unsigned top = 0; top < p.height; top += rows) {
-		if (top != 0) {
+		if (top != 0 || e->_from != 0) {
 			memset(p.load, 1 /* load */, sizeof(p.load));
 		}
 		g->pass_begin(&p);
-		for (unsigned at = 0; at < nrec; at++) {
+		for (unsigned at = e->_from; at < nrec; at++) {
 			if (bands <= 1) {
 				if (skip == NULL || !skip[at]) {
 					g->draw(&lv_rec_at(&e->_recs, at)->d);
+				}
+				if (at + 1 == e->_cut) {
+					g->pass_end();
+					lv_memo_cut(g);
+					memset(p.load, 1 /* load */, sizeof(p.load));
+					g->pass_begin(&p);
 				}
 				continue;
 			}
@@ -3468,9 +3486,6 @@ lv_finish_upto(LVCommandBuffer *cb)
 		if (area >= 3000000) {
 			g->flush(0);
 		}
-	}
-	if (skip != few) {
-		free(skip);
 	}
 	if (lv_capture_on() != 0) {
 		lv_capture(e, &p, g);
@@ -3597,6 +3612,7 @@ lv_thumb(id enc, unsigned commit)
 	lv_staged_written = (__bridge void *)staged;
 	lv_still_written = NO;
 	lv_frame_log(_passes, _drawables);
+	const bool memo = g != NULL && lv_memo_begin(g, _passes);
 	for (id enc in _passes) {
 		if ([enc isKindOfClass:[LVComputeEncoder class]]) {
 			LVComputeEncoder *ce = enc;
@@ -3713,6 +3729,9 @@ lv_thumb(id enc, unsigned commit)
 				[(LVTexture *)a.texture lv_clear:a.clearColor];
 			}
 		}
+	}
+	if (memo) {
+		lv_memo_end();
 	}
 	if (g != NULL) {
 		lv_canvas_show(g);

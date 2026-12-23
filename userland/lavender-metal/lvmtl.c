@@ -31,6 +31,8 @@
 #include "util/format/u_format.h"
 #include "util/blob.h"
 #include "util/mesa-sha1.h"
+#define XXH_INLINE_ALL
+#include "util/xxhash.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_serialize.h"
 #include "compiler/glsl_types.h"
@@ -63,8 +65,18 @@ struct lv_mem {
    } w[24];
 };
 
+/*
+ * Which picture a texture holds: a number no other picture has, a new one at every write. Only of textures nobody else can
+ * write (not of those in a buffer's or a surface's memory). Shared by a texture and its views.
+ */
+static uint64_t stamps;
+struct lv_stamp {
+   unsigned ref;
+   uint64_t n;
+};
 struct lvmtl_res {
    struct pipe_resource *pr;
+   struct lv_stamp *stamp;             /* NULL: others may write it */
    struct pipe_transfer *xfer;
    struct pipe_sampler_view *view;
    struct lv_mem *mem;
@@ -112,6 +124,12 @@ struct cso_info {
    size_t nir_size;
    bool borrowed;       /* nir is the caller's (lvmtl_shader_create_kept): not to be freed */
    bool raw;            /* nir is as it came to lvmtl_shader_create: without tg4_nudge */
+   /* what lvmtl_draw_sum needs (shader_reads) */
+   uint64_t id;         /* no other shader ever had it */
+   bool known;          /* it reads nothing but its inputs, textures, and these words of its parameters (64 of each) */
+   bool ids;            /* its vertex or instance number too */
+   char why[28];        /* why not known (for a log) */
+   uint64_t words[16], half[16];        /* (half: of this word its low 16 bits) */
 };
 static struct cso_info *cso_infos;
 static unsigned cso_n, cso_cap;
@@ -139,18 +157,32 @@ cso_note(const struct cso_info *in)
       cso_cap = cso_cap ? cso_cap * 2 : 64;
       cso_infos = realloc(cso_infos, cso_cap * sizeof(*cso_infos));
    }
-   cso_infos[cso_n++] = *in;
+   cso_infos[cso_n] = *in;
+   cso_infos[cso_n++].id = ++stamps;
 }
 
 /* vertex elements with the buffers they need (lvmtl_draw.vb) */
 struct lv_velems {
    void *cso;
+   uint64_t id;                        /* no other one ever had it */
    uint32_t vbmask;
+   struct {
+      uint32_t from, to;               /* the bytes of an element that are fetched */
+      uint32_t stride, step;           /* (lvmtl_attr) */
+   } vb[LVMTL_MAX_VB];
 };
 static struct pipe_framebuffer_state fb;
 
 #define LOCK pthread_mutex_lock(&lock)
 #define UNLOCK pthread_mutex_unlock(&lock)
+
+/* (locked) what is in a texture changes */
+static inline void
+tex_written(lvmtl_res *r)
+{
+   if (r && r->stamp)
+      r->stamp->n = ++stamps;
+}
 
 static enum pipe_format
 mtl_format(unsigned f)
@@ -579,6 +611,124 @@ struct cso_src {
    const uint8_t *key;
 };
 
+/* a word of which the low half is used (a 16-bit parameter: what is beside it may be anything) */
+static bool
+low_half_only(const nir_def *def, unsigned depth)
+{
+   nir_foreach_use_including_if(u, def) {
+      if (nir_src_is_if(u) || nir_src_parent_instr(u)->type != nir_instr_type_alu)
+         return false;
+      nir_alu_instr *a = nir_instr_as_alu(nir_src_parent_instr(u));
+      const bool half = a->op == nir_op_u2u16 || a->op == nir_op_i2i16 || a->op == nir_op_unpack_32_2x16_split_x ||
+                        (a->op == nir_op_unpack_32_2x16 && nir_def_components_read(&a->def) == 1);
+      if (!half && (a->op != nir_op_mov || depth > 3 || !low_half_only(&a->def, depth + 1)))
+         return false;
+   }
+   return true;
+}
+
+/*
+ * What a vertex or fragment shader reads (lvmtl_draw_sum), after lv_params_to_consts: `known` when that is only its inputs,
+ * textures and constants, of which `words` are those of its parameters.
+ */
+static void
+shader_reads(nir_shader *nir, struct cso_info *info)
+{
+   info->known = !nir->info.writes_memory;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            switch (in->intrinsic) {
+            case nir_intrinsic_load_ubo: {
+               const unsigned size = in->def.num_components * in->def.bit_size / 8;
+               const uint64_t at = nir_src_is_const(in->src[1]) ? nir_src_as_uint(in->src[1]) : 0;
+               if (!nir_src_is_const(in->src[0]) || nir_src_as_uint(in->src[0]) != 1 || at < LV_PARAM_AT(0) ||
+                   at + size > LV_PARAM_AT(16) || at % 4 != 0) {
+                  info->known = false;        /* (a pointer: it goes on to read what it points at) */
+                  snprintf(info->why, sizeof(info->why), "a pointer, %u", (unsigned)at);
+                  break;
+               }
+               const bool half = size == 4 && in->def.bit_size == 32 && low_half_only(&in->def, 0);
+               for (unsigned w = (at - LV_PARAM_AT(0)) / 4; w < DIV_ROUND_UP(at + size - LV_PARAM_AT(0), 4); w++) {
+                  STATIC_ASSERT(LV_PARAM_BYTES == 64 * 4);
+                  const uint64_t bit = 1ull << (w % 64);
+                  if (!half)
+                     info->half[w / 64] &= ~bit;
+                  else if (!(info->words[w / 64] & bit))
+                     info->half[w / 64] |= bit;
+                  info->words[w / 64] |= bit;
+               }
+               break;
+            }
+            case nir_intrinsic_load_deref:
+            case nir_intrinsic_store_deref:
+            case nir_intrinsic_copy_deref:
+            case nir_intrinsic_interp_deref_at_centroid:
+            case nir_intrinsic_interp_deref_at_sample:
+            case nir_intrinsic_interp_deref_at_offset:
+               for (unsigned i = 0; i < (in->intrinsic == nir_intrinsic_copy_deref ? 2 : 1); i++) {
+                  const nir_deref_instr *v = nir_src_as_deref(in->src[i]);
+                  if (nir_deref_mode_is_one_of(v, nir_var_system_value)) {
+                     info->ids |= nir->info.stage == MESA_SHADER_VERTEX;
+                  } else if (!nir_deref_mode_is_in_set(v, nir_var_shader_in | nir_var_shader_out | nir_var_shader_temp |
+                                                             nir_var_function_temp | nir_var_mem_constant)) {
+                     info->known = false;
+                     snprintf(info->why, sizeof(info->why), "memory of mode %#x", (unsigned)v->modes);
+                  }
+               }
+               break;
+            case nir_intrinsic_load_vertex_id:
+            case nir_intrinsic_load_vertex_id_zero_base:
+            case nir_intrinsic_load_base_vertex:
+            case nir_intrinsic_load_first_vertex:
+            case nir_intrinsic_load_instance_id:
+            case nir_intrinsic_load_base_instance:
+               info->ids = true;
+               break;
+            case nir_intrinsic_load_input:
+            case nir_intrinsic_load_interpolated_input:
+            case nir_intrinsic_load_barycentric_pixel:
+            case nir_intrinsic_load_barycentric_centroid:
+            case nir_intrinsic_load_barycentric_sample:
+            case nir_intrinsic_load_barycentric_at_offset:
+            case nir_intrinsic_load_barycentric_at_sample:
+            case nir_intrinsic_load_frag_coord:
+            case nir_intrinsic_load_front_face:
+            case nir_intrinsic_load_point_coord:
+            case nir_intrinsic_load_output:
+            case nir_intrinsic_store_output:
+            case nir_intrinsic_load_constant:
+            case nir_intrinsic_load_reg:
+            case nir_intrinsic_store_reg:
+            case nir_intrinsic_decl_reg:
+            case nir_intrinsic_terminate:
+            case nir_intrinsic_terminate_if:
+            case nir_intrinsic_demote:
+            case nir_intrinsic_demote_if:
+            case nir_intrinsic_ddx:
+            case nir_intrinsic_ddy:
+            case nir_intrinsic_ddx_fine:
+            case nir_intrinsic_ddy_fine:
+            case nir_intrinsic_ddx_coarse:
+            case nir_intrinsic_ddy_coarse:
+               break;
+            default:
+               info->known = false;
+               unsigned p;
+               uint64_t off;
+               if (in->intrinsic == nir_intrinsic_load_ssbo && lv_ptr(&in->src[0], &in->src[1], &p, &off))
+                  snprintf(info->why, sizeof(info->why), "%ux%u bits at %u of %u", in->def.num_components, in->def.bit_size, (unsigned)off, p);
+               else
+                  snprintf(info->why, sizeof(info->why), "%s", nir_intrinsic_infos[in->intrinsic].name);
+            }
+         }
+      }
+   }
+}
+
 static void *
 make_cso(int stage, nir_shader *nir, const struct cso_src *src)
 {
@@ -611,6 +761,8 @@ make_cso(int stage, nir_shader *nir, const struct cso_src *src)
    } else {
       info.k.writes = nir->info.writes_memory ? 0xffff : 0;    /* (a draw's: not looked into) */
    }
+   if (stage != 2)
+      shader_reads(nir, &info);
    char *err = screen->finalize_nir(screen, nir);
    if (err) {
       fprintf(stderr, "lvmtl: finalize: %s\n", err);
@@ -951,7 +1103,7 @@ LVMTL_EXPORT void *
 lvmtl_velems_create(void *vs, const struct lvmtl_attr *attr, unsigned nattr)
 {
    struct pipe_vertex_element e[LVMTL_MAX_ATTR];
-   struct lv_velems *ve = NULL;
+   struct lv_velems *ve = NULL, used = { 0 };
    uint32_t vbmask = 0;
    memset(e, 0, sizeof(e));
    LOCK;
@@ -975,10 +1127,19 @@ lvmtl_velems_create(void *vs, const struct lvmtl_attr *attr, unsigned nattr)
       e[i].src_format = f;
       e[i].src_stride = attr[a].stride;
       e[i].instance_divisor = attr[a].step;
-      vbmask |= 1u << attr[a].vb;
+      const uint32_t end = attr[a].offset + util_format_get_blocksize(f);
+      const unsigned k = attr[a].vb;
+      if (!(vbmask & (1u << k)) || attr[a].offset < used.vb[k].from)
+         used.vb[k].from = attr[a].offset;
+      used.vb[k].to = MAX2(used.vb[k].to, end);
+      used.vb[k].stride = attr[a].stride;
+      used.vb[k].step = attr[a].step;
+      vbmask |= 1u << k;
    }
    if (n && vbmask) {
       ve = calloc(1, sizeof(*ve));
+      *ve = used;
+      ve->id = ++stamps;
       ve->cso = pctx->create_vertex_elements_state(pctx, n, e);
       ve->vbmask = vbmask;
       if (!ve->cso) {
@@ -1181,6 +1342,13 @@ lvmtl_texture_create(unsigned format, unsigned type, unsigned w, unsigned h, uns
       return NULL;
    }
    r->stencil8 = format == 253;
+   r->stamp = calloc(1, sizeof(*r->stamp));
+   if (r->stamp) {
+      LOCK;
+      r->stamp->ref = 1;
+      tex_written(r);
+      UNLOCK;
+   }
    if (format == 42)                   /* A in the lowest bits, then B, G, R: read as B, G, R, A */
       memcpy(r->swz, (const uint8_t[4]){ 1 + PIPE_SWIZZLE_W, 1 + PIPE_SWIZZLE_X, 1 + PIPE_SWIZZLE_Y, 1 + PIPE_SWIZZLE_Z }, 4);
    return r;
@@ -1194,6 +1362,7 @@ lvmtl_texture_zero(lvmtl_res *tex)
 {
    struct pipe_resource *pr = tex->pr;
    LOCK;
+   tex_written(tex);
    if (!fd_lv_zero(pr)) {
       const unsigned row = util_format_get_stride(pr->format, pr->width0);
       const size_t image = (size_t)row * util_format_get_nblocksy(pr->format, pr->height0);
@@ -1484,6 +1653,7 @@ texture_fill(lvmtl_res *tex, unsigned level, unsigned slice, unsigned x, unsigne
    }
    if (level)
       levels_filled(tex);
+   tex_written(tex);
    pctx->texture_subdata(pctx, tex->pr, level, PIPE_MAP_WRITE, &box, data, row_bytes, image_bytes);
 }
 
@@ -1526,6 +1696,7 @@ lvmtl_texture_mips(lvmtl_res *tex)
       return;
    LOCK;
    levels_filled(tex);
+   tex_written(tex);
    const unsigned layers = tex->pr->target == PIPE_TEXTURE_3D ? 1 : tex->pr->array_size;
    for (unsigned i = 0; i < layers; i++) {
       if (!util_gen_mipmap(pctx, tex->pr, tex->pr->format, 0, tex->pr->last_level, i,
@@ -1620,6 +1791,7 @@ lvmtl_texture_copy_box(lvmtl_res *dst, unsigned dst_level, unsigned dst_slice, u
    LOCK;
    if (dst_level)
       levels_filled(dst);
+   tex_written(dst);
    pctx->blit(pctx, &b);
    UNLOCK;
 }
@@ -1649,6 +1821,7 @@ lvmtl_texture_copy(lvmtl_res *dst, unsigned dst_level, unsigned dst_slice, lvmtl
    b.mask = copy_mask(dst->pr->format);
    b.filter = PIPE_TEX_FILTER_NEAREST;
    LOCK;
+   tex_written(dst);
    pctx->blit(pctx, &b);
    UNLOCK;
 }
@@ -1664,6 +1837,8 @@ lvmtl_res_destroy(lvmtl_res *r)
    pipe_sampler_view_reference(&r->view, NULL);
    pipe_resource_reference(&r->pr, NULL);
    mem_release(r);
+   if (r->stamp && --r->stamp->ref == 0)
+      free(r->stamp);
    UNLOCK;
    free(r);
 }
@@ -1683,6 +1858,9 @@ lvmtl_texture_view(lvmtl_res *tex, unsigned level, unsigned levels, unsigned sli
       return NULL;
    LOCK;
    pipe_resource_reference(&r->pr, tex->pr);
+   r->stamp = tex->stamp;
+   if (r->stamp)
+      r->stamp->ref++;
    r->level = level;
    r->levels = levels;
    r->slice = slice;
@@ -1728,7 +1906,9 @@ lvmtl_pass_begin(const struct lvmtl_pass *p)
    for (int i = 0; i < LVMTL_MAX_COLOR; i++) {
       pass_color[i] = p->color[i];
       mem_written(p->color[i]);
+      tex_written(p->color[i]);
    }
+   tex_written(p->depth);
    fb_release();
    fb.width = p->width;
    fb.height = p->height;
@@ -1959,7 +2139,7 @@ params_copy(const struct lv_params *k, const struct lvmtl_stage *s, lvmtl_res *c
          return false;
       const unsigned slot = s->ptr[p] >> 32, off = (uint32_t)s->ptr[p];
       const lvmtl_res *r = slot < nssbo ? ssbo[slot] : NULL;
-      if (!r || !r->cpu || r->gpu_w || r->mem || (uint64_t)off + k->need[p] > r->pr->width0)
+      if (!r || !r->cpu || r->gpu_w || r->mem || (off & 3) != 0 || (uint64_t)off + k->need[p] > r->pr->width0)
          return false;
       copy_uncached(to + LV_PARAM_AT(p), r->cpu + off, k->need[p]);
    }
@@ -2304,7 +2484,207 @@ lvmtl_draw(const struct lvmtl_draw *d)
    }
    params_written(vi, &d->vs, d->ssbo, d->nssbo);
    params_written(fi, &d->fs, d->ssbo, d->nssbo);
+   for (unsigned i = 0; i < 8; i++) {
+      tex_written(i < d->vs.nimg ? d->vs.img[i] : NULL);
+      tex_written(i < d->fs.nimg ? d->fs.img[i] : NULL);
+   }
    UNLOCK;
+}
+
+/* why the last sum was 0 (for a log) */
+static const char *sum_why = "";
+
+LVMTL_EXPORT const char *
+lvmtl_draw_sum_why(void)
+{
+   return sum_why;
+}
+
+/* (locked) one stage of a draw, for its sum: its parameters and textures. NULL: not to be known */
+static uint8_t *
+sum_stage(uint8_t *to, const uint8_t *end, const struct cso_info *ci, const struct lvmtl_draw *d, const struct lvmtl_stage *s,
+          lvmtl_res *const *made, const uint64_t *sums, unsigned nmade)
+{
+   static char why[48];
+   snprintf(why, sizeof(why), "the %s shader (%s)", ci && ci->stage ? "fragment" : "vertex", ci ? ci->why : "?");
+   sum_why = why;
+   if (!ci || !ci->known || s->nimg || (size_t)(end - to) < 16 * LV_PARAM_BYTES + s->ntex * 24 + s->nsamp * (sizeof(struct pipe_sampler_state) + 8))
+      return NULL;
+   sum_why = "a parameter";
+   for (unsigned p = 0; p < 16; p++) {
+      if (!ci->words[p])
+         continue;
+      const unsigned slot = p < s->nbuf ? s->ptr[p] >> 32 : ~0u, off = (uint32_t)s->ptr[p];
+      const lvmtl_res *r = slot < d->nssbo ? d->ssbo[slot] : NULL;
+      const unsigned size = util_last_bit64(ci->words[p]) * 4;
+      uint32_t w[LV_PARAM_BYTES / 4];
+      if (!r || !r->cpu || r->gpu_w || r->mem || (off & 3) != 0 || (uint64_t)off + size > r->pr->width0)
+         return NULL;
+      copy_uncached(w, r->cpu + off, size);
+      u_foreach_bit64(i, ci->words[p]) {
+         if (ci->half[p] & (1ull << i))
+            w[i] &= 0xffff;
+         memcpy(to, &w[i], 4);
+         to += 4;
+      }
+   }
+   to = (uint8_t *)align_uintptr((uintptr_t)to, 8);
+   sum_why = "a texture";
+   for (unsigned i = 0; i < s->ntex; i++) {
+      const lvmtl_res *t = s->tex[i];
+      uint64_t x[3] = { 0 };
+      if (t) {
+         unsigned k = nmade;
+         while (k > 0 && made[k - 1]->pr != t->pr)
+            k--;
+         x[0] = k > 0 ? sums[k - 1] : t->stamp ? t->stamp->n : 0;
+         if (!x[0])
+            return NULL;
+         x[1] = (uint64_t)t->as << 32 | t->level << 24 | t->levels << 16 | t->mips << 1 | t->stencil8;
+         memcpy(&x[2], t->swz, 4);
+         x[2] |= (uint64_t)t->slice << 32 | (uint64_t)t->slices << 48;
+      }
+      memcpy(to, x, sizeof(x));
+      to += sizeof(x);
+   }
+   for (unsigned i = 0; i < s->nsamp; i++, to += align(sizeof(struct pipe_sampler_state), 8)) {
+      memset(to, 0, align(sizeof(struct pipe_sampler_state), 8));
+      if (s->samp[i])
+         memcpy(to, s->samp[i], sizeof(struct pipe_sampler_state));
+   }
+   return to;
+}
+
+/* a buffer's bytes for the CPU, NULL: not all of them are there */
+static const uint8_t *
+sum_bytes(const lvmtl_res *r, uint64_t off, uint64_t size)
+{
+   return r && r->cpu && !r->gpu_w && !r->mem && off + size <= r->pr->width0 ? r->cpu + off : NULL;
+}
+
+LVMTL_EXPORT uint64_t
+lvmtl_draw_sum(const struct lvmtl_draw *d, lvmtl_res *const *made, const uint64_t *sums, unsigned nmade, uint64_t seed)
+{
+   static uint64_t room[2048];
+   uint8_t *to = (uint8_t *)room;
+   const uint8_t *const end = (uint8_t *)(room + ARRAY_SIZE(room));
+   const struct lv_velems *ve = d->velems;
+   uint64_t sum = 0;
+   sum_why = "its kind";
+   if (!d->vs.shader || !d->fs.shader || !d->blend || !d->depth || !d->count || d->count > 512 || d->fbtex[0] || d->fbtex[1] || d->fbtex[2] || d->fbtex[3])
+      return 0;
+   struct {
+      uint64_t vs, fs, velems;
+      struct pipe_blend_state blend;    /* (the driver's objects begin with what they were made of) */
+      struct pipe_depth_stencil_alpha_state depth;
+      float viewport[6];
+      int scissor[4];
+      float blend_color[4], bias[3];
+      uint8_t prim, cull, front_ccw, fill_lines, stencil_ref[2], indexed, pad;
+      uint32_t count, instances, base_instance;
+   } h;
+   memset(&h, 0, sizeof(h));
+   memcpy(&h.blend, d->blend, sizeof(h.blend));
+   memcpy(&h.depth, d->depth, sizeof(h.depth));
+   h.velems = ve ? ve->id : 0;
+   memcpy(h.viewport, d->viewport, sizeof(h.viewport));
+   memcpy(h.scissor, d->scissor, sizeof(h.scissor));
+   memcpy(h.blend_color, d->blend_color, sizeof(h.blend_color));
+   h.bias[0] = d->bias;
+   h.bias[1] = d->bias_slope;
+   h.bias[2] = d->bias_clamp;
+   h.prim = d->prim;
+   h.cull = d->cull;
+   h.front_ccw = d->front_ccw;
+   h.fill_lines = d->fill_lines;
+   memcpy(h.stencil_ref, d->stencil_ref, 2);
+   h.indexed = d->index != NULL;
+   h.count = d->count;
+   h.instances = d->instances;
+   h.base_instance = d->base_instance;
+
+   LOCK;
+   const struct cso_info *vi = cso_find(d->vs.shader), *fi = cso_find(d->fs.shader);
+   if (!vi || !fi || (vi->flags | fi->flags) & 2)
+      goto out;
+   h.vs = vi->id;
+   h.fs = fi->id;
+   sum_why = "the vertices";
+   /* the vertices, from the first one used on: where in its buffer the program put them does not matter */
+   uint32_t first = d->start, last = d->start + d->count - 1;
+   if (d->index) {
+      union { uint16_t s[1024]; uint32_t l[512]; } ix;
+      const uint8_t *from = sum_bytes(d->index, d->index_offset + (uint64_t)d->start * d->index_size, d->count * d->index_size);
+      if (!from)
+         goto out;
+      copy_uncached(&ix, from, d->count * d->index_size);
+      if (d->index_size == 2) {
+         for (unsigned i = d->count; i-- > 0;)
+            ix.l[i] = ix.s[i];
+      }
+      first = ~0u;
+      last = 0;
+      for (unsigned i = 0; i < d->count; i++) {
+         if ((d->prim == 2 || d->prim == 4) && ix.l[i] == (d->index_size == 4 ? ~0u : 0xffffu))
+            goto out;
+         first = MIN2(first, ix.l[i]);
+         last = MAX2(last, ix.l[i]);
+      }
+      for (unsigned i = 0; i < d->count; i++)
+         ix.l[i] -= first;
+      memcpy(to, ix.l, d->count * 4);
+      to += align(d->count * 4, 8);
+      if (d->base_vertex < 0)
+         goto out;
+      first += d->base_vertex;
+      last += d->base_vertex;
+   }
+   if (vi->ids) {
+      memcpy(to, &first, 4);
+      memcpy(to + 4, &d->base_vertex, 4);
+      to += 8;
+   }
+   for (unsigned i = 0; ve && i < LVMTL_MAX_VB; i++) {
+      if (!(ve->vbmask & (1u << i)))
+         continue;
+      const uint32_t step = ve->vb[i].step, inst = d->instances ? d->instances : 1;
+      const uint64_t a = !ve->vb[i].stride ? 0 : step ? d->base_instance : first;
+      const uint64_t n = !ve->vb[i].stride ? 1 : step ? DIV_ROUND_UP(inst, step) : (uint64_t)last - first + 1;
+      const uint64_t size = (n - 1) * ve->vb[i].stride + ve->vb[i].to - ve->vb[i].from;
+      const uint8_t *from = size + 8 <= (size_t)(end - to)
+                               ? sum_bytes(d->vb[i], d->vb_offset[i] + a * ve->vb[i].stride + ve->vb[i].from, size) : NULL;
+      if (!from)
+         goto out;
+      copy_uncached(to, from, size);
+      memset(to + size, 0, align64(size, 8) - size);
+      const uint32_t used = ve->vb[i].to - ve->vb[i].from;
+      for (uint64_t k = 0; k + 1 < n && used < ve->vb[i].stride; k++)
+         memset(to + k * ve->vb[i].stride + used, 0, ve->vb[i].stride - used);     /* (what nobody set) */
+      to += align64(size, 8);
+   }
+   if (!(to = sum_stage(to, end, vi, d, &d->vs, made, sums, nmade)) || !(to = sum_stage(to, end, fi, d, &d->fs, made, sums, nmade)))
+      goto out;
+   sum = XXH64(room, to - (uint8_t *)room, XXH64(&h, sizeof(h), seed)) | 1;
+out:
+   UNLOCK;
+   return sum;
+}
+
+LVMTL_EXPORT int
+lvmtl_draw_reads(const struct lvmtl_draw *d, const lvmtl_res *r)
+{
+   for (unsigned st = 0; st < 2; st++) {
+      const struct lvmtl_stage *s = st ? &d->fs : &d->vs;
+      for (unsigned i = 0; i < s->ntex; i++) {
+         if (s->tex[i] && s->tex[i]->pr == r->pr)
+            return 1;
+      }
+      for (unsigned i = 0; i < s->nimg && i < 8; i++) {
+         if (s->img[i] && s->img[i]->pr == r->pr)
+            return 1;
+      }
+   }
+   return 0;
 }
 
 static void dispatch_locked(const struct lvmtl_dispatch *d);
@@ -2514,6 +2894,8 @@ dispatch_locked(const struct lvmtl_dispatch *d)
 {
    for (unsigned i = 0; i < d->nyuv; i++)
       yuv_locked(&d->yuv[i]);
+   for (unsigned i = 0; i < d->cs.nimg && i < 8; i++)
+      tex_written(d->cs.img[i]);
    if (d->pyr7 && pyr7_locked(d))
       return;
    mem_order(d->cs.tex, d->cs.ntex);

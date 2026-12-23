@@ -24,6 +24,9 @@ struct lvmtl_api {
 	void (*pass_begin)(const struct lvmtl_pass *);
 	void (*draw)(const struct lvmtl_draw *);
 	void (*pass_end)(void);
+	uint64_t (*draw_sum)(const struct lvmtl_draw *, lvmtl_res *const *, const uint64_t *, unsigned, uint64_t);
+	const char *(*draw_sum_why)(void);
+	int (*draw_reads)(const struct lvmtl_draw *, const lvmtl_res *);
 	void (*flush)(int);
 	void *(*flush_fence)(void);
 	void (*submit)(void *);

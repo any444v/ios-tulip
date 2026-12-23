@@ -260,6 +260,15 @@ void lvmtl_texture_copy_box(lvmtl_res *dst, unsigned dst_level, unsigned dst_sli
 void lvmtl_pass_begin(const struct lvmtl_pass *p);
 void lvmtl_draw(const struct lvmtl_draw *d);
 void lvmtl_pass_end(void);
+/*
+ * Two draws with the same sum (0: not known) make the same pixels of the same pixels: it is made of the state, the vertices,
+ * the parameters, and which picture each texture holds. made[k]: a texture the passes before the draw will have written, and
+ * sums[k] what stands for its picture then (0: not known). seed: goes into the sum.
+ */
+uint64_t lvmtl_draw_sum(const struct lvmtl_draw *d, lvmtl_res *const *made, const uint64_t *sums, unsigned nmade, uint64_t seed);
+const char *lvmtl_draw_sum_why(void);
+/* whether a draw samples a texture, or a view of it */
+int lvmtl_draw_reads(const struct lvmtl_draw *d, const lvmtl_res *r);
 /* copy (blit encoder) between buffers */
 void lvmtl_buffer_copy(lvmtl_res *dst, size_t dst_off, lvmtl_res *src, size_t src_off, size_t size);
 /* flush the GPU work; wait != 0: return when done */

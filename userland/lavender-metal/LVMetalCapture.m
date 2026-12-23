@@ -456,7 +456,16 @@ lv_frame_log(NSArray *passes, NSArray *drawables)
 	fprintf(f, "== %d at %.4f: %lu encoders, %lu drawables\n", no++, now, (unsigned long)passes.count, (unsigned long)drawables.count);
 	for (id enc in passes) {
 		if (![enc isKindOfClass:[LVRenderEncoder class]]) {
-			fprintf(f, "  %s\n", object_getClassName(enc));
+			fprintf(f, "  %s", object_getClassName(enc));
+			if ([enc isKindOfClass:[LVBlitEncoder class]]) {
+				LVBlitEncoder *b = enc;
+				fprintf(f, ": %lu copies, %u to a buffer;", (unsigned long)b->_ops.count, b->_back);
+				for (id<MTLTexture> t in b->_used) {
+					fprintf(f, " %p %lux%lu fmt %lu", (__bridge void *)t, (unsigned long)t.width, (unsigned long)t.height,
+					    (unsigned long)t.pixelFormat);
+				}
+			}
+			fprintf(f, "\n");
 			continue;
 		}
 		LVRenderEncoder *e = enc;

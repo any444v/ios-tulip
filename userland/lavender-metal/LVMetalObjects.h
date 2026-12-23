@@ -134,6 +134,7 @@ NSUInteger lv_bpp(MTLPixelFormat f);
 	BOOL _toldNoShaders;             /* (one line when something draws with it and its functions are not cached) */
 	struct lvmtl_blend_desc _bd;     /* (for a capture) */
 	BOOL _caVertex, _opaque;         /* CoreAnimation's vertex function (matrix: its first buffer, position: attribute 0) */
+	BOOL _plain;            /* its functions write nothing but the target */
 	BOOL _unwanted;         /* its draws are left out (CoreAnimation's luma boost) */
 	const uint8_t *_maps[2];         /* the bytes of _map (NULL: none), and how many image slots the functions take */
 	unsigned _nimg;
@@ -180,6 +181,11 @@ void lv_recs_free(struct lv_recs *r);
 	LVBytes *_bytes;
 	NSMutableArray *_yuvs;           /* textures of pixel format 500 its draws sample: made RGB before the pass */
 	NSMutableArray *_sums;           /* (a capture: what each draw's vertices and indices were when it was encoded) */
+	/* found out by lv_memo_begin before the pass runs */
+	uint8_t *_skip;                  /* lv_covered's answer, a byte a draw */
+	BOOL _skipKnown;                 /* (and _skip NULL: none is covered) */
+	BOOL _out;                       /* nothing of the pass is needed: the picture kept from an earlier frame has it */
+	unsigned _from, _cut;            /* the draws before this one are in that picture; the picture to keep is made after so many (0: no) */
 }
 @property (nonatomic, strong) MTLRenderPassDescriptor *pass;
 @property (nonatomic) NSUInteger draws, gpuDraws;
@@ -189,6 +195,8 @@ void lv_recs_free(struct lv_recs *r);
 @interface LVBlitEncoder : LVObject <MTLBlitCommandEncoder> {
 @public
 	NSMutableArray *_ops;           /* texture copies, run by commit in order with the other encoders' work */
+	NSMutableArray *_used;          /* the textures they read and write */
+	unsigned _back;                 /* how many of them go to memory the CPU reads */
 }
 @end
 
@@ -262,6 +270,10 @@ NSUInteger lv_texture_bytes(MTLTextureDescriptor *d);
 lvmtl_res *lv_canvas_for(const struct lvmtl_api *g, IOSurfaceRef s, MTLPixelFormat format, NSUInteger w, NSUInteger h);
 void lv_canvas_drawn(IOSurfaceRef s, int x, int y, int w, int h);
 void lv_canvas_show(const struct lvmtl_api *g);
+/* the beginning of a frame that is as it was in the last ones (the wallpaper): drawn once, then copied */
+bool lv_memo_begin(const struct lvmtl_api *g, NSArray *passes);
+void lv_memo_cut(const struct lvmtl_api *g);
+void lv_memo_end(void);
 
 /* a draw as recorded; of CoreAnimation's own vertex functions also where its corners are */
 struct lv_rec {
@@ -271,6 +283,7 @@ struct lv_rec {
 	const uint8_t *idx;
 	uint32_t stride;
 	bool opaque;                    /* writes every pixel it covers whatever was there */
+	bool plain;                     /* writes nothing but pixels of the target */
 };
 static inline struct lv_rec *
 lv_rec_at(const struct lv_recs *r, unsigned i)
@@ -279,6 +292,8 @@ lv_rec_at(const struct lv_recs *r, unsigned i)
 }
 /* skip[i] = 1: draw i of a pass on one w x h colour target is covered by later ones */
 unsigned lv_covered(const struct lv_recs *records, int w, int h, uint8_t *skip);
+/* the same into e->_skip, for a pass on one colour target and nothing else */
+void lv_find_covered(LVRenderEncoder *e, int w, int h);
 void lv_frame_log(NSArray *passes, NSArray *drawables);
 extern bool lv_frame_timed;              /* its command buffer now: every pass submitted and waited for by itself */
 void lv_frame_took(unsigned pass, double seconds, id<MTLTexture> target);

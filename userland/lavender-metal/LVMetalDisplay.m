@@ -9,6 +9,8 @@
  *    display does not hold, and CoreAnimation's surface names it (IOSurface value "lv-show": the kernel shows that one).
  * A surface shown before misses the changes since: each has the rectangle it is behind by.
  * Boot-arg lv_metal_canvas=0: drawn into CoreAnimation's surfaces themselves.
+ *  - what a frame begins with, when it is the same as in the frames before (the wallpaper's layers), is kept in a picture
+ *    (lv_memo_begin).
  */
 #import "LVMetalObjects.h"
 #include <math.h>
@@ -211,9 +213,13 @@ struct lv_seen {
 	float m[16];
 };
 
-/* the pixels all of whose area a draw covers, when it is a rectangle along the axes; NO: it is something else */
+/*
+ * The pixels all of whose area a draw covers, when it is a rectangle along the axes; NO: it is something else.
+ * around (not NULL): every pixel it can write (one whose middle is in it), whatever it is; left alone when its corners are
+ * not known.
+ */
 static bool
-lv_rect_of(const struct lv_rec *r, struct lv_box *b, struct lv_seen *seen)
+lv_rect_of(const struct lv_rec *r, struct lv_box *b, struct lv_seen *seen, struct lv_box *around)
 {
 	float x[6], y[6], x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f, corner[6][4];
 	const float *const m = seen->m;
@@ -260,6 +266,9 @@ lv_rect_of(const struct lv_rec *r, struct lv_box *b, struct lv_seen *seen)
 	}
 	if (!(x1 - x0 >= 1) || !(y1 - y0 >= 1) || !(x0 > -30000 && y0 > -30000 && x1 < 30000 && y1 < 30000)) {
 		return false;
+	}
+	if (around != NULL) {
+		*around = (struct lv_box){ (int)floorf(x0 + 0.01f), (int)floorf(y0 + 0.01f), (int)ceilf(x1 - 0.01f), (int)ceilf(y1 - 0.01f) };
 	}
 	/* each triangle three of the corners, the two leaving out opposite ones */
 	unsigned missing[2];
@@ -308,17 +317,15 @@ lv_covered(const struct lv_recs *records, int w, int h, uint8_t *skip)
 			b.x1 = MIN(b.x1, d->scissor[0] + d->scissor[2]);
 			b.y1 = MIN(b.y1, d->scissor[1] + d->scissor[3]);
 		}
-		struct lv_box q;
+		struct lv_box q, around = b;
 		/* (nothing over it that could cover it, and it covers nothing itself: where it is does not matter) */
-		const bool rect = r->matrix != NULL && (nover > 0 || r->opaque) && lv_rect_of(r, &q, &seen);
-		if (rect) {             /* (its edge pixels too: those it covers in part) */
-			b.x0 = MAX(b.x0, q.x0 - 1);
-			b.y0 = MAX(b.y0, q.y0 - 1);
-			b.x1 = MIN(b.x1, q.x1 + 1);
-			b.y1 = MIN(b.y1, q.y1 + 1);
-		}
+		const bool rect = r->matrix != NULL && (nover > 0 || r->opaque) && lv_rect_of(r, &q, &seen, &around);
+		b.x0 = MAX(b.x0, around.x0);
+		b.y0 = MAX(b.y0, around.y0);
+		b.x1 = MIN(b.x1, around.x1);
+		b.y1 = MIN(b.y1, around.y1);
 		skip[i] = 0;
-		for (unsigned k = 0; k < nover && r->matrix != NULL; k++) {
+		for (unsigned k = 0; k < nover && r->plain; k++) {
 			skip[i] |= b.x0 >= over[k].x0 && b.y0 >= over[k].y0 && b.x1 <= over[k].x1 && b.y1 <= over[k].y1;
 		}
 		if (skip[i]) {
@@ -359,4 +366,369 @@ lv_covered(const struct lv_recs *records, int w, int h, uint8_t *skip)
 		over[to] = q;
 	}
 	return n;
+}
+
+void
+lv_find_covered(LVRenderEncoder *e, int w, int h)
+{
+	static int cover = -1;
+	if (cover < 0) {
+		cover = lv_bootarg("lv_metal_cover", 1);        /* (0: every draw is made, also those nothing shows of) */
+	}
+	if (e->_skipKnown || !cover) {
+		return;
+	}
+	e->_skipKnown = YES;
+	e->_skip = malloc(e->_recs.n + 1);
+	if (e->_skip != NULL && lv_covered(&e->_recs, w, h, e->_skip) == 0) {
+		free(e->_skip);
+		e->_skip = NULL;
+	}
+}
+
+/*
+ * The beginning of a frame. The home screen's wallpaper is six layers over each other, 14 of a frame's 23 ms of GPU time while
+ * a page moves over it, and the same in every frame. So: a frame's draws on the canvas are summed up, from an opaque
+ * rectangle that covers all they touch, to the first one whose pixels cannot be told beforehand (it reads the target, a
+ * surface others write, ...). As many of them as the last frame began with too are drawn once more, and the canvas is copied to a picture
+ * of its own; frames that begin so copy that picture back in their place.
+ * A layer that is made in another texture first is summed as that texture's picture. Its pass is left out when nothing else needs it.
+ * Boot-arg lv_metal_memo=0: every frame is drawn whole; 2: each eighth is, and compared with the picture (slow); + 4: what is done,
+ * line by line in /private/var/tmp/lvmemo.txt. In place of the boot-arg: environment LVMTL_MEMO; "f": the number is read from
+ * /private/var/tmp/lvmemo every second.
+ */
+#define LV_POINTS 64
+#define LV_MADE 16
+struct lv_point {
+	uint64_t sum;           /* of this draw and all before it */
+	int64_t px;             /* how many pixels they write */
+	unsigned pass, draw;
+};
+struct lv_walk {
+	struct lv_box box;      /* all of it is in here */
+	unsigned n;
+	struct lv_point p[LV_POINTS];
+};
+static os_unfair_lock memo_lock = OS_UNFAIR_LOCK_INIT;
+static struct {
+	lvmtl_res *res;
+	bool ok, compare;
+	uint64_t sum;           /* the picture's */
+	struct lv_box box;
+	unsigned used, wait;    /* frames that had use of it; frames to go before another one is made */
+} memo;
+static FILE *memo_file;
+
+static int
+lv_memo_mode(void)
+{
+	static int mode = -1;
+	static bool ask;
+	static CFAbsoluteTime last;
+	if (mode < 0) {
+		const char *e = getenv("LVMTL_MEMO");
+		ask = e != NULL && *e == 'f';
+		mode = e != NULL && !ask ? atoi(e) : lv_bootarg("lv_metal_memo", 1);
+	}
+	if (ask && CFAbsoluteTimeGetCurrent() - last > 1) {
+		last = CFAbsoluteTimeGetCurrent();
+		FILE *f = fopen("/private/var/tmp/lvmemo", "r");
+		if (f != NULL) {
+			if (fscanf(f, "%d", &mode) != 1 || mode < 0) {
+				mode = 1;
+			}
+			fclose(f);
+		}
+	}
+	return mode;
+}
+
+static inline int64_t
+lv_box_px(struct lv_box b)
+{
+	return (int64_t)MAX(b.x1 - b.x0, 0) * MAX(b.y1 - b.y0, 0);
+}
+
+static inline struct lv_box
+lv_box_cut(struct lv_box a, struct lv_box b)
+{
+	return (struct lv_box){ MAX(a.x0, b.x0), MAX(a.y0, b.y0), MIN(a.x1, b.x1), MIN(a.y1, b.y1) };
+}
+
+/* the texture of a pass on one colour target and nothing else, nil: it is another kind of pass */
+static LVTexture *
+lv_only_target(LVRenderEncoder *e)
+{
+	MTLRenderPassDescriptor *p = e.pass;
+	MTLRenderPassColorAttachmentDescriptor *a = p.colorAttachments[0];
+	id t = a.texture;
+	if (![t isKindOfClass:[LVTexture class]] || a.resolveTexture != nil || a.level != 0 || a.slice != 0 || a.depthPlane != 0 ||
+	    p.depthAttachment.texture != nil || p.stencilAttachment.texture != nil) {
+		return nil;
+	}
+	for (NSUInteger i = 1; i < LVMTL_MAX_COLOR; i++) {
+		if (p.colorAttachments[i].texture != nil) {
+			return nil;
+		}
+	}
+	return t;
+}
+
+/* the points up to where it ends; what ended it, for the log */
+static const char *
+lv_memo_walk(const struct lvmtl_api *g, NSArray *passes, struct lv_walk *w)
+{
+	const struct lv_box all = { 0, 0, (int)canvas_w, (int)canvas_h };
+	lvmtl_res *made[LV_MADE] = { canvas };          /* (sum 0: a draw that samples it is not known) */
+	uint64_t sums[LV_MADE] = { 0 }, sum = 1;
+	int64_t px = 0;
+	unsigned nmade = 1, pass = 0;
+	struct lv_seen seen = { .matrix = NULL };
+	w->n = 0;
+	for (id enc in passes) {
+		const unsigned at = pass++;
+		LVRenderEncoder *const e = enc;
+		LVTexture *const t = [enc isKindOfClass:[LVRenderEncoder class]] ? lv_only_target(e) : nil;
+		if (t == nil || t->_gpu == NULL) {
+			return "not a pass on one texture";
+		}
+		MTLRenderPassColorAttachmentDescriptor *a = e.pass.colorAttachments[0];
+		const unsigned n = e->_recs.n;
+		bool known = true;
+		for (LVTexture *y in e->_yuvs) {        /* (else its picture is made anew right before the pass) */
+			known &= y->_yuvMade && !y->_gpuShared && y->_yuvSeed == IOSurfaceGetSeed(y->_iosurface);
+		}
+		if (!t->_canvas) {
+			unsigned k = 0;
+			while (k < nmade && made[k] != t->_gpu) {
+				k++;
+			}
+			if (k == LV_MADE) {
+				return "too many textures";
+			}
+			if (k == nmade) {
+				made[nmade++] = t->_gpu;
+			}
+			const MTLClearColor c = a.clearColor;
+			uint64_t s = 0;
+			known &= t->_parent == nil && !t->_inBuffer && t->_iosurface == NULL && a.loadAction == MTLLoadActionClear;
+			if (known) {
+				const double what[] = { t.width, t.height, t.pixelFormat, c.red, c.green, c.blue, c.alpha };
+				s = 0x9e3779b97f4a7c15ull;
+				for (unsigned i = 0; i < sizeof(what) / sizeof(what[0]); i++) {
+					uint64_t bits;
+					memcpy(&bits, &what[i], 8);
+					s = (s ^ bits) * 0xff51afd7ed558ccdull;
+					s ^= s >> 32;
+				}
+				s |= 1;
+			}
+			for (unsigned i = 0; i < n && s != 0; i++) {
+				s = g->draw_sum(&lv_rec_at(&e->_recs, i)->d, made, sums, nmade, s);
+			}
+			sums[k] = s;
+			continue;
+		}
+		if (!known || a.loadAction == MTLLoadActionClear) {
+			return "a clear, or a surface that changed";
+		}
+		lv_find_covered(e, all.x1, all.y1);
+		for (unsigned i = 0; i < n; i++) {
+			if (e->_skip != NULL && e->_skip[i]) {
+				continue;
+			}
+			const struct lv_rec *r = lv_rec_at(&e->_recs, i);
+			const int *sc = r->d.scissor;
+			struct lv_box in = sc[2] > 0 ? lv_box_cut(all, (struct lv_box){ sc[0], sc[1], sc[0] + sc[2], sc[1] + sc[3] }) : all;
+			struct lv_box q = { 0 }, around = { 0 };        /* (around: of an edge's many triangles nothing, they are thin) */
+			const bool rect = r->matrix != NULL && lv_rect_of(r, &q, &seen, &around);
+			if (px == 0) {
+				if (lv_box_px(in) < 500000) {
+					return "a small one";
+				}
+				if (!rect || !r->opaque || q.x0 > in.x0 || q.y0 > in.y0 || q.x1 < in.x1 || q.y1 < in.y1) {
+					static char why[128];
+					snprintf(why, sizeof(why), "begins with draw %u.%u: %u vertices, %s, %d,%d %d,%d in %d,%d %d,%d", at, i, r->d.count, r->opaque ?
+					    "opaque" : "not opaque", q.x0, q.y0, q.x1, q.y1, in.x0, in.y0, in.x1, in.y1);
+					return why;
+				}
+				w->box = in;
+			} else if (in.x0 < w->box.x0 || in.y0 < w->box.y0 || in.x1 > w->box.x1 || in.y1 > w->box.y1) {
+				return "a draw outside";
+			}
+			sum = g->draw_sum(&r->d, made, sums, nmade, sum);
+			if (sum == 0 || w->n == LV_POINTS) {
+				return sum == 0 && g->draw_sum_why != NULL ? g->draw_sum_why() : "enough";
+			}
+			px += lv_box_px(lv_box_cut(in, around));
+			w->p[w->n++] = (struct lv_point){ sum, px, at, i };
+		}
+	}
+	return "the end";
+}
+
+/* whether a pass whose picture only the draws up to `to` sample can be left out: another pass starts its texture anew */
+static bool
+lv_memo_spare(const struct lvmtl_api *g, NSArray *passes, unsigned at, const struct lv_point *to)
+{
+	LVTexture *const t = lv_only_target(passes[at]);
+	if (t == nil || t->_parent != nil || t->_iosurface != NULL || t->_inBuffer) {
+		return false;
+	}
+	for (unsigned i = at + 1; i < passes.count; i++) {
+		LVRenderEncoder *const e = passes[i];
+		if ([passes[i] isKindOfClass:[LVBlitEncoder class]]) {
+			for (LVTexture *used in ((LVBlitEncoder *)passes[i])->_used) {
+				if (used == t || ([used isKindOfClass:[LVTexture class]] && used->_parent == t)) {
+					return false;
+				}
+			}
+			continue;
+		}
+		if (![e isKindOfClass:[LVRenderEncoder class]]) {
+			return false;           /* (a kernel: not looked into) */
+		}
+		LVTexture *const other = lv_only_target(e);
+		if (other == nil || other->_parent == t) {
+			return false;
+		}
+		const unsigned from = !other->_canvas || i > to->pass ? 0 : i == to->pass ? to->draw + 1 : e->_recs.n;
+		for (unsigned k = from; k < e->_recs.n; k++) {
+			if (g->draw_reads(&lv_rec_at(&e->_recs, k)->d, t->_gpu)) {
+				return false;
+			}
+		}
+		if (other->_gpu == t->_gpu) {
+			return e.pass.colorAttachments[0].loadAction != MTLLoadActionLoad;
+		}
+	}
+	return false;
+}
+
+/* what the frame begins with, before its passes run; true: lv_memo_end when they have */
+bool
+lv_memo_begin(const struct lvmtl_api *g, NSArray *passes)
+{
+	static struct lv_walk walks[2];
+	static unsigned turn;
+	if (canvas == NULL || g->draw_sum == NULL || g->draw_reads == NULL || passes.count == 0) {
+		return false;
+	}
+	if (!os_unfair_lock_trylock(&memo_lock)) {
+		return false;
+	}
+	const int mode = lv_memo_mode();
+	struct lv_walk *const w = &walks[turn & 1], *const was = &walks[~turn & 1];
+	if ((mode & 3) == 0) {
+		memo.ok = false;
+		os_unfair_lock_unlock(&memo_lock);
+		return false;
+	}
+	const char *const ended = lv_memo_walk(g, passes, w);
+	if ((mode & 4) != 0 && memo_file == NULL) {
+		memo_file = fopen("/private/var/tmp/lvmemo.txt", "w");
+	}
+	if (w->n == 0) {
+		if ((mode & 4) != 0 && memo_file != NULL) {
+			fprintf(memo_file, "%.3f: %s\n", CFAbsoluteTimeGetCurrent(), ended);
+			fflush(memo_file);
+		}
+		os_unfair_lock_unlock(&memo_lock);
+		return false;
+	}
+	turn++;
+	const int64_t area = lv_box_px(w->box);
+	int hit = -1, cut = -1;
+	for (unsigned i = 0; i < w->n && memo.ok; i++) {
+		if (w->p[i].sum == memo.sum) {
+			hit = (int)i;
+		}
+	}
+	unsigned same = 0;
+	while (same < w->n && same < was->n && w->p[same].sum == was->p[same].sum) {
+		same++;
+	}
+	memo.wait -= memo.wait > 0;
+	if (same > 0 && memo.wait == 0 && w->p[same - 1].px * 4 >= 9 * area && (hit < 0 || w->p[same - 1].px >= w->p[hit].px + area)) {
+		cut = (int)same - 1;
+	}
+	if ((mode & 4) != 0 && memo_file != NULL) {
+		fprintf(memo_file, "%.3f: %u draws of %d,%d %dx%d, %.1f layers, %u as before (%.1f); copied %d, kept %d; then %s\n",
+		    CFAbsoluteTimeGetCurrent(), w->n, w->box.x0, w->box.y0, w->box.x1 - w->box.x0, w->box.y1 - w->box.y0,
+		    (double)w->p[w->n - 1].px / area, same, same > 0 ? (double)w->p[same - 1].px / area : 0, hit, cut, ended);
+		fflush(memo_file);
+	}
+	if (hit >= 0) {
+		const struct lv_point *const to = &w->p[hit];
+		memo.used++;
+		memo.compare = (mode & 2) != 0 && memo.used % 8 == 1;
+		if (memo.compare) {
+			((LVRenderEncoder *)passes[to->pass])->_cut = to->draw + 1;
+			return true;
+		}
+		for (unsigned i = 0; i < to->pass; i++) {
+			LVRenderEncoder *const e = passes[i];
+			e->_out = lv_only_target(e)->_canvas || lv_memo_spare(g, passes, i, to);
+		}
+		((LVRenderEncoder *)passes[to->pass])->_from = to->draw + 1;
+		g->texture_copy_box(canvas, 0, 0, (unsigned)w->box.x0, (unsigned)w->box.y0, memo.res, 0, 0, (unsigned)w->box.x0,
+		    (unsigned)w->box.y0, (unsigned)(w->box.x1 - w->box.x0), (unsigned)(w->box.y1 - w->box.y0));
+	}
+	if (cut >= 0) {
+		if (memo.res == NULL) {
+			memo.res = g->texture_create(MTLPixelFormatBGRA8Unorm, MTLTextureType2D, canvas_w, canvas_h, 1, 1, 1,
+			    (unsigned)(MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget));
+		}
+		if (memo.res != NULL) {
+			memo.wait = memo.used < 3 ? 20 : 0;     /* (pictures of no use, one after the other: not in every frame) */
+			memo.used = 0;
+			memo.ok = memo.compare = false;
+			memo.sum = w->p[cut].sum;
+			memo.box = w->box;
+			((LVRenderEncoder *)passes[w->p[cut].pass])->_cut = w->p[cut].draw + 1;
+		}
+	}
+	return true;
+}
+
+/* the canvas has what the picture is to have: kept, or (lv_metal_memo=2) looked at */
+void
+lv_memo_cut(const struct lvmtl_api *g)
+{
+	const unsigned x = (unsigned)memo.box.x0, y = (unsigned)memo.box.y0, w = (unsigned)memo.box.x1 - x, h = (unsigned)memo.box.y1 - y;
+	if (!memo.compare) {
+		g->texture_copy_box(memo.res, 0, 0, x, y, canvas, 0, 0, x, y, w, h);
+		memo.ok = true;
+		return;
+	}
+	static unsigned looked, wrong;
+	uint32_t *const a = malloc((size_t)w * h * 8), *const b = a + (size_t)w * h;
+	if (a == NULL) {
+		return;
+	}
+	g->texture_download(canvas, 0, 0, x, y, w, h, a, w * 4);
+	g->texture_download(memo.res, 0, 0, x, y, w, h, b, w * 4);
+	size_t differ = 0, at = 0;
+	for (size_t i = 0; i < (size_t)w * h; i++) {
+		if (a[i] != b[i]) {
+			at = differ++ == 0 ? i : at;
+		}
+	}
+	looked++;
+	wrong += differ != 0;
+	if (memo_file != NULL && (differ != 0 || looked % 8 == 0)) {
+		fprintf(memo_file, "compared %u, %u of them not the same; now %zu pixels of %ux%u", looked, wrong, differ, w, h);
+		if (differ != 0) {
+			fprintf(memo_file, ", first %zu,%zu: %08x, kept %08x", x + at % w, y + at / w, a[at], b[at]);
+		}
+		fprintf(memo_file, "\n");
+		fflush(memo_file);
+	}
+	free(a);
+}
+
+void
+lv_memo_end(void)
+{
+	os_unfair_lock_unlock(&memo_lock);
 }
