@@ -148,4 +148,5 @@ assert "lavender_gpu_power_cycle()" in adreno and "va_whose(uint64_t address)" i
 assert "topaz_surface_drawn(s.s, 100)" in Path("iokit/Kernel/arm/LavenderM2Scaler.cpp").read_text(), "2037 scaler wait missing!"
 assert "sweet_drawable_eligible(s, props)" in Path("iokit/Kernel/arm/SweetSurface.cpp").read_text(), "2038 app drawables missing!"
 assert "bool readOnly, bool avoidSync)" in Path("iokit/Kernel/arm/SweetSurface.cpp").read_text(), "2039 surface lock wait missing!"
-print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2039 (dual boot)")
+assert "lv_sandbox_vnode_check_access," in Path("bsd/kern/sweet_amfi.c").read_text(), "2040 container root missing!"
+print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2040 (dual boot)")

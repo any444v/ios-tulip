@@ -1,0 +1,71 @@
+tulip 2040: an app cannot write in the root of its container, as access() tells it
+
+There is no sandbox here, and access(W_OK) on Containers/Data/Application and on an app's container in it said yes. The Coherence
+framework (drawings in Notes and wherever PaperKit is) finds the container of a file by going up from it as long as the folder can
+be written: it came out two folders too high, tried to make Containers/Data/tmp/com.apple.coherence and ended the app ("Fatal
+error: 'try!' expression unexpectedly raised an error"). A note with a drawing in it closed Notes each time it was opened.
+Now the "Sandbox" policy says no there to programs of an .app or .appex, as an iPhone does. Boot-arg lv_container_root=0: as before.
+
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index 30d830e..207031a 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -28,6 +28,8 @@
+ #include <libkern/amfi/amfi.h>
+ #include <mach/kern_return.h>
+ #include <sys/codesign.h>
++#include <sys/kauth.h>
++#include <sys/malloc.h>
+ #include <sys/mount.h>
+ #include <sys/priv.h>
+ #include <sys/proc.h>
+@@ -485,9 +487,49 @@ sweet_sandbox_priv_grant(kauth_cred_t cred __unused, int priv)
+ 	return EPERM;
+ }
+ 
++/*
++ * tulip (2040): access(W_OK) on an app's container itself, and on what is above it, is refused as an iPhone's sandbox does: an app
++ * writes in the container's Documents, Library and tmp only. Coherence (drawings in Notes) looks for the container by going up from
++ * a file as long as the folder can be written, came out in Containers/Data, and Notes died of the tmp it had no right to make there.
++ * Boot-arg lv_container_root=0: as before.
++ */
++static TUNABLE(bool, lv_container_root, "lv_container_root", true);
++
++static int
++lv_sandbox_vnode_check_access(kauth_cred_t cred, struct vnode *vp, struct label *label __unused, int mask)
++{
++	static const char data[] = "/private/var/mobile/Containers/Data/";
++
++	if (!lv_container_root || (mask & VWRITE) == 0 || !vnode_isdir(vp) || kauth_cred_getuid(cred) == 0) {
++		return 0;
++	}
++	char *path = zalloc(ZV_NAMEI);
++	int len = MAXPATHLEN;
++	bool no = false;
++	if (vn_getpath(vp, path, &len) == 0 && strncmp(path, data, sizeof(data) - 1) == 0) {
++		/* "Application" or "Application/UUID" (PluginKitPlugin the same): nothing below them */
++		const char *const kind = path + sizeof(data) - 1, *const id = strchr(kind, '/');
++		no = id == NULL || strchr(id + 1, '/') == NULL;
++	}
++	if (no) {
++		/* apps and their extensions only: the container manager and installd have to write there */
++		vnode_t exe = proc_getexecutablevnode(current_proc());
++		no = false;
++		if (exe != NULLVP) {
++			len = MAXPATHLEN;
++			no = vn_getpath(exe, path, &len) == 0 && (strnstr(path, ".app/", MAXPATHLEN) != NULL ||
++			    strnstr(path, ".appex/", MAXPATHLEN) != NULL);
++			vnode_put(exe);
++		}
++	}
++	zfree(ZV_NAMEI, path);
++	return no ? EPERM : 0;
++}
++
+ static const struct mac_policy_ops sweet_sandbox_mac_ops = {
+ 	.mpo_policy_syscall = sweet_sandbox_syscall,
+ 	.mpo_priv_grant = sweet_sandbox_priv_grant,
++	.mpo_vnode_check_access = lv_sandbox_vnode_check_access,
+ };
+ 
+ static struct mac_policy_conf sweet_sandbox_mac_conf = {
