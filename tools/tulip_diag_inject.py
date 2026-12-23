@@ -147,4 +147,5 @@ adreno = Path("iokit/Kernel/arm/TopazAdreno.cpp").read_text()
 assert "lavender_gpu_power_cycle()" in adreno and "va_whose(uint64_t address)" in adreno, "2034-2035 GPU faults missing!"
 assert "topaz_surface_drawn(s.s, 100)" in Path("iokit/Kernel/arm/LavenderM2Scaler.cpp").read_text(), "2037 scaler wait missing!"
 assert "sweet_drawable_eligible(s, props)" in Path("iokit/Kernel/arm/SweetSurface.cpp").read_text(), "2038 app drawables missing!"
-print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2038 (dual boot)")
+assert "bool readOnly, bool avoidSync)" in Path("iokit/Kernel/arm/SweetSurface.cpp").read_text(), "2039 surface lock wait missing!"
+print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2039 (dual boot)")

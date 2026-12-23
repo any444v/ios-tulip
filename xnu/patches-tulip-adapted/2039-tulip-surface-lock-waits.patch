@@ -1,0 +1,68 @@
+tulip 2039: the task that has the GPU draw into a surface waits for that before it writes there with the processor
+
+IOSurfaceLock waited for the GPU when another task locked the surface, or to read. A lock for writing by the task that draws did
+not: eagl moves the seed so, once a frame. WebKit clears an image's surface with the GPU and then puts the pixels there with the
+processor; the clear came last now and then, and the picture was empty (WebGL's image_bitmap_from_image_data tests; any page with
+putImageData). Now every lock waits but one with kIOSurfaceLockAvoidSync, which eagl asks for (lavender-gpu/patch_avoidsync.py);
+surfaces of the GPU pool are waited for as well, and what the processor writes there is pushed out before the GPU's next work.
+
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 9e55a95..c5014cc 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -110,6 +110,7 @@ enum {
+ #define SWEET_SURFACE_STATE_BULK        0x30    /* 0x70 bytes of bulk attachments */
+ #define SWEET_SURFACE_BULK_SIZE         0x70
+ #define kIOSurfaceLockReadOnly          0x1
++#define kIOSurfaceLockAvoidSync         0x2
+ 
+ static IOLock       *sweet_surface_lock;
+ static SweetSurface *sweet_surface_table[SWEET_SURFACE_MAX_ID];
+@@ -2262,8 +2263,14 @@ lv_fresh_note(SweetSurface *s, const char *what, uint32_t fence)
+ 	    what, s->id, s->width, s->height, name, proc_selfpid(), s->gpuWriter, fence, s->freshFence, s->gpuPool, s->wrapped);
+ }
+ 
++/*
++ * tulip (2039): the task that has the GPU draw waits too, when it writes with the processor. WebKit clears an image's surface with
++ * the GPU, then puts the pixels there by hand: the clear came after them now and then, and the picture was empty. Surfaces of the
++ * GPU pool are waited for as well (their memory is not in the cache). kIOSurfaceLockAvoidSync: the writer's own lock that only
++ * moves the seed (eagl, once a frame), as before.
++ */
+ static void
+-lv_surface_fresh(SweetSurface *s, bool readOnly)
++lv_surface_fresh(SweetSurface *s, bool readOnly, bool avoidSync)
+ {
+ 	uint32_t fence = s->drawn;
+ 
+@@ -2275,10 +2282,15 @@ lv_surface_fresh(SweetSurface *s, bool readOnly)
+ 		lv_fresh_on = 1;
+ 		(void)PE_parse_boot_argn("lv_surf_inval", &lv_fresh_on, sizeof(lv_fresh_on));
+ 	}
+-	if (!lv_fresh_on || s->gpuWriter == 0 || (s->gpuWriter == proc_selfpid() && !readOnly) || s->gpuPool || s->wrapped ||
++	if (!lv_fresh_on || s->gpuWriter == 0 || (s->gpuWriter == proc_selfpid() && !readOnly && avoidSync) ||
+ 	    fence == 0 || fence == s->freshFence) {
+ 		return;
+ 	}
++	if (s->gpuPool || s->wrapped) {
++		(void)topaz_surface_drawn(s, 100);
++		s->freshFence = fence;
++		return;
++	}
+ 	uint64_t t0 = mach_absolute_time(), t1, t2, ns;
+ 	(void)topaz_surface_drawn(s, 100);
+ 	t1 = mach_absolute_time();
+@@ -2321,9 +2333,11 @@ IOSurfaceRootUserClient::trapLock(void *id, void *options, void *seedOut,
+ 	if (s == NULL) {
+ 		return kIOReturnNotFound;
+ 	}
+-	lv_surface_fresh(s, ((uintptr_t)options & kIOSurfaceLockReadOnly) != 0);       /* lavender: mk_gpuwinval.py */
+-	if (!((uintptr_t)options & kIOSurfaceLockReadOnly) && s->gpuWriter != proc_selfpid()) {
+-		s->lvOtherWrites++;     /* lavender (mk_pushlazy.py): somebody else may write it with the CPU */
++	const bool readOnly = ((uintptr_t)options & kIOSurfaceLockReadOnly) != 0;
++	const bool avoidSync = ((uintptr_t)options & kIOSurfaceLockAvoidSync) != 0;
++	lv_surface_fresh(s, readOnly, avoidSync);       /* lavender: mk_gpuwinval.py */
++	if (!readOnly && (s->gpuWriter != proc_selfpid() || !avoidSync)) {
++		s->lvOtherWrites++;     /* lavender (mk_pushlazy.py): the CPU may write it now (tulip 2039: the GPU's own task, too) */
+ 	}
+ 	IOReturn ret = sweet_surface_seed_out(s, seedOut, false);
+ 	s->release();
