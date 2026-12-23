@@ -1,0 +1,224 @@
+tulip 2042: an app's drawable goes to the GPU pool when it gets its name
+
+2038 looked for the name "CAMetalLayer Display Drawable" among the properties a surface is made with. CoreAnimation gives the name a
+moment later, as the surface's first value (IOSurfaceCreate, then IOSurfaceSetValue), so that no drawable was ever found: the
+processor composed each frame of a game (osu!: 19 ms a frame, 22 frames a second). Now the name's arrival has the new surface's
+memory changed for the pool's, at the same address in the task: nobody else has the surface yet, and nothing is drawn. If the pool is
+full (lv_drawable_mb=96) or something is not as expected, the surface stays as it was made.
+
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index c5014cc..2dad983 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -47,6 +47,9 @@
+ #include <libkern/c++/OSUnserialize.h>
+ #include <libkern/c++/OSSerialize.h>
+ #include <sys/proc.h>
++__BEGIN_DECLS
++#include <mach/mach_vm.h>               /* tulip: 2042 */
++__END_DECLS
+ static void lv_fresh_note(SweetSurface *s, const char *what, uint32_t fence);  /* lavender: mk_gpuwinval.py */
+ static void lv_pool_mark(SweetSurface *s);                                      /* lavender: mk_gpuwinval.py */
+ 
+@@ -860,22 +863,38 @@ static IOReturn sweet_surface_use_task_memory(SweetSurface *s, task_t task, uint
+  * their size: the MDP scales. The pool is 224 MB and the camera's buffers come from it too, so they get lv_drawable_mb=96 of it.
+  */
+ static bool
+-sweet_drawable_eligible(const SweetSurface *s, OSDictionary *props)
++sweet_drawable_name(OSObject *value)
++{
++	OSString *name = OSDynamicCast(OSString, value);
++	return name != NULL && strncmp(name->getCStringNoCopy(), "CAMetalLayer", 12) == 0;
++}
++
++static bool
++sweet_drawable_fits(const SweetSurface *s)
+ {
+ 	static uint32_t most = ~0u;
+ 	if (most == ~0u) {
+ 		most = 96;
+ 		PE_parse_boot_argn("lv_drawable_mb", &most, sizeof(most));
+ 	}
+-	OSString *name = OSDynamicCast(OSString, props->getObject("IOSurfaceName"));
+-	return name != NULL && strncmp(name->getCStringNoCopy(), "CAMetalLayer", 12) == 0 && s->pixelFormat == 0x42475241u &&
++	return s->pixelFormat == 0x42475241u &&
+ 	       s->bytesPerElement == 4 && s->planeCount <= 1 && s->elementWidth == 1 && s->elementHeight == 1 &&
+ 	       (uint64_t)s->width * s->height >= 200000 && s->width <= 2560 && s->height <= 2560 &&
+ 	       (uint64_t)sweet_drawable_bytes + s->allocSize + 64ull * s->bytesPerRow <= ((uint64_t)most << 20);
+ }
+ 
++static void
++sweet_drawable_count(const SweetSurface *s)
++{
++	static uint32_t told;
++	const SInt64 all = OSAddAtomic64((SInt64)s->poolSize, &sweet_drawable_bytes) + (SInt64)s->poolSize;
++	if (told++ < 12) {
++		IOLog("SWEET SURF: a %ux%u drawable from the GPU pool (%lld MB of it are drawables)\n", s->width, s->height, all >> 20);
++	}
++}
++
+ static bool
+-sweet_gpu_pool_eligible(const SweetSurface *s, OSDictionary *props, bool *drawable)
++sweet_gpu_pool_on(void)
+ {
+ 	static int gpu = -1;
+ 	if (gpu < 0) {
+@@ -886,6 +905,13 @@ sweet_gpu_pool_eligible(const SweetSurface *s, OSDictionary *props, bool *drawab
+ 			gpu = 0;
+ 		}
+ 	}
++	return gpu != 0;
++}
++
++static bool
++sweet_gpu_pool_eligible(const SweetSurface *s, OSDictionary *props, bool *drawable)
++{
++	const bool gpu = sweet_gpu_pool_on();
+ 	/*
+ 	 * lavender (mk_fbyuv.py): mediaserverd's two-plane 4:2:0 frames of a camera preview size (the rotated preview the
+ 	 * display shows) come from the pool too: contiguous, the MDP's VIG1 scans them (lv_cam_pool=0: no).
+@@ -926,7 +952,7 @@ sweet_gpu_pool_eligible(const SweetSurface *s, OSDictionary *props, bool *drawab
+ 			return true;
+ 		}
+ 	}
+-	if (gpu && sweet_drawable_eligible(s, props)) {
++	if (gpu && sweet_drawable_name(props->getObject("IOSurfaceName")) && sweet_drawable_fits(s)) {
+ 		*drawable = true;
+ 		return true;
+ 	}
+@@ -1150,6 +1176,7 @@ class IOSurfaceRootUserClient : public IOUserClient {
+ 	IOReturn create(IOExternalMethodArguments *args);
+ 	IOReturn wrapClient(uint32_t selector, IOExternalMethodArguments *args);
+ 	IOReturn valueCall(uint32_t selector, IOExternalMethodArguments *args);
++	void drawableToPool(SweetSurface *s);           /* tulip: 2042 */
+ 	IOReturn bulkAttachments(IOExternalMethodArguments *args);
+ 
+ public:
+@@ -1483,12 +1510,7 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 			s->poolSize = take;
+ 			s->drawable = drawable;
+ 			if (drawable) {
+-				OSAddAtomic64((SInt64)take, &sweet_drawable_bytes);
+-				static uint32_t told;
+-				if (told++ < 12) {
+-					IOLog("SWEET SURF: a %ux%u drawable from the GPU pool (%lld MB of it are drawables)\n", s->width,
+-					    s->height, sweet_drawable_bytes >> 20);
+-				}
++				sweet_drawable_count(s);
+ 			}
+ 			for (uint64_t i = 0; i < take; i += 8) {
+ 				*(volatile uint64_t *)((uint8_t *)va + i) = 0;
+@@ -1752,6 +1774,86 @@ sweet_reply_seed(IOExternalMethodArguments *args, uint32_t seed)
+ 	return kIOReturnSuccess;
+ }
+ 
++/*
++ * tulip (2042): CoreAnimation makes a drawable and then gives it its name (CA::SurfaceUtil::CAIOSurfaceCreate), so that 2038's look
++ * at what the surface is made with found none: the processor composed every frame of a game, 19 ms each. Here the name has come, the
++ * surface's first value, right after the surface was made: nobody but this task has it, and nothing is in it. Its memory is changed
++ * for the pool's, at the same address in the task. If something is not as expected, it stays as it was made.
++ */
++void
++IOSurfaceRootUserClient::drawableToPool(SweetSurface *s)
++{
++	if (!sweet_gpu_pool_on() || s->gpuPool || s->wrapped || s->scanoutPhys != 0 || s->scanoutSlot >= 0 || s->memory == NULL ||
++	    s->drawn != 0 || s->offset != 0 || !sweet_drawable_fits(s)) {
++		return;
++	}
++	const uint64_t len = s->allocSize, take = len + 64ull * s->bytesPerRow;         /* (as in create) */
++	void *va = NULL;
++	uint64_t pa = topaz_gpu_pool_alloc(take, &va);
++	IOMemoryDescriptor *md = pa != 0 ? topaz_gpu_pool_md(pa, len) : NULL;
++	bool moved = false;
++	if (md != NULL) {
++		for (uint64_t i = 0; i < take; i += 8) {
++			*(volatile uint64_t *)((uint8_t *)va + i) = 0;
++		}
++		__asm__ volatile ("dsb sy" ::: "memory");
++		IOLockLock(fLock);
++		SweetSurfaceRef *ref = findRef(s->id, NULL);
++		IOLockLock(sweet_surface_lock);
++		const bool alone = sweet_surface_table[s->id] == s && sweet_surface_users[s->id] == 1 && s->kernelMap == NULL;
++		IOLockUnlock(sweet_surface_lock);
++		IOMemoryMap *was = alone && ref != NULL && ref->surface == s && ref->count == 1 ? ref->data : NULL;
++		const mach_vm_address_t at = was != NULL ? was->getAddress() : 0;
++		if (at != 0 && was->getLength() >= len) {
++			IOMemoryMap *now = md->createMappingInTask(fTask, at, kIOMapOverwrite | kIOMapDefaultCache, 0, len);
++			if (now != NULL && now->getAddress() == at) {
++				if (was->getLength() > len) {           /* (a buffer set aside is larger than the surface) */
++					(void)mach_vm_deallocate(was->fAddressMap, at + len, was->getLength() - len);
++				}
++				now->fOptions &= ~kIOMapOverwrite;      /* the addresses are this mapping's to give back ... */
++				was->taskDied();                        /* ... and not the old one's any more */
++				ref->data = now;
++				was->release();
++				moved = true;
++			} else {
++				OSSafeReleaseNULL(now);
++			}
++		}
++		if (moved) {
++			IOMemoryDescriptor *old = s->memory;
++			if (OSDynamicCast(IOBufferMemoryDescriptor, old) != NULL) {
++				OSAddAtomic64(-(SInt64)s->allocSize, (volatile SInt64 *)&sweet_surface_wired);
++			}
++			if (s->arenaChunk >= 0) {
++				sweet_arena_give(s);
++			} else if (!sweet_res_give(old)) {
++				old->release();
++			}
++			s->memory = md;
++			s->mapCache = kIOMapDefaultCache;       /* (the descriptor says write-combined) */
++			s->poolSize = take;
++			s->drawable = true;
++			s->scanoutPhys = pa;
++			s->gpuPool = true;
++			sweet_drawable_count(s);
++		}
++		IOLockUnlock(fLock);
++	}
++	if (moved) {
++		lv_pool_mark(s);
++		return;
++	}
++	static uint32_t told;
++	if (told++ < 8) {
++		IOLog("SWEET SURF: a %ux%u drawable stays out of the GPU pool (%s)\n", s->width, s->height, pa == 0 ? "full" :
++		    md == NULL ? "no descriptor" : "not mapped there");
++	}
++	OSSafeReleaseNULL(md);
++	if (pa != 0) {
++		topaz_gpu_pool_free(pa, take);
++	}
++}
++
+ /*
+  * Values. Requests start with the surface id (8 bytes). SetValue: then a
+  * serialized array, [value, key] or [dictionary of them all]. RemoveValue and
+@@ -1782,6 +1884,7 @@ IOSurfaceRootUserClient::valueCall(uint32_t selector, IOExternalMethodArguments
+ 		return kIOReturnNotFound;
+ 	}
+ 	OSObject *obj = selector == kSweetSurfaceSetValue ? OSUnserializeXML((const char *)in + 8, len - 8) : NULL;
++	bool drawable = false;
+ 	IOLockLock(sweet_surface_lock);
+ 	if (s->values == NULL) {
+ 		s->values = OSDictionary::withCapacity(4);
+@@ -1793,6 +1896,8 @@ IOSurfaceRootUserClient::valueCall(uint32_t selector, IOExternalMethodArguments
+ 		OSString *key = array != NULL ? OSDynamicCast(OSString, array->getObject(1)) : NULL;
+ 		OSDictionary *all = array != NULL ? OSDynamicCast(OSDictionary, array->getObject(0)) : NULL;
+ 		if (array != NULL && array->getCount() == 2 && key != NULL && array->getObject(0) != NULL) {
++			/* tulip (2042): the first value of a new surface says that it is a drawable */
++			drawable = s->values->getCount() == 0 && key->isEqualTo("IOSurfaceName") && sweet_drawable_name(array->getObject(0));
+ 			s->values->setObject(key, array->getObject(0));
+ 			if (key->isEqualTo("lv-gpuw")) {                /* lavender: mk_gpuwinval.py */
+ 				OSNumber *w = OSDynamicCast(OSNumber, array->getObject(0));
+@@ -1837,6 +1942,9 @@ IOSurfaceRootUserClient::valueCall(uint32_t selector, IOExternalMethodArguments
+ 	IOLockUnlock(sweet_surface_lock);
+ 	OSSafeReleaseNULL(obj);
+ 	IOFreeData(in, len);
++	if (drawable) {
++		drawableToPool(s);
++	}
+ 
+ 	if (ret == kIOReturnSuccess && selector == kSweetSurfaceCopyValue) {
+ 		uint32_t header[2] = { 0, seed }, total = (uint32_t)sizeof(header) + length;
