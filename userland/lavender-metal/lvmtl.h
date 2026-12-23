@@ -208,7 +208,8 @@ void lvmtl_dispatch(const struct lvmtl_dispatch *d);
 /* the same for a texture that draws sample, before their pass begins */
 void lvmtl_yuv(const struct lvmtl_yuv *u);
 void lvmtl_shader_destroy(void *shader, int stage);
-/* what a vertex or fragment shader does: bit 0 it may discard, bit 1 it writes buffers or images (0 of an unknown one: 3) */
+/* what a vertex or fragment shader does: bit 0 it may discard, bit 1 it writes buffers or images, bit 2 it samples only right at its
+ * texture coordinates 0, bit 3 (and 2) it gives one such texel as it is (an unknown one: 3) */
 unsigned lvmtl_shader_flags(void *shader);
 void *lvmtl_sampler_create(const struct lvmtl_sampler_desc *d);
 void *lvmtl_blend_create(const struct lvmtl_blend_desc *d);

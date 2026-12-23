@@ -7,12 +7,13 @@ import argparse, bisect, collections, os, subprocess
 a = argparse.ArgumentParser(); a.add_argument('file'); a.add_argument('-l', action='append', default=[])
 a.add_argument('-n', type=int, default=30); a.add_argument('-r'); a.add_argument('-q', help='symbols of the shared cache: "ADDRESS NAME" lines')
 a.add_argument('-k', action='store_true', help='callers of the kernel (samples in a system call by who made it)')
+a.add_argument('-w', action='store_true', help='waiting threads too (lvprof with THREAD)')
 o = a.parse_args()
 S, I, R, slide = [], [], None, 0
 for l in open(o.file, errors='replace'):
     w = l.split()
     if not w: continue
-    if w[0] == 'S': S.append((w[1], [int(x, 16) for x in w[2:]]))
+    if w[0] == 'S' or (w[0] == 'W' and o.w): S.append((w[1], [int(x, 16) for x in w[2:]]))
     elif w[0] == 'I': I.append((int(w[1], 16), ' '.join(w[2:])))
     elif w[0] == 'R': R = (int(w[1]), int(w[2]), int(w[3]), float(w[4]))
     elif w[0] == 'C': slide = int(w[1], 16)

@@ -10,7 +10,8 @@
  * A surface shown before misses the changes since: each has the rectangle it is behind by.
  * Boot-arg lv_metal_canvas=0: drawn into CoreAnimation's surfaces themselves.
  *  - what a frame begins with, when it is the same as in the frames before (the wallpaper's layers), is kept in a picture
- *    (lv_memo_begin).
+ *    (lv_memo_begin);
+ *  - what later draws of the same frame hide is not drawn (lv_hide).
  */
 #import "LVMetalObjects.h"
 #include <math.h>
@@ -18,8 +19,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-struct lv_box { int x0, y0, x1, y1; };          /* x1 <= x0: nothing */
 
 #define LV_SCANS 4
 static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
@@ -211,6 +210,8 @@ lv_read(void *to, const void *from, size_t n)
 struct lv_seen {
 	const float *matrix;
 	float m[16];
+	float at[4];                    /* x0, y0, x1, y1 of the rectangle, and its corners' vertices (1: right, 2: low) */
+	const uint8_t *corner[4];
 };
 
 /*
@@ -224,6 +225,9 @@ lv_rect_of(const struct lv_rec *r, struct lv_box *b, struct lv_seen *seen, struc
 	float x[6], y[6], x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f, corner[6][4];
 	const float *const m = seen->m;
 	uint32_t ix[6];
+	if (r->d.count != 6) {
+		return false;
+	}
 	if (seen->matrix != r->matrix) {
 		seen->matrix = r->matrix;
 		lv_read(seen->m, r->matrix, sizeof(seen->m));
@@ -280,6 +284,7 @@ lv_rect_of(const struct lv_rec *r, struct lv_box *b, struct lv_seen *seen, struc
 				return false;
 			}
 			have |= 1u << (right | low << 1);
+			seen->corner[right | low << 1] = r->pos + ((size_t)ix[i] + (size_t)r->d.base_vertex) * r->stride;
 		}
 		missing[t] = 15 & ~have;
 		if ((missing[t] & (missing[t] - 1)) != 0 || missing[t] == 0) {
@@ -289,6 +294,7 @@ lv_rect_of(const struct lv_rec *r, struct lv_box *b, struct lv_seen *seen, struc
 	if (!((missing[0] | missing[1]) == 9 || (missing[0] | missing[1]) == 6)) {
 		return false;
 	}
+	memcpy(seen->at, (float[4]){ x0, y0, x1, y1 }, sizeof(seen->at));
 	*b = (struct lv_box){ (int)ceilf(x0 - 0.01f), (int)ceilf(y0 - 0.01f), (int)floorf(x1 + 0.01f), (int)floorf(y1 + 0.01f) };
 	return true;
 }
@@ -373,7 +379,7 @@ lv_find_covered(LVRenderEncoder *e, int w, int h)
 {
 	static int cover = -1;
 	if (cover < 0) {
-		cover = lv_bootarg("lv_metal_cover", 1);        /* (0: every draw is made, also those nothing shows of) */
+		cover = lv_bootarg("lv_metal_cover", 2);        /* (0: every draw is made, also those nothing shows of) */
 	}
 	if (e->_skipKnown || !cover) {
 		return;
@@ -394,8 +400,9 @@ lv_find_covered(LVRenderEncoder *e, int w, int h)
  * of its own; frames that begin so copy that picture back in their place.
  * A layer that is made in another texture first is summed as that texture's picture. Its pass is left out when nothing else needs it.
  * Boot-arg lv_metal_memo=0: every frame is drawn whole; 2: each eighth is, and compared with the picture (slow); + 4: what is done,
- * line by line in /private/var/tmp/lvmemo.txt. In place of the boot-arg: environment LVMTL_MEMO; "f": the number is read from
- * /private/var/tmp/lvmemo every second.
+ * line by line in /private/var/tmp/lvmemo.txt; + 8: when each frame was made, was committed and was done, in lvtimes.txt there;
+ * + 16: each eighth frame is drawn with and without lv_hide and compared, in lvhide.txt there (slow). In place of the boot-arg:
+ * environment LVMTL_MEMO; "f": the number is read from /private/var/tmp/lvmemo every second.
  */
 #define LV_POINTS 64
 #define LV_MADE 16
@@ -418,8 +425,9 @@ static struct {
 	unsigned used, wait;    /* frames that had use of it; frames to go before another one is made */
 } memo;
 static FILE *memo_file;
+static struct lv_box memo_copy;         /* where the canvas is to get the picture before the frame's passes run */
 
-static int
+int
 lv_memo_mode(void)
 {
 	static int mode = -1;
@@ -606,7 +614,7 @@ lv_memo_spare(const struct lvmtl_api *g, NSArray *passes, unsigned at, const str
 }
 
 /* what the frame begins with, before its passes run; true: lv_memo_end when they have */
-bool
+static bool
 lv_memo_begin(const struct lvmtl_api *g, NSArray *passes)
 {
 	static struct lv_walk walks[2];
@@ -671,8 +679,7 @@ lv_memo_begin(const struct lvmtl_api *g, NSArray *passes)
 			e->_out = lv_only_target(e)->_canvas || lv_memo_spare(g, passes, i, to);
 		}
 		((LVRenderEncoder *)passes[to->pass])->_from = to->draw + 1;
-		g->texture_copy_box(canvas, 0, 0, (unsigned)w->box.x0, (unsigned)w->box.y0, memo.res, 0, 0, (unsigned)w->box.x0,
-		    (unsigned)w->box.y0, (unsigned)(w->box.x1 - w->box.x0), (unsigned)(w->box.y1 - w->box.y0));
+		memo_copy = w->box;
 	}
 	if (cut >= 0) {
 		if (memo.res == NULL) {
@@ -731,4 +738,659 @@ void
 lv_memo_end(void)
 {
 	os_unfair_lock_unlock(&memo_lock);
+}
+
+/*
+ * What of a frame nobody gets to see. While the notification shade comes down, CoreAnimation draws the whole home screen (the
+ * wallpaper's layers, the icons, the blur behind the folders) and then the shade's opaque background over it, and the wallpaper
+ * itself is four or five pictures over each other, each a third to a half empty: 10 of a frame's 17 ms of GPU time. An Apple GPU
+ * does not notice (tiles, and hidden surfaces go before they are shaded).
+ *
+ * So the passes are looked through from the last draw to the first, with a bit for each cell of the canvas: it is hidden when the
+ * next thing that happens to all of it is an opaque draw over it, not a draw into another texture that samples it. (A draw that
+ * reads its target, to blend or in its shader, reads its own pixel, and that matters only where the draw itself is seen.) A picture
+ * laid over what is there hides it where the picture is opaque, and need not be drawn where it is empty (-lv_map). What is left of
+ * a draw is drawn in up to LV_CLIPS boxes. A pass into another texture goes when a later one starts that texture anew and nothing
+ * in between uses it; then what it sampled does not count either.
+ */
+#define LV_CELL 16
+#define LV_CELL_ROWS 128
+#define LV_IDLE 16
+#define LV_DRAW_PX 15000                /* a draw more is worth so many pixels */
+struct lv_cells { uint64_t row[LV_CELL_ROWS]; };        /* of a target of 1024 x 2048 at most */
+struct lv_hide {
+	struct lv_cells hid;                                    /* of the canvas */
+	unsigned nidle;
+	__unsafe_unretained LVTexture *idle[LV_IDLE];           /* started anew later on, and not used until then */
+	struct lv_seen seen;
+};
+
+static inline bool
+lv_box_none(struct lv_box b)
+{
+	return b.x1 <= b.x0 || b.y1 <= b.y0;
+}
+
+/* the bits from .. to - 1 */
+static inline uint64_t
+lv_bits(int from, int to)
+{
+	return to <= from ? 0 : ~0ull >> (64 - (to - from)) << from;
+}
+
+/* the cells something of b is in; b is not empty and within the target */
+static inline uint64_t
+lv_touched(struct lv_box b)
+{
+	return lv_bits(b.x0 / LV_CELL, (b.x1 + LV_CELL - 1) / LV_CELL);
+}
+
+static void
+lv_hide_read(struct lv_cells *hid, struct lv_box b)
+{
+	for (int y = b.y0 / LV_CELL; !lv_box_none(b) && y * LV_CELL < b.y1; y++) {
+		hid->row[y] &= ~lv_touched(b);
+	}
+}
+
+/* b is written over, whatever was there; full (not NULL): only these cells of it */
+static void
+lv_hide_over(struct lv_cells *hid, struct lv_box b, int w, int h, const struct lv_cells *full)
+{
+	const int last = b.y1 >= h ? (h + LV_CELL - 1) / LV_CELL : b.y1 / LV_CELL;
+	const uint64_t bits = lv_bits((b.x0 + LV_CELL - 1) / LV_CELL, b.x1 >= w ? (w + LV_CELL - 1) / LV_CELL : b.x1 / LV_CELL);
+	for (int y = (b.y0 + LV_CELL - 1) / LV_CELL; !lv_box_none(b) && y < last; y++) {
+		hid->row[y] |= bits & (full != NULL ? full->row[y] : ~0ull);
+	}
+}
+
+/* rows of cells drawn alike: its runs of cells are a box each */
+struct lv_band {
+	int y0, y1;
+	unsigned n;
+	uint64_t cells;
+	int64_t px;                     /* what it costs */
+};
+
+static void
+lv_band_set(struct lv_band *b, int y0, int y1, uint64_t cells)
+{
+	struct { int from, to; } run[32];
+	const int64_t tall = (int64_t)(y1 - y0) * LV_CELL * LV_CELL;
+	unsigned n = 0;
+	int64_t px = 0;
+	for (uint64_t c = cells; c != 0;) {
+		const int from = __builtin_ctzll(c), to = ~(c >> from) == 0 ? 64 : from + __builtin_ctzll(~(c >> from));
+		c = to >= 64 ? 0 : c >> to << to;
+		if (n > 0 && (from - run[n - 1].to) * tall < LV_DRAW_PX) {
+			run[n - 1].to = to;             /* (the gap costs less than one more draw) */
+		} else {
+			run[n].from = from;
+			run[n++].to = to;
+		}
+	}
+	while (n > 3) {
+		unsigned least = 1;
+		for (unsigned i = 2; i < n; i++) {
+			least = run[i].from - run[i - 1].to < run[least].from - run[least - 1].to ? i : least;
+		}
+		run[least - 1].to = run[least].to;
+		memmove(&run[least], &run[least + 1], (--n - least) * sizeof(run[0]));
+	}
+	cells = 0;
+	for (unsigned i = 0; i < n; i++) {
+		cells |= lv_bits(run[i].from, run[i].to);
+		px += (run[i].to - run[i].from) * tall + LV_DRAW_PX;
+	}
+	*b = (struct lv_band){ y0, y1, n, cells, px };
+}
+
+/* boxes within b, none over another, that together have these cells of it; how many */
+static unsigned
+lv_cells_boxes(const struct lv_cells *need, struct lv_box b, struct lv_box out[LV_CLIPS])
+{
+	struct lv_band band[LV_CELL_ROWS], both;
+	int64_t more[LV_CELL_ROWS];             /* what it costs to make one of a band and the next */
+	unsigned n = 0, boxes = 0;
+	for (int y = b.y0 / LV_CELL; y * LV_CELL < b.y1; y++) {
+		if (n > 0 && need->row[y] == band[n - 1].cells) {
+			band[n - 1].y1 = y + 1;
+		} else {
+			band[n++] = (struct lv_band){ .y0 = y, .y1 = y + 1, .cells = need->row[y] };
+		}
+	}
+	for (unsigned i = 0; i < n; i++) {
+		lv_band_set(&band[i], band[i].y0, band[i].y1, band[i].cells);
+		boxes += band[i].n;
+	}
+	for (unsigned i = 0; i + 1 < n; i++) {
+		lv_band_set(&both, band[i].y0, band[i + 1].y1, band[i].cells | band[i + 1].cells);
+		more[i] = both.px - band[i].px - band[i + 1].px;
+	}
+	while (n > 1) {
+		unsigned at = 0;
+		for (unsigned i = 1; i + 1 < n; i++) {
+			at = more[i] < more[at] ? i : at;
+		}
+		if (more[at] > 0 && boxes <= LV_CLIPS) {
+			break;
+		}
+		boxes -= band[at].n + band[at + 1].n;
+		lv_band_set(&band[at], band[at].y0, band[at + 1].y1, band[at].cells | band[at + 1].cells);
+		boxes += band[at].n;
+		n--;
+		memmove(&band[at + 1], &band[at + 2], (n - at - 1) * sizeof(band[0]));
+		memmove(&more[at], &more[at + 1], (n - at - 1) * sizeof(more[0]));
+		for (unsigned i = at > 0 ? at - 1 : 0; i <= at && i + 1 < n; i++) {
+			lv_band_set(&both, band[i].y0, band[i + 1].y1, band[i].cells | band[i + 1].cells);
+			more[i] = both.px - band[i].px - band[i + 1].px;
+		}
+	}
+	unsigned to = 0;
+	int64_t px = 0;
+	for (unsigned i = 0; i < n; i++) {
+		for (uint64_t c = band[i].cells; c != 0;) {
+			const int x0 = __builtin_ctzll(c), x1 = ~(c >> x0) == 0 ? 64 : x0 + __builtin_ctzll(~(c >> x0));
+			c = x1 >= 64 ? 0 : c >> x1 << x1;
+			out[to] = lv_box_cut(b, (struct lv_box){ x0 * LV_CELL, band[i].y0 * LV_CELL, x1 * LV_CELL, band[i].y1 * LV_CELL });
+			px += lv_box_px(out[to++]) + LV_DRAW_PX;
+		}
+	}
+	if (px >= lv_box_px(b) + LV_DRAW_PX) {
+		out[0] = b;
+		return 1;
+	}
+	return to;
+}
+
+/* the cells of b that are not hidden: false when there are none; whole: all of them */
+static bool
+lv_hide_rest(const struct lv_cells *hid, struct lv_box b, const struct lv_cells *some, struct lv_cells *need, bool *whole)
+{
+	const uint64_t bits = lv_box_none(b) ? 0 : lv_touched(b);
+	uint64_t any = 0;
+	*whole = true;
+	for (int y = b.y0 / LV_CELL; bits != 0 && y * LV_CELL < b.y1; y++) {
+		need->row[y] = bits & ~hid->row[y] & (some != NULL ? some->row[y] : ~0ull);
+		any |= need->row[y];
+		*whole &= need->row[y] == bits;
+	}
+	return any != 0;
+}
+
+/*
+ * A picture laid over what is there: in which cells of b, the part of its rectangle (lv_rect_of's last) that is drawn, there is
+ * something, and which it covers opaquely. false: it is not known.
+ */
+static bool
+lv_picture_cells(const struct lv_rec *r, const struct lv_seen *s, struct lv_box b, struct lv_cells *some, struct lv_cells *full)
+{
+	__unsafe_unretained LVTexture *const t = r->picture;
+	NSData *const kept = [t lv_map];
+	if (kept == nil) {
+		return false;
+	}
+	const struct lv_map *const m = kept.bytes;
+	const float size[2] = { (float)t.width, (float)t.height };
+	float at[4][2], scale[4];
+	lv_read(scale, r->scale, sizeof(scale));
+	for (unsigned i = 0; i < 4; i++) {
+		lv_read(at[i], s->corner[i] + 16, 8);
+		for (unsigned k = 0; k < 2; k++) {
+			at[i][k] = (at[i][k] * scale[k] + scale[2 + k]) * size[k];
+		}
+	}
+	/* (across it only the first coordinate changes, and down it only the second) */
+	if (!(fabsf(at[0][0] - at[2][0]) < 0.01f && fabsf(at[1][0] - at[3][0]) < 0.01f && fabsf(at[0][1] - at[1][1]) < 0.01f &&
+	    fabsf(at[2][1] - at[3][1]) < 0.01f)) {
+		return false;
+	}
+	const float du = (at[1][0] - at[0][0]) / (s->at[2] - s->at[0]), dv = (at[2][1] - at[0][1]) / (s->at[3] - s->at[1]);
+	if (!(fabsf(du) <= 4 && fabsf(dv) <= 4)) {
+		return false;
+	}
+	struct { int from, to; bool out; } col[64], row;        /* the map's cells the pixels of a cell can sample */
+	const int x0 = b.x0 / LV_CELL, x1 = (b.x1 + LV_CELL - 1) / LV_CELL;
+	for (int k = 0; k < x1 - x0; k++) {
+		const int x = x0 + k;
+		const float a = at[0][0] + ((float)MAX(x * LV_CELL, b.x0) + 0.5f - s->at[0]) * du;
+		const float z = at[0][0] + ((float)MIN((x + 1) * LV_CELL, b.x1) - 0.5f - s->at[0]) * du, by = 1.5f + fabsf(du) / 2;
+		const int from = (int)floorf(MIN(a, z) - by), to = (int)floorf(MAX(a, z) + by);
+		col[k].out = !r->edge && (from < 0 || to >= (int)size[0]);
+		col[k].from = MIN(MAX(from, 0) / LV_MAPPED, (int)m->w - 1);
+		col[k].to = MIN(MAX(to, 0) / LV_MAPPED, (int)m->w - 1);
+	}
+	for (int y = b.y0 / LV_CELL; y * LV_CELL < b.y1; y++) {
+		const float a = at[0][1] + ((float)MAX(y * LV_CELL, b.y0) + 0.5f - s->at[1]) * dv;
+		const float z = at[0][1] + ((float)MIN((y + 1) * LV_CELL, b.y1) - 0.5f - s->at[1]) * dv, by = 1.5f + fabsf(dv) / 2;
+		const int from = (int)floorf(MIN(a, z) - by), to = (int)floorf(MAX(a, z) + by);
+		row.out = !r->edge && (from < 0 || to >= (int)size[1]);
+		row.from = MIN(MAX(from, 0) / LV_MAPPED, (int)m->h - 1);
+		row.to = MIN(MAX(to, 0) / LV_MAPPED, (int)m->h - 1);
+		uint64_t any[32] = { 0 }, less[32] = { 0 }, is = 0, all = 0;
+		for (int k = row.from; k <= row.to; k++) {
+			for (unsigned i = 0; i < m->words; i++) {
+				any[i] |= m->row[(unsigned)k * m->words + i];
+				less[i] |= m->row[(m->h + (unsigned)k) * m->words + i];
+			}
+		}
+		for (int k = 0; k < x1 - x0; k++) {
+			bool something = row.out || col[k].out, not_all = something;
+			for (int i = col[k].from; i <= col[k].to; i++) {
+				something |= any[i / 64] >> i % 64 & 1;
+				not_all |= less[i / 64] >> i % 64 & 1;
+			}
+			is |= (uint64_t)something << (x0 + k);
+			all |= (uint64_t)!not_all << (x0 + k);
+		}
+		some->row[y] = is;
+		full->row[y] = all;
+	}
+	return true;
+}
+
+/*
+ * Where a draw's corners are on its target, and (from not NULL) what of the canvas it samples; false: they are not known.
+ * The vertices are next to each other, 48 bytes each: position, texture coordinates 0 and 1, colour.
+ */
+static bool
+lv_corners(const struct lv_rec *r, struct lv_seen *seen, struct lv_box *at, struct lv_box *from)
+{
+	uint32_t first = r->d.start, last = r->d.start + r->d.count - 1;
+	if (r->matrix == NULL || r->d.count > LV_CORNERS || (from != NULL && r->scale == NULL)) {
+		return false;
+	}
+	if (r->idx != NULL) {
+		uint32_t ix[LV_CORNERS + 4];
+		const bool wide = r->d.index_size == 4;
+		lv_read(ix, r->idx, r->d.count * (size_t)r->d.index_size);
+		first = ~0u;
+		last = 0;
+		for (unsigned i = 0; i < r->d.count; i++) {
+			const uint32_t v = wide ? ix[i] : ((const uint16_t *)(const void *)ix)[i];
+			first = MIN(first, v);
+			last = MAX(last, v);
+		}
+	}
+	if (last - first >= LV_CORNERS) {
+		return false;
+	}
+	if (seen->matrix != r->matrix) {
+		seen->matrix = r->matrix;
+		lv_read(seen->m, r->matrix, sizeof(seen->m));
+	}
+	const float *const m = seen->m;
+	float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f, scale[4];
+	if (from != NULL) {
+		lv_read(scale, r->scale, sizeof(scale));
+	}
+	for (uint32_t v = first; v <= last; v++) {
+		const uint8_t *const p = r->pos + ((size_t)v + (size_t)r->d.base_vertex) * r->stride;
+		float q[4], x, y;
+		if (from != NULL) {
+			lv_read(q, p + 16, 8);
+			x = (q[0] * scale[0] + scale[2]) * (float)canvas_w;
+			y = (q[1] * scale[1] + scale[3]) * (float)canvas_h;
+			if (!(x > -64 && y > -64 && x < (float)canvas_w + 64 && y < (float)canvas_h + 64)) {
+				return false;
+			}
+		} else {
+			lv_read(q, p, 16);
+			const float w = m[3] * q[0] + m[7] * q[1] + m[11] * q[2] + m[15] * q[3];
+			if (!(w > 0.999f && w < 1.001f)) {
+				return false;
+			}
+			x = r->d.viewport[0] + r->d.viewport[2] * ((m[0] * q[0] + m[4] * q[1] + m[8] * q[2] + m[12] * q[3]) / w + 1) / 2;
+			y = r->d.viewport[1] + r->d.viewport[3] * (1 - (m[1] * q[0] + m[5] * q[1] + m[9] * q[2] + m[13] * q[3]) / w) / 2;
+			if (!(x > -30000 && y > -30000 && x < 30000 && y < 30000)) {
+				return false;
+			}
+		}
+		x0 = MIN(x0, x);
+		x1 = MAX(x1, x);
+		y0 = MIN(y0, y);
+		y1 = MAX(y1, y);
+	}
+	const int more = from != NULL ? r->taps : 0;
+	*(from != NULL ? from : at) = (struct lv_box){ (int)floorf(x0) - more, (int)floorf(y0) - more, (int)ceilf(x1) + more, (int)ceilf(y1) + more };
+	return true;
+}
+
+/* a draw that is made uses these textures */
+static void
+lv_hide_uses(struct lv_hide *h, const struct lvmtl_api *g, const struct lv_rec *r)
+{
+	for (unsigned k = h->nidle; k-- > 0;) {
+		if (g->draw_reads(&r->d, h->idle[k]->_gpu)) {
+			h->idle[k] = h->idle[--h->nidle];
+		}
+	}
+	if (g->draw_reads(&r->d, canvas)) {
+		struct lv_box all = { 0, 0, (int)canvas_w, (int)canvas_h }, from = all;
+		lv_hide_read(&h->hid, r->taps != 0 && lv_corners(r, &h->seen, NULL, &from) ? lv_box_cut(all, from) : all);
+	}
+}
+
+/* a pass on a target of w x h: which of its draws are seen, and where; hid: what of the target is hidden from it; how many are left */
+static unsigned
+lv_hide_draws(struct lv_hide *h, const struct lvmtl_api *g, LVRenderEncoder *e, int w, int high, struct lv_cells *hid)
+{
+	const struct lv_box all = { 0, 0, w, high };
+	const unsigned n = e->_recs.n;
+	unsigned made = 0, room = 0;
+	uint64_t some_hidden = 0;
+	if (e->_skip == NULL && (e->_skip = calloc(n + 1, 1)) == NULL) {
+		memset(&h->hid, 0, sizeof(h->hid));
+		h->nidle = 0;
+		return n;
+	}
+	e->_skipKnown = YES;
+	for (unsigned y = 0; y < LV_CELL_ROWS; y++) {
+		some_hidden |= hid->row[y];
+	}
+	for (unsigned i = n; i-- > e->_from;) {
+		struct lv_rec *const r = lv_rec_at(&e->_recs, i);
+		const struct lvmtl_draw *const d = &r->d;
+		if (e->_cut == i + 1) {
+			lv_hide_read(hid, memo.box);            /* (the picture to be kept, or to be compared) */
+		}
+		if (e->_skip[i]) {
+			continue;
+		}
+		struct lv_box b = lv_box_cut(all, (struct lv_box){ (int)floorf(d->viewport[0]), (int)floorf(d->viewport[1]),
+		    (int)ceilf(d->viewport[0] + d->viewport[2]), (int)ceilf(d->viewport[1] + d->viewport[3]) }), q = { 0 }, around = b;
+		if (d->scissor[2] > 0) {
+			b = lv_box_cut(b, (struct lv_box){ d->scissor[0], d->scissor[1], d->scissor[0] + d->scissor[2], d->scissor[1] + d->scissor[3] });
+		}
+		const bool rect = (some_hidden != 0 || r->opaque || r->picture != nil) && r->matrix != NULL && d->count == 6 &&
+		    lv_rect_of(r, &q, &h->seen, &around);
+		b = rect ? lv_box_cut(b, around) : b;
+		struct lv_cells some, full, need;
+		const bool known = rect && r->picture != nil && lv_box_px(b) >= 40000 && lv_picture_cells(r, &h->seen, b, &some, &full);
+		if (r->plain && (some_hidden != 0 || known)) {
+			bool whole;
+			bool seen = lv_hide_rest(hid, b, known ? &some : NULL, &need, &whole);
+			if (seen && !whole && !rect && lv_corners(r, &h->seen, &around, NULL)) {
+				b = lv_box_cut(b, around);
+				seen = lv_hide_rest(hid, b, NULL, &need, &whole);
+			}
+			if (!seen) {
+				e->_skip[i] = 1;
+				continue;
+			}
+			if (!whole) {
+				struct lv_box rest[LV_CLIPS];
+				const unsigned m = lv_cells_boxes(&need, b, rest);
+				if (e->_nclip == room) {
+					struct lv_clip *const more = realloc(e->_clip, (room + 16) * sizeof(*more));
+					if (more != NULL) {
+						e->_clip = more;
+						room += 16;
+					}
+				}
+				if (e->_nclip < room && (m > 1 || lv_box_px(rest[0]) < lv_box_px(b))) {
+					struct lv_clip *const c = &e->_clip[e->_nclip++];
+					c->draw = i;
+					c->n = m;
+					memcpy(c->box, rest, m * sizeof(*rest));
+					e->_skip[i] = 2;
+				}
+			}
+		}
+		made++;
+		lv_hide_uses(h, g, r);
+		if (rect && (r->opaque || known)) {
+			lv_hide_over(hid, lv_box_cut(b, q), w, high, r->opaque ? NULL : &full);
+			some_hidden = 1;
+		}
+	}
+	return made;
+}
+
+static void
+lv_hide(const struct lvmtl_api *g, NSArray *passes, struct lv_hide *h)
+{
+	for (NSUInteger p = passes.count; p-- > 0;) {
+		id enc = passes[p];
+		if ([enc isKindOfClass:[LVBlitEncoder class]]) {
+			for (id used in ((LVBlitEncoder *)enc)->_used) {
+				LVTexture *t = [used isKindOfClass:[LVTexture class]] ? used : nil;
+				while (t != nil && t->_parent != nil) {
+					t = (LVTexture *)t->_parent;
+				}
+				if (t != nil && t->_canvas) {
+					memset(&h->hid, 0, sizeof(h->hid));
+				}
+				for (unsigned k = h->nidle; k-- > 0;) {
+					if (h->idle[k] == t) {
+						h->idle[k] = h->idle[--h->nidle];
+					}
+				}
+			}
+			continue;
+		}
+		LVRenderEncoder *const e = enc;
+		LVTexture *const t = [enc isKindOfClass:[LVRenderEncoder class]] ? lv_only_target(e) : nil;
+		if (t == nil || t->_gpu == NULL) {
+			memset(&h->hid, 0, sizeof(h->hid));             /* (a kernel, or a kind of pass not looked into) */
+			h->nidle = 0;
+			continue;
+		}
+		if (e->_out) {
+			continue;
+		}
+		const NSUInteger load = e.pass.colorAttachments[0].loadAction;
+		if (t->_canvas) {
+			const unsigned made = lv_hide_draws(h, g, e, (int)canvas_w, (int)canvas_h, &h->hid);
+			if (load != MTLLoadActionLoad && e->_from == 0) {
+				memset(&h->hid, 0xff, sizeof(h->hid));
+			} else if (made == 0 && e->_cut == 0) {
+				e->_out = YES;
+			}
+			continue;
+		}
+		unsigned k = 0;
+		while (k < h->nidle && h->idle[k] != t) {
+			k++;
+		}
+		if (k < h->nidle) {
+			e->_out = YES;
+			continue;
+		}
+		if (t.width * t.height >= 100000 && t.width <= 64 * LV_CELL && t.height <= LV_CELL_ROWS * LV_CELL) {
+			struct lv_cells hid = { { 0 } };
+			lv_hide_draws(h, g, e, (int)t.width, (int)t.height, &hid);
+		} else {
+			if (e->_recs.n > 1 && t.width * t.height < 3000000) {
+				lv_find_covered(e, (int)t.width, (int)t.height);
+			}
+			for (unsigned i = e->_recs.n; i-- > 0;) {
+				if (e->_skip == NULL || !e->_skip[i]) {
+					lv_hide_uses(h, g, lv_rec_at(&e->_recs, i));
+				}
+			}
+		}
+		if (load != MTLLoadActionLoad && t->_parent == nil && t->_iosurface == NULL && !t->_inBuffer &&
+		    t.textureType == MTLTextureType2D && t.mipmapLevelCount == 1 && h->nidle < LV_IDLE) {
+			h->idle[h->nidle++] = t;
+		}
+	}
+}
+
+/* (lv_memo_mode 16) a frame is drawn as it is left by lv_hide, and then whole; what differs goes to lvhide.txt */
+static struct {
+	bool on, again;
+	lvmtl_res *before;
+	unsigned n, looked, wrong;
+	struct {
+		__unsafe_unretained LVTexture *t;
+		unsigned w, h, bytes;
+		uint8_t *px;
+		lvmtl_res *before;      /* (a texture the frame draws on as it is) */
+	} is[32];
+} hides;
+
+static uint8_t *
+lv_hide_pixels(const struct lvmtl_api *g, LVTexture *t, unsigned w, unsigned h, unsigned bytes)
+{
+	uint8_t *const px = malloc((size_t)w * h * bytes);
+	if (px != NULL) {
+		g->texture_download(t->_canvas ? canvas : t->_gpu, 0, 0, 0, 0, w, h, px, (size_t)w * bytes);
+	}
+	return px;
+}
+
+/* before the first time: the canvas and the other textures as the frame finds them */
+static void
+lv_hide_check_begin(const struct lvmtl_api *g, NSArray *passes)
+{
+	const unsigned usage = (unsigned)(MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+	size_t room = 64 << 20;
+	if (hides.before == NULL && (hides.before = g->texture_create(MTLPixelFormatBGRA8Unorm, MTLTextureType2D, canvas_w, canvas_h, 1, 1, 1, usage)) == NULL) {
+		return;
+	}
+	g->texture_copy_box(hides.before, 0, 0, 0, 0, canvas, 0, 0, 0, 0, canvas_w, canvas_h);
+	hides.on = true;
+	hides.n = 0;
+	for (id enc in passes) {
+		LVTexture *const t = [enc isKindOfClass:[LVRenderEncoder class]] ? lv_only_target(enc) : nil;
+		unsigned k = 0;
+		while (k < hides.n && hides.is[k].t != t) {
+			k++;
+		}
+		const unsigned w = (unsigned)t.width, h = (unsigned)t.height, bytes = t != nil ? (unsigned)lv_bpp(t.pixelFormat) : 0;
+		if (k < hides.n || k == 32 || bytes == 0 || (size_t)w * h * bytes > room) {
+			continue;
+		}
+		room -= (size_t)w * h * bytes;
+		hides.is[k].t = t;
+		hides.is[k].w = w;
+		hides.is[k].h = h;
+		hides.is[k].bytes = bytes;
+		hides.is[k].px = NULL;
+		hides.is[k].before = NULL;
+		hides.n++;
+		if (!t->_canvas && t->_gpu != NULL && ((LVRenderEncoder *)enc).pass.colorAttachments[0].loadAction == MTLLoadActionLoad &&
+		    (hides.is[k].before = g->texture_create((unsigned)t.pixelFormat, MTLTextureType2D, w, h, 1, 1, 1, usage)) != NULL) {
+			g->texture_copy_box(hides.is[k].before, 0, 0, 0, 0, t->_gpu, 0, 0, 0, 0, w, h);
+		}
+	}
+}
+
+bool
+lv_hide_check(const struct lvmtl_api *g, NSArray *passes)
+{
+	if (!hides.on) {
+		return false;
+	}
+	if (!hides.again) {
+		unsigned out = 0, skipped = 0, clipped = 0, draws = 0;
+		for (id enc in passes) {
+			LVRenderEncoder *const e = enc;
+			if (![enc isKindOfClass:[LVRenderEncoder class]]) {
+				continue;
+			}
+			for (unsigned i = 0; i < e->_recs.n; i++) {
+				draws++;
+				skipped += e->_out || (e->_skip != NULL && e->_skip[i] == 1);
+			}
+			out += e->_out;
+			clipped += e->_nclip;
+			/* and the second time whole */
+			free(e->_skip);
+			e->_skip = NULL;
+			e->_skipKnown = YES;
+			e->_nclip = 0;
+			e->_out = NO;
+		}
+		for (unsigned k = 0; k < hides.n; k++) {
+			hides.is[k].px = lv_hide_pixels(g, hides.is[k].t, hides.is[k].w, hides.is[k].h, hides.is[k].bytes);
+			if (hides.is[k].before != NULL) {
+				g->texture_copy_box(hides.is[k].t->_gpu, 0, 0, 0, 0, hides.is[k].before, 0, 0, 0, 0, hides.is[k].w, hides.is[k].h);
+				g->res_destroy(hides.is[k].before);
+				hides.is[k].before = NULL;
+			}
+		}
+		if (memo_file == NULL) {
+			memo_file = fopen("/private/var/tmp/lvhide.txt", "w");
+		}
+		if (memo_file != NULL) {
+			fprintf(memo_file, "%lu passes, %u left out; %u draws, %u left out, %u in part\n", (unsigned long)passes.count, out, draws, skipped, clipped);
+		}
+		g->texture_copy_box(canvas, 0, 0, 0, 0, hides.before, 0, 0, 0, 0, canvas_w, canvas_h);
+		hides.again = true;
+		return true;
+	}
+	hides.on = hides.again = false;
+	hides.looked++;
+	for (unsigned k = 0; k < hides.n; k++) {
+		const unsigned w = hides.is[k].w, h = hides.is[k].h, bytes = hides.is[k].bytes;
+		uint8_t *const now = lv_hide_pixels(g, hides.is[k].t, w, h, bytes), *const was = hides.is[k].px;
+		size_t differ = 0;
+		unsigned most = 0;
+		struct lv_box in = { 0 };
+		for (size_t i = 0; now != NULL && was != NULL && i < (size_t)w * h; i++) {
+			if (memcmp(now + i * bytes, was + i * bytes, bytes) != 0) {
+				const int x = (int)(i % w), y = (int)(i / w);
+				differ++;
+				lv_box_add(&in, (struct lv_box){ x, y, x + 1, y + 1 });
+				for (unsigned c = 0; c < bytes; c++) {
+					most = MAX(most, (unsigned)abs(now[i * bytes + c] - was[i * bytes + c]));
+				}
+			}
+		}
+		if (differ != 0 && memo_file != NULL) {
+			hides.wrong++;
+			fprintf(memo_file, "  %s %ux%u: %zu pixels differ, in %d,%d %d,%d, by %u at most\n", hides.is[k].t->_canvas ? "CANVAS" : "texture", w, h,
+			    differ, in.x0, in.y0, in.x1, in.y1, most);
+		}
+		free(now);
+		free(was);
+	}
+	if (memo_file != NULL) {
+		fprintf(memo_file, "compared %u frames, %u pictures not the same\n", hides.looked, hides.wrong);
+		fflush(memo_file);
+	}
+	return false;
+}
+
+bool
+lv_frame_begin(const struct lvmtl_api *g, NSArray *passes)
+{
+	static int cover = -1;
+	if (cover < 0) {
+		cover = lv_bootarg("lv_metal_cover", 2);        /* (1: only what the same pass draws over, 0: nothing is left out) */
+	}
+	if (canvas == NULL || g->draw_reads == NULL || g->texture_copy_box == NULL || passes.count == 0) {
+		return false;
+	}
+	bool shown = false;
+	for (id enc in passes) {
+		LVTexture *const t = [enc isKindOfClass:[LVRenderEncoder class]] ? lv_only_target(enc) : nil;
+		shown |= t != nil && t->_canvas;
+	}
+	if (!shown) {
+		return false;
+	}
+	static unsigned frames;
+	if ((lv_memo_mode() & 16) != 0 && cover > 1 && ++frames % 8 == 0) {
+		lv_hide_check_begin(g, passes);
+	}
+	const bool memoed = !hides.on && lv_memo_begin(g, passes);
+	struct lv_hide h = { .nidle = 0 };
+	if (cover > 1) {
+		lv_hide(g, passes, &h);
+	}
+	if (memoed && !lv_box_none(memo_copy)) {
+		struct lv_box rest[LV_CLIPS];
+		struct lv_cells need;
+		bool whole;
+		const unsigned n = lv_hide_rest(&h.hid, memo_copy, NULL, &need, &whole) ? lv_cells_boxes(&need, memo_copy, rest) : 0;
+		for (unsigned i = 0; i < n; i++) {
+			const unsigned x = (unsigned)rest[i].x0, y = (unsigned)rest[i].y0;
+			g->texture_copy_box(canvas, 0, 0, x, y, memo.res, 0, 0, x, y, (unsigned)rest[i].x1 - x, (unsigned)rest[i].y1 - y);
+		}
+		memo_copy = (struct lv_box){ 0 };
+	}
+	return memoed;
 }

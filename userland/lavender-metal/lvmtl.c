@@ -72,6 +72,7 @@ struct lv_mem {
 static uint64_t stamps;
 struct lv_stamp {
    unsigned ref;
+   bool zero;                          /* just made, its zeros are still to be written (texture_zeros) */
    uint64_t n;
 };
 struct lvmtl_res {
@@ -729,6 +730,80 @@ shader_reads(nir_shader *nir, struct cso_info *info)
    }
 }
 
+/* it samples, and only right where its first varying says (CoreAnimation's texture coordinates 0) */
+static bool
+samples_at_varying(nir_shader *nir)
+{
+   bool any = false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            const nir_tex_instr *t = nir_instr_as_tex(instr);
+            const int c = nir_tex_instr_src_index(t, nir_tex_src_coord);
+            if (c < 0 || nir_tex_instr_src_index(t, nir_tex_src_offset) >= 0)
+               return false;
+            for (unsigned i = 0; i < 2 && i < t->src[c].src.ssa->num_components; i++) {
+               const nir_scalar s = nir_scalar_resolved(t->src[c].src.ssa, i);
+               if (s.def->parent_instr->type != nir_instr_type_intrinsic)
+                  return false;
+               const nir_intrinsic_instr *in = nir_instr_as_intrinsic(s.def->parent_instr);
+               if ((in->intrinsic != nir_intrinsic_load_interpolated_input && in->intrinsic != nir_intrinsic_load_input) ||
+                   nir_intrinsic_io_semantics(in).location != VARYING_SLOT_VAR0 || nir_intrinsic_component(in) + s.comp != i)
+                  return false;
+            }
+            any = true;
+         }
+      }
+   }
+   return any;
+}
+
+/* the function gives the colour attachment 0 one texel of its one texture, just as it is */
+static bool
+gives_texel(nir_shader *nir)
+{
+   const nir_tex_instr *tex = NULL;
+   bool given = false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex) {
+               if (tex)
+                  return false;
+               tex = nir_instr_as_tex(instr);
+               continue;
+            }
+            const nir_intrinsic_instr *in = instr->type == nir_instr_type_intrinsic ? nir_instr_as_intrinsic(instr) : NULL;
+            if (!in || in->intrinsic != nir_intrinsic_store_output || nir_intrinsic_io_semantics(in).location != FRAG_RESULT_DATA0)
+               continue;
+            if (given || !tex || (tex->op != nir_texop_tex && tex->op != nir_texop_txb) || nir_intrinsic_write_mask(in) != 15 ||
+                nir_intrinsic_component(in) != 0 || in->src[0].ssa->num_components != 4)
+               return false;
+            for (unsigned i = 0; i < 4; i++) {
+               const nir_scalar s = nir_scalar_resolved(in->src[0].ssa, i);
+               if (s.def != &tex->def || s.comp != i)
+                  return false;
+            }
+            given = true;
+         }
+      }
+   }
+   return given;
+}
+
+/* (of a copy: the inputs and outputs are still in variables of the function) */
+static unsigned
+sampling_flags(const nir_shader *nir)
+{
+   nir_shader *s = nir_shader_clone(NULL, nir);
+   NIR_PASS_V(s, nir_lower_vars_to_ssa);
+   const unsigned f = samples_at_varying(s) ? gives_texel(s) ? 12 : 4 : 0;
+   ralloc_free(s);
+   return f;
+}
+
 static void *
 make_cso(int stage, nir_shader *nir, const struct cso_src *src)
 {
@@ -737,7 +812,8 @@ make_cso(int stage, nir_shader *nir, const struct cso_src *src)
    struct cso_info info = { .stage = stage };
    if (stage != 2) {
       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
-      info.flags = (stage == 1 && nir->info.fs.uses_discard) | (nir->info.writes_memory ? 2 : 0);
+      info.flags = (stage == 1 && nir->info.fs.uses_discard) | (nir->info.writes_memory ? 2 : 0) |
+                   (stage == 1 ? sampling_flags(nir) : 0);
    }
    if (stage == 2 && arg_params() && src && src->kept) {
       if (lv_params_to_consts(nir, &info.k)) {
@@ -1356,24 +1432,57 @@ lvmtl_texture_create(unsigned format, unsigned type, unsigned w, unsigned h, uns
 
 extern bool fd_lv_zero(struct pipe_resource *prsc);   /* (userland/mesa/freedreno-lvzero.patch) */
 
-/* a texture just made: all of it zeros, as iOS' are */
+/* (locked) */
+static void
+texture_zeros(struct pipe_resource *pr)
+{
+   if (fd_lv_zero(pr))
+      return;
+   const unsigned row = util_format_get_stride(pr->format, pr->width0);
+   const size_t image = (size_t)row * util_format_get_nblocksy(pr->format, pr->height0);
+   void *none = calloc(1, image);
+   for (unsigned i = 0; none && i < (pr->target == PIPE_TEXTURE_3D ? pr->depth0 : pr->array_size); i++) {
+      struct pipe_box box;
+      u_box_3d(0, 0, i, pr->width0, pr->height0, 1, &box);
+      pctx->texture_subdata(pctx, pr, 0, PIPE_MAP_WRITE, &box, none, row, image);
+   }
+   free(none);
+}
+
+/* (locked) before anything but a pass on it or a write of the whole of it */
+static inline void
+zeros_now(lvmtl_res *r)
+{
+   if (r && r->stamp && r->stamp->zero) {
+      r->stamp->zero = false;
+      texture_zeros(r->pr);
+   }
+}
+
+/* (locked) before a write of w x h at x, y */
+static inline void
+zeros_under(lvmtl_res *r, unsigned x, unsigned y, unsigned w, unsigned h)
+{
+   if (r->stamp && r->stamp->zero && x == 0 && y == 0 && w >= r->pr->width0 && h >= r->pr->height0)
+      r->stamp->zero = false;
+   zeros_now(r);
+}
+
+/*
+ * A texture just made: all of it zeros, as iOS' are. A target's are written at its first use: that is a pass nearly always, which
+ * clears it itself (CoreAnimation's animations make new ones in every frame, and the processor took 2-3 ms for their zeros).
+ */
 LVMTL_EXPORT void
 lvmtl_texture_zero(lvmtl_res *tex)
 {
-   struct pipe_resource *pr = tex->pr;
+   const struct pipe_resource *pr = tex->pr;
    LOCK;
    tex_written(tex);
-   if (!fd_lv_zero(pr)) {
-      const unsigned row = util_format_get_stride(pr->format, pr->width0);
-      const size_t image = (size_t)row * util_format_get_nblocksy(pr->format, pr->height0);
-      void *none = calloc(1, image);
-      for (unsigned i = 0; none && i < (pr->target == PIPE_TEXTURE_3D ? pr->depth0 : pr->array_size); i++) {
-         struct pipe_box box;
-         u_box_3d(0, 0, i, pr->width0, pr->height0, 1, &box);
-         pctx->texture_subdata(pctx, pr, 0, PIPE_MAP_WRITE, &box, none, row, image);
-      }
-      free(none);
-   }
+   if (tex->stamp && pr->target == PIPE_TEXTURE_2D && pr->last_level == 0 && pr->array_size == 1 && (pr->bind & PIPE_BIND_RENDER_TARGET) &&
+       !util_format_is_depth_or_stencil(pr->format) && !util_format_is_compressed(pr->format))
+      tex->stamp->zero = true;
+   else
+      texture_zeros(tex->pr);
    UNLOCK;
 }
 
@@ -1391,7 +1500,8 @@ mem_conflict(const lvmtl_res *r)
    return r->mem->n == ARRAY_SIZE(r->mem->w);
 }
 
-/* the resources of one memory that a draw or a dispatch uses: submit first when one was written through another view */
+/* the resources of one memory that a draw or a dispatch uses: submit first when one was written through another view. (Textures just made:
+ * their zeros, too.) */
 static void
 mem_order(lvmtl_res *const *r, unsigned n)
 {
@@ -1399,6 +1509,7 @@ mem_order(lvmtl_res *const *r, unsigned n)
    unsigned na = 0;
    bool flush = false;
    for (unsigned i = 0; i < n; i++) {
+      zeros_now(r[i]);
       flush |= mem_conflict(r[i]);
       if (r[i] && r[i]->mem) {
          unsigned k = 0;
@@ -1653,6 +1764,7 @@ texture_fill(lvmtl_res *tex, unsigned level, unsigned slice, unsigned x, unsigne
    }
    if (level)
       levels_filled(tex);
+   zeros_under(tex, x, y, w, h);
    tex_written(tex);
    pctx->texture_subdata(pctx, tex->pr, level, PIPE_MAP_WRITE, &box, data, row_bytes, image_bytes);
 }
@@ -1740,6 +1852,7 @@ lvmtl_texture_download(lvmtl_res *tex, unsigned level, unsigned slice, unsigned 
       return;
    u_box_3d(x, y, slice, w, h, 1, &box);
    LOCK;
+   zeros_now(tex);
    const uint8_t *src = pctx->texture_map(pctx, tex->pr, level, PIPE_MAP_READ, &box, &xfer);
    if (src) {
       const struct util_format_description *fd = util_format_description(tex->pr->format);
@@ -1791,6 +1904,8 @@ lvmtl_texture_copy_box(lvmtl_res *dst, unsigned dst_level, unsigned dst_slice, u
    LOCK;
    if (dst_level)
       levels_filled(dst);
+   zeros_now(src);
+   zeros_under(dst, dx, dy, w, h);
    tex_written(dst);
    pctx->blit(pctx, &b);
    UNLOCK;
@@ -1821,6 +1936,8 @@ lvmtl_texture_copy(lvmtl_res *dst, unsigned dst_level, unsigned dst_slice, lvmtl
    b.mask = copy_mask(dst->pr->format);
    b.filter = PIPE_TEX_FILTER_NEAREST;
    LOCK;
+   zeros_now(src);
+   zeros_under(dst, 0, 0, w, h);
    tex_written(dst);
    pctx->blit(pctx, &b);
    UNLOCK;
@@ -1902,6 +2019,16 @@ lvmtl_pass_begin(const struct lvmtl_pass *p)
    unsigned clear = 0;
    pthread_mutex_lock(&pass_lock);
    LOCK;
+   for (int i = 0; i < LVMTL_MAX_COLOR; i++) {
+      lvmtl_res *const r = p->color[i];
+      if (r && r->stamp && r->stamp->zero && p->width >= r->pr->width0 && p->height >= r->pr->height0) {
+         r->stamp->zero = false;
+         if (p->load[i] != 2) {
+            clear |= PIPE_CLEAR_COLOR0 << i;
+            memset(&cc[i], 0, sizeof(cc[i]));
+         }
+      }
+   }
    mem_order(p->color, LVMTL_MAX_COLOR);
    for (int i = 0; i < LVMTL_MAX_COLOR; i++) {
       pass_color[i] = p->color[i];
@@ -2436,6 +2563,10 @@ lvmtl_draw(const struct lvmtl_draw *d)
    mem_order(d->vs.tex, d->vs.ntex);
    mem_order(d->fs.tex, d->fs.ntex);
    mem_order(d->ssbo, d->nssbo);
+   for (unsigned i = 0; i < 8; i++) {
+      zeros_now(i < d->vs.nimg ? d->vs.img[i] : NULL);
+      zeros_now(i < d->fs.nimg ? d->fs.img[i] : NULL);
+   }
    for (unsigned n = 0; n < LVMTL_MAX_COLOR; n++)
       mem_written(pass_color[n]);      /* (again: a submission in the middle of the pass forgot it) */
    struct lvmtl_stage fs = d->fs;
@@ -3776,15 +3907,15 @@ lvmtl_flush_fence(void)
    return f;
 }
 
-LVMTL_EXPORT /* The driver keeps small submissions back, to join them, until somebody waits for one: hand this one to the kernel now. */
-void
+/* The driver keeps small submissions back, to join them, until somebody waits for one: hand this one to the kernel now. */
+LVMTL_EXPORT void
 lvmtl_submit(void *fence)
 {
    if (fence)
       screen->fence_finish(screen, NULL, fence, 0);
 }
 
-void
+LVMTL_EXPORT void
 lvmtl_wait(void *fence)
 {
    struct pipe_fence_handle *f = fence;

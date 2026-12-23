@@ -1,7 +1,8 @@
 /*
- * lvprof NAME|PID SECONDS [HZ]: a sampling profiler for the phone (it has no sample(1), no perf). HZ times a second every
- * running thread of the process is looked at: its stack (frame pointers) goes to stdout, and the load addresses of the
+ * lvprof NAME|PID SECONDS [HZ [THREAD]]: a sampling profiler for the phone (it has no sample(1), no perf). HZ times a second
+ * every running thread of the process is looked at: its stack (frame pointers) goes to stdout, and the load addresses of the
  * process' images at the end. prof.py makes a table of it on the PC. Root, and the entitlements of lvprof.ent.
+ * THREAD: only the threads with this in their name, also when they wait (lines with W in place of S); "?": the names.
  */
 #include <mach/mach.h>
 #include <mach/mach_time.h>
@@ -30,7 +31,7 @@ int
 main(int argc, char **argv)
 {
 	if (argc < 3)
-		return fprintf(stderr, "lvprof NAME|PID SECONDS [HZ]\n"), 2;
+		return fprintf(stderr, "lvprof NAME|PID SECONDS [HZ [THREAD]]\n"), 2;
 	int pid = atoi(argv[1]), hz = argc > 3 ? atoi(argv[3]) : 500;
 	if (pid <= 0) {
 		static int all[4096];
@@ -50,6 +51,7 @@ main(int argc, char **argv)
 	mach_timebase_info(&tb);
 	const uint64_t step = 1000000000ull / hz * tb.denom / tb.numer;
 	const uint64_t t0 = mach_absolute_time(), end = t0 + (uint64_t)(atof(argv[2]) * 1e9 * tb.denom / tb.numer);
+	const char *const only = argc > 4 ? argv[4] : NULL;
 	uint64_t next = t0;
 	unsigned rounds = 0, late = 0;
 	static char buf[1 << 20];
@@ -65,10 +67,24 @@ main(int argc, char **argv)
 			mach_msg_type_number_t c = THREAD_BASIC_INFO_COUNT;
 			arm_thread_state64_t s;
 			mach_msg_type_number_t sc = ARM_THREAD_STATE64_COUNT;
-			if (thread_info(th[i], THREAD_BASIC_INFO, (thread_info_t)&bi, &c) == KERN_SUCCESS && bi.run_state == TH_STATE_RUNNING &&
+			thread_identifier_info_data_t id = { 0 };
+			mach_msg_type_number_t ic = THREAD_IDENTIFIER_INFO_COUNT;
+			thread_info(th[i], THREAD_IDENTIFIER_INFO, (thread_info_t)&id, &ic);
+			if (only != NULL) {
+				thread_extended_info_data_t x = { 0 };
+				mach_msg_type_number_t xc = THREAD_EXTENDED_INFO_COUNT;
+				thread_info(th[i], THREAD_EXTENDED_INFO, (thread_info_t)&x, &xc);
+				if (*only == '?')
+					printf("T %llx %s, priority %d\n", id.thread_id, x.pth_name, x.pth_curpri);
+				if (*only == '?' || strstr(x.pth_name, only) == NULL) {
+					mach_port_deallocate(mach_task_self(), th[i]);
+					continue;
+				}
+			}
+			if (thread_info(th[i], THREAD_BASIC_INFO, (thread_info_t)&bi, &c) == KERN_SUCCESS && (only != NULL || bi.run_state == TH_STATE_RUNNING) &&
 			    thread_get_state(th[i], ARM_THREAD_STATE64, (thread_state_t)&s, &sc) == KERN_SUCCESS) {
 				uint64_t fp = (uint64_t)arm_thread_state64_get_fp(s), f[2];
-				printf("S %x %llx %llx", th[i], (uint64_t)arm_thread_state64_get_pc(s) & MASK, (uint64_t)arm_thread_state64_get_lr(s) & MASK);
+				printf("%c %llx %llx %llx", bi.run_state == TH_STATE_RUNNING ? 'S' : 'W', id.thread_id, (uint64_t)arm_thread_state64_get_pc(s) & MASK, (uint64_t)arm_thread_state64_get_lr(s) & MASK);
 				for (int d = 0; d < DEPTH && fp && !(fp & 7) && rd(t, fp, f, 16); d++) {
 					printf(" %llx", f[1] & MASK);
 					if (f[0] <= fp)
@@ -80,6 +96,8 @@ main(int argc, char **argv)
 			mach_port_deallocate(mach_task_self(), th[i]);
 		}
 		vm_deallocate(mach_task_self(), (vm_address_t)th, n * sizeof(*th));
+		if (only != NULL && *only == '?')
+			break;
 		next += step;
 		if (mach_absolute_time() < next)
 			mach_wait_until(next);

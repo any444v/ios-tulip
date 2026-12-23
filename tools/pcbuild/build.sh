@@ -62,6 +62,10 @@ INI
 	llvm-strip -x "$O/topaz-userland/libOSMesa.8.dylib"
 	llvm-install-name-tool -id /usr/lib/libOSMesa.8.dylib "$O/topaz-userland/libOSMesa.8.dylib"
 	ldid -S "$O/topaz-userland/libOSMesa.8.dylib"
+	# every function LVMetal looks up has to be there: without lvmtl_wait each commit waited for the GPU, and nothing said so
+	llvm-nm -gU "$O/topaz-userland/libOSMesa.8.dylib" | rg -o ' _(lvmtl_\w+)$' -r '$1' | sort -u > "$TMP/exports"
+	rg -v '#define' "$M/LVMetalGPU.m" | rg -o '\bSYM\((\w+)\)' -r 'lvmtl_$1' | sort -u | comm -23 - "$TMP/exports" > "$TMP/missing"
+	[ -s "$TMP/missing" ] && { echo "error: libOSMesa does not export:" $(cat "$TMP/missing"); return 1; }
 	echo "libOSMesa ok ($LTO)"
 }
 
