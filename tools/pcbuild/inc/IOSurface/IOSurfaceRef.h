@@ -2,6 +2,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <mach/mach.h>
 typedef struct __IOSurface *IOSurfaceRef; typedef uint32_t IOSurfaceID; typedef uint32_t IOSurfaceLockOptions;
+extern const CFStringRef kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfacePixelFormat, kIOSurfaceBytesPerRow, kIOSurfaceBytesPerElement, kIOSurfaceAllocSize;
 enum { kIOSurfaceLockReadOnly = 1, kIOSurfaceLockAvoidSync = 2 };
 IOSurfaceRef IOSurfaceCreate(CFDictionaryRef); IOSurfaceRef IOSurfaceLookup(IOSurfaceID); IOSurfaceID IOSurfaceGetID(IOSurfaceRef); uint32_t IOSurfaceGetSeed(IOSurfaceRef);
 kern_return_t IOSurfaceLock(IOSurfaceRef, IOSurfaceLockOptions, uint32_t *); kern_return_t IOSurfaceUnlock(IOSurfaceRef, IOSurfaceLockOptions, uint32_t *);

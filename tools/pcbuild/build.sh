@@ -2,7 +2,7 @@
 # build.sh WORK OUT [thin|full]: libOSMesa.8.dylib, LVMetal and the test tools lvab and lvtex of this checkout, built on a
 # Linux PC, into OUT/topaz-userland and OUT/mesa-symbols (as the artifacts of userland-lavender.yml look). WORK: made by
 # setup.sh. BASE: the MakrSas/ios-topaz checkout at the commit named in userland-lavender.yml. thin: seconds when little
-# changed; full: about two minutes, for an image. ONLY=metal: without Mesa.
+# changed; full: about two minutes, for an image. ONLY=metal: without Mesa; ONLY=gl: only libtopaz-gl, libtopaz-inject and backboardd.
 set -e
 HERE=$(cd "$(dirname "$0")" && pwd); T=$(cd "$HERE/../.." && pwd); W=$(realpath "$1"); O=$(realpath -m "$2"); LTO=${3:-thin}
 BASE=${BASE:-$T/../refs/ios-topaz}; M=$T/userland/lavender-metal
@@ -71,7 +71,7 @@ INI
 
 metal() {
 	local f p=()
-	for f in LVMetal LVMetalObjects LVMetalGPU LVMetalAIR LVMetalCapture LVMetalDisplay; do
+	for f in LVMetal LVMetalObjects LVMetalGPU LVMetalAIR LVMetalCapture LVMetalDisplay LVMetalReflect LVMetalArgs; do
 		ccache "${CC[@]}" -O2 -fobjc-arc -Wno-protocol -Wno-objc-protocol-property-synthesis -Wno-objc-property-no-attribute \
 			-Wno-incomplete-implementation -Wno-deprecated-declarations -c "$M/$f.m" -o "$TMP/$f.o" & p+=($!)
 	done
@@ -86,6 +86,27 @@ metal() {
 	echo "LVMetal, lvab, lvtex ok"
 }
 
+# ONLY=gl, after a build with Mesa into the same OUT: libtopaz-gl, libtopaz-inject and the backboardd wrapper, patched as the workflow does it
+gl() {
+	local G=$TMP/work/gpu y=$T/.github/workflows/userland-lavender.yml py to
+	mkdir -p "$TMP/work"; cp -r "$BASE/userland/gpu" "$G"; cp "$T"/userland/lavender-gpu/* "$G/"
+	while read -r py to; do
+		python3 "$T/$py" "$TMP/$to" > "$TMP/patch.log" || { cat "$TMP/patch.log"; echo "error: $py"; return 1; }
+	done < <(rg -o '^ *python3 (userland/lavender-gpu/patch_\w+\.py) (work/gpu/\w+\.c)$' -r '$1 $2' "$y")
+	sed -i -e 's#/topaz/lib/#/usr/lib/#g' -e 's#/topaz/backboardd.env#/usr/lib/topaz-backboardd.env#g' \
+		-e 's#/usr/libexec/real/backboardd#/usr/sbin/backboardd#g' "$G"/*.c
+	llvm-nm -gU "$O/topaz-userland/libOSMesa.8.dylib" | awk '$3 ~ /^_gl/ { print substr($3, 2) }' > "$TMP/exported-gl.txt"
+	python3 "$G/mkeagl.py" "$G/eagl_slots.txt" "$W/mesa/src/mapi/glapi/registry/gl.xml" "$TMP/exported-gl.txt" "$G/eagl.c" > "$G/eagl_gen.h"
+	local l=(-O2 -fuse-ld=lld -framework CoreFoundation -framework IOKit -lobjc) o=$O/topaz-userland
+	"${CC[@]}" "${l[@]}" -framework IOSurface -dynamiclib -install_name /usr/lib/libtopaz-gl.dylib "-I$G" "$o/libOSMesa.8.dylib" \
+		-o "$o/libtopaz-gl.dylib" "$G/eagl.c" "$G/gl_osmesa.c"
+	"${CC[@]}" "${l[@]}" -dynamiclib -install_name /usr/lib/libtopaz-inject.dylib -o "$o/libtopaz-inject.dylib" "$G/topaz_inject.c"
+	"${CC[@]}" -O2 -fuse-ld=lld -o "$o/backboardd" "$G/bbd_wrap.c"
+	ldid -S "$o/libtopaz-gl.dylib"; ldid -S "$o/libtopaz-inject.dylib"; ldid -S "$o/backboardd"
+	echo "libtopaz-gl, libtopaz-inject, backboardd ok"
+}
+
+[ "$ONLY" = gl ] && { gl; ls -la "$O/topaz-userland"; exit; }
 ( metal ) & a=$!
 [ "$ONLY" = metal ] || ( mesa ) & b=$!
 wait $a; wait $b

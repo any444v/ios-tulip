@@ -107,6 +107,10 @@ typedef NSUInteger NSStringEncoding; enum { NSASCIIStringEncoding = 1, NSUTF8Str
 - (void)removeObjectsInRange:(NSRange)r; - (void)setObject:(T)o atIndexedSubscript:(NSUInteger)i; - (void)insertObject:(T)o atIndex:(NSUInteger)i; - (void)removeLastObject; - (void)removeObjectsInArray:(NSArray<T> *)a;
 - (void)replaceObjectAtIndex:(NSUInteger)i withObject:(T)o; - (void)sortUsingComparator:(NSComparator)c;
 @end
+@interface NSHashTable<T> : NSObject <NSFastEnumeration>
++ (NSHashTable<T> *)weakObjectsHashTable; - (void)addObject:(T)o; - (void)removeObject:(T)o;
+@property (readonly) NSUInteger count; @property (readonly, copy) NSArray<T> *allObjects;
+@end
 @interface NSSet<__covariant T> : NSObject <NSCopying, NSFastEnumeration>
 @property (readonly) NSUInteger count; - (BOOL)containsObject:(T)o; + (instancetype)set;
 @end

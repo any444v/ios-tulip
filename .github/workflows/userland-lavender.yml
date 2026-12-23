@@ -97,6 +97,7 @@ jobs:
           python3 userland/lavender-gpu/patch_ctxref.py work/gpu/eagl.c
           python3 userland/lavender-gpu/patch_tcflush.py work/gpu/eagl.c
           python3 userland/lavender-gpu/patch_scanonce.py work/gpu/eagl.c
+          python3 userland/lavender-gpu/patch_avoidsync.py work/gpu/eagl.c
           python3 userland/lavender-gpu/patch_bbdnano.py work/gpu/bbd_wrap.c
           # Mesa patches of this repo (threaded context for OSMesa + a5xx fixes), applied with the base's by mk-mesa-mac.sh
           cp userland/lavender-mesa/*.patch work/mesa/
@@ -177,7 +178,7 @@ jobs:
             -o out/libtopaz-inject.dylib gpu/topaz_inject.c
           $CC -o out/backboardd gpu/bbd_wrap.c
           # lavender: METAL-PLAN stage 1 - the Metal driver bundle's binary and Info.plist (installed by the kernel, xnu 1227)
-          $CC -fobjc-arc -bundle -framework Foundation -framework Metal -framework IOSurface -framework IOKit -o out/LVMetal ../userland/lavender-metal/LVMetal.m ../userland/lavender-metal/LVMetalObjects.m ../userland/lavender-metal/LVMetalGPU.m ../userland/lavender-metal/LVMetalAIR.m ../userland/lavender-metal/LVMetalCapture.m ../userland/lavender-metal/LVMetalDisplay.m
+          $CC -fobjc-arc -bundle -framework Foundation -framework Metal -framework IOSurface -framework IOKit -o out/LVMetal ../userland/lavender-metal/LVMetal.m ../userland/lavender-metal/LVMetalObjects.m ../userland/lavender-metal/LVMetalGPU.m ../userland/lavender-metal/LVMetalAIR.m ../userland/lavender-metal/LVMetalCapture.m ../userland/lavender-metal/LVMetalDisplay.m ../userland/lavender-metal/LVMetalReflect.m ../userland/lavender-metal/LVMetalArgs.m
           cp ../userland/lavender-metal/Info.plist out/LVMetal.plist
           cp $M/libOSMesa.8.dylib out/
           # tulip: the shader comparison (tools/metal/ab), run over SSH; not part of the image
