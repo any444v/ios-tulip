@@ -2,8 +2,10 @@
  * tulip: one render pass written to a file, to look at on the PC (tools/metal/lvcap.py): targets, states, and for every draw
  * its functions, buffers, vertices, indices and textures as they were when the GPU had done it.
  *
- * Boot-args: lv_metal_capp=NAME the process (the start of its name), lv_metal_cap=N passes of N draws or more (default 20).
+ * Boot-args, or variables of the environment: lv_metal_capp=NAME the process (the start of its name), lv_metal_cap=N passes of N draws or more (default 20).
  * The file is <the app's temporary directory>/lvcap.bin, of the newest such pass (one in three seconds, 20 at most).
+ * lv_metal_capn=N: every pass, 20 at most, that has a draw of just N vertices or indices, each to a file of its own (lvcap-1.bin ...), while there is
+ * a file /private/var/tmp/lvcapgo.
  * Layout: records of { char tag[4]; uint32_t size; bytes }: "TEXT" is a line of JSON, "BLOB" are bytes the lines after it
  * name by number (0, 1, 2 ... in the order they come).
  */
@@ -12,6 +14,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <unistd.h>
 
 #import "LVMetalObjects.h"
 
@@ -44,6 +47,10 @@ text(NSString *s)
 static BOOL
 cap_mine(void)
 {
+	const char *const env = getenv("lv_metal_capp");        /* (launchctl setenv: no boot for it) */
+	if (env != NULL) {
+		return env[0] != 0 && strncmp(getprogname(), env, strlen(env)) == 0;
+	}
 	char args[1024] = "";
 	size_t len = sizeof(args) - 1;
 	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) {
@@ -194,16 +201,28 @@ lv_capture(LVRenderEncoder *e, const struct lvmtl_pass *p, const struct lvmtl_ap
 	static CFAbsoluteTime last;
 	const CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
 	const int at = lv_capture_on();
-	if (at == 0 || (int)e->_recs.n < at || count >= 20 || now - last < 3) {
+	if (at == 0 || (int)e->_recs.n < at || count >= 20) {
+		return;
+	}
+	static int only = -1;
+	if (only < 0) {
+		only = MAX(lv_bootarg("lv_metal_capn", 0), 0);
+	}
+	BOOL has = only == 0;
+	for (unsigned i = 0; !has && i < e->_recs.n; i++) {
+		has = lv_rec_at(&e->_recs, i)->d.count == (unsigned)only;
+	}
+	if (!has || (only == 0 && now - last < 3) || (only != 0 && access("/private/var/tmp/lvcapgo", F_OK) != 0)) {
 		return;
 	}
 	@synchronized ([LVRenderEncoder class]) {
-		if (now - last < 3) {
+		if (only == 0 && now - last < 3) {
 			return;
 		}
 		count++;
 		g->flush(1);
-		NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"lvcap.bin"];
+		NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:only == 0 ? @"lvcap.bin" :
+		    [NSString stringWithFormat:@"lvcap-%d.bin", count]];
 		NSString *made = [path stringByAppendingString:@".new"];
 		if ((out = fopen(made.fileSystemRepresentation, "wb")) == NULL) {
 			fprintf(stderr, "LVMetal: capture: cannot write %s\n", made.UTF8String);
@@ -507,7 +526,7 @@ lv_frame_log(NSArray *passes, NSArray *drawables)
 			}
 			fprintf(f, "    %p %s n %u x %u, scissor %d,%d %dx%d, vp %.0f,%.0f %.0fx%.0f%s", (__bridge void *)p, p != nil ? p->_names.UTF8String : "?", d->count, d->instances,
 			    d->scissor[0], d->scissor[1], d->scissor[2], d->scissor[3], d->viewport[0], d->viewport[1], d->viewport[2], d->viewport[3],
-			    d->fbtex[0] || d->fbtex[1] || d->fbtex[2] || d->fbtex[3] ? ", READS TARGET" : "");
+			    lvmtl_reads_target(d) ? ", READS TARGET" : "");
 			for (unsigned i = 0; i < d->fs.ntex; i++) {
 				LVTexture *t = d->fs.tex[i] != NULL ? texs[[NSValue valueWithPointer:d->fs.tex[i]]] : nil;
 				if (t != nil) {

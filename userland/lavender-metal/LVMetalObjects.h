@@ -361,6 +361,7 @@ lvmtl_res *lv_canvas_for(const struct lvmtl_api *g, IOSurfaceRef s, MTLPixelForm
     bool target);
 void lv_canvas_drawn(IOSurfaceRef s, unsigned turn, int x, int y, int w, int h);
 void lv_canvas_show(const struct lvmtl_api *g);
+void lv_canvas_upright(const struct lvmtl_api *g, LVRenderEncoder *e);
 /* what of the passes need not be drawn: a beginning as in the last frames (the wallpaper) is copied, and what later draws hide
  * is left out; true: lv_memo_end is to be called when they have run */
 bool lv_frame_begin(const struct lvmtl_api *g, NSArray *passes);

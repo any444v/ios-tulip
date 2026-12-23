@@ -29,6 +29,7 @@ static unsigned canvas_w, canvas_h;
 static lvmtl_res *aside, *aside_srgb;           /* the canvas of a screen on its side: canvas_h x canvas_w */
 static unsigned aside_turn;                     /* (its textures' rotation) */
 static bool on_aside;                           /* which of the two has the last frame */
+static struct lv_box behind_aside;              /* (while it is that one) where the upright canvas has not got it, upright */
 static struct lv_box drawn;                     /* on the canvas since the last copy out, as it lies on the surface */
 static IOSurfaceRef drawn_for;                  /* the surface CoreAnimation meant (+1) */
 static struct {
@@ -127,6 +128,9 @@ lv_canvas_drawn(IOSurfaceRef s, unsigned turn, int x, int y, int w, int h)
 	b.y1 = MIN(b.y1, all.y1);
 	os_unfair_lock_lock(&lock);
 	lv_box_add(&drawn, b);
+	if (turn != 0) {
+		lv_box_add(&behind_aside, b);
+	}
 	if (drawn_for != s) {
 		if (drawn_for != NULL) {
 			CFRelease(drawn_for);
@@ -162,6 +166,7 @@ lv_canvas_turned(const struct lvmtl_api *g, NSArray *passes)
 	os_unfair_lock_lock(&lock);
 	if ((side != 0) != on_aside) {
 		on_aside = side != 0;
+		behind_aside = (struct lv_box){ 0 };
 		if (canvas != NULL && aside != NULL) {
 			if (side) {
 				g->texture_turn(aside, canvas, (4 - aside_turn) & 3, 0, 0, canvas_h, canvas_w);
@@ -172,6 +177,41 @@ lv_canvas_turned(const struct lvmtl_api *g, NSArray *passes)
 	}
 	os_unfair_lock_unlock(&lock);
 	return side == 0;
+}
+
+/*
+ * Before a pass, while the screen lies on its side: does it read what is on the screen (what is behind a blur, the corners CoreAnimation
+ * keeps of what an alert is drawn over)? An Apple GPU turns only what it writes to a texture with a rotation; it reads the memory
+ * as it is, upright, and CoreAnimation's coordinates are for that. So those draws read the upright canvas, brought up to date.
+ */
+void
+lv_canvas_upright(const struct lvmtl_api *g, LVRenderEncoder *e)
+{
+	if (!on_aside) {
+		return;
+	}
+	os_unfair_lock_lock(&lock);
+	bool ready = false;
+	for (unsigned k = 0; on_aside && canvas != NULL && k < e->_recs.n; k++) {
+		struct lvmtl_draw *const d = &lv_rec_at(&e->_recs, k)->d;
+		for (unsigned i = 0; i < d->fs.ntex; i++) {
+			const bool srgb = aside_srgb != NULL && d->fs.tex[i] == aside_srgb;
+			if (d->fs.tex[i] == NULL || (d->fs.tex[i] != aside && !srgb)) {
+				continue;
+			}
+			if (srgb && canvas_srgb == NULL) {
+				canvas_srgb = g->texture_view(canvas, 0, 1, 0, 1, (unsigned)MTLPixelFormatBGRA8Unorm_sRGB);
+			}
+			const struct lv_box b = behind_aside;
+			if (!ready && b.x1 > b.x0 && b.y1 > b.y0) {
+				g->texture_turn(canvas, aside, aside_turn, (unsigned)b.x0, (unsigned)b.y0, (unsigned)(b.x1 - b.x0), (unsigned)(b.y1 - b.y0));
+				behind_aside = (struct lv_box){ 0 };
+			}
+			ready = true;
+			d->fs.tex[i] = srgb && canvas_srgb != NULL ? canvas_srgb : canvas;
+		}
+	}
+	os_unfair_lock_unlock(&lock);
 }
 
 static bool
@@ -405,7 +445,7 @@ lv_covered(const struct lv_recs *records, int w, int h, uint8_t *skip)
 			n++;
 			continue;
 		}
-		if (d->fbtex[0] | d->fbtex[1] | d->fbtex[2] | d->fbtex[3]) {
+		if (lvmtl_reads_target(d)) {
 			nover = 0;
 			continue;
 		}

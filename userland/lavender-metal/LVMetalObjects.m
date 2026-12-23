@@ -2865,7 +2865,7 @@ lv_keep(__unsafe_unretained LVRenderEncoder *e, __unsafe_unretained id o)
 				out->taps = _pipe->_taps;
 			}
 			const bool all = d->count == 6 && _depth == nil && _fill == MTLTriangleFillModeFill && _cull == MTLCullModeNone &&
-			    d->fbtex[0] == 0 && d->fbtex[1] == 0 && d->fbtex[2] == 0 && d->fbtex[3] == 0;
+			    !lvmtl_reads_target(d);
 			out->opaque = all && _pipe->_opaque;
 			out->picture = all && _pipe->_over && out->scale != NULL ? picture : nil;
 			out->edge = edge;
@@ -4320,6 +4320,7 @@ lv_finish_upto(LVCommandBuffer *cb)
 		}
 		return all;
 	}
+	lv_canvas_upright(g, e);
 	for (NSUInteger i = 0; i < LVMTL_MAX_COLOR; i++) {
 		LVTexture *t = (LVTexture *)e.pass.colorAttachments[i].texture;
 		if (t == nil || ![t isKindOfClass:[LVTexture class]] || !t->_canvas) {
