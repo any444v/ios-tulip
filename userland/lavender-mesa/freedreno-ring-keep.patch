@@ -1,0 +1,98 @@
+lavender: the UI's buffers stay in the caches longer; no kernel calls that do nothing; no buffer for the binning pass there is not.
+diff --color -ruN a/src/freedreno/drm/freedreno_bo_cache.c b/src/freedreno/drm/freedreno_bo_cache.c
+--- a/src/freedreno/drm/freedreno_bo_cache.c	2026-12-23 16:43:21.104471773 +0500
++++ b/src/freedreno/drm/freedreno_bo_cache.c	2026-12-23 16:43:21.115903704 +0500
+@@ -143,7 +143,9 @@
+          bo = first_bo(&bucket->list);
+ 
+          /* keep things in cache for at least 1 second: */
+-         if (time && ((time - bo->free_time) <= 1))
++         if (time && ((time - bo->free_time) <= MAX2(cache->age, 1)))
++            break;
++         if (time && bucket->size <= 64 * 1024 && bucket->count <= cache->keep)
+             break;
+ 
+          if (cnt == 0) {
+@@ -280,7 +282,8 @@
+    bool empty = true;
+    simple_mtx_lock(&cache->lock);
+    for (int i = 0; i < cache->num_buckets; i++)
+-      empty &= list_is_empty(&cache->cache_bucket[i].list);
++      empty &= list_is_empty(&cache->cache_bucket[i].list) ||
++               (cache->cache_bucket[i].size <= 64 * 1024 && cache->cache_bucket[i].count <= cache->keep);
+    simple_mtx_unlock(&cache->lock);
+    return empty;
+ }
+diff --color -ruN a/src/freedreno/drm/freedreno_device.c b/src/freedreno/drm/freedreno_device.c
+--- a/src/freedreno/drm/freedreno_device.c	2026-12-23 16:43:21.104610782 +0500
++++ b/src/freedreno/drm/freedreno_device.c	2026-12-23 16:43:21.115818135 +0500
+@@ -91,6 +91,18 @@
+       _mesa_hash_table_create(NULL, _mesa_hash_u32, _mesa_key_u32_equal);
+    fd_bo_cache_init(&dev->bo_cache, false, "bo");
+    fd_bo_cache_init(&dev->ring_cache, true, "ring");
++#ifdef __APPLE__
++   /*
++    * lavender: a second after an animation the command buffers of its frames
++    * (some 130) were gone, and the next animation began with making them
++    * anew, a millisecond each to map. The UI's own process keeps them (6 MB).
++    */
++   dev->bo_cache.age = dev->ring_cache.age = 1;
++   if (!strcmp(getprogname(), "backboardd")) {
++      dev->ring_cache.keep = 192;
++      dev->bo_cache.age = 10;          /* (its textures: as many as there are frames under way, of each size) */
++   }
++#endif
+ 
+    list_inithead(&dev->deferred_submits);
+    simple_mtx_init(&dev->submit_lock, mtx_plain);
+diff --color -ruN a/src/freedreno/drm/freedreno_priv.h b/src/freedreno/drm/freedreno_priv.h
+--- a/src/freedreno/drm/freedreno_priv.h	2026-12-23 16:43:21.104732511 +0500
++++ b/src/freedreno/drm/freedreno_priv.h	2026-12-23 16:43:21.115715285 +0500
+@@ -109,6 +109,8 @@
+ };
+ 
+ struct fd_bo_cache {
++   int keep;            /* lavender: so many small buffers of a size stay, however old */
++   int age;             /* lavender: the others go after so many seconds */
+    const char *name;
+    simple_mtx_t lock;
+    struct fd_bo_bucket cache_bucket[14 * 4];
+diff --color -ruN a/src/freedreno/drm/msm/msm_bo.c b/src/freedreno/drm/msm/msm_bo.c
+--- a/src/freedreno/drm/msm/msm_bo.c	2026-12-23 16:43:21.104865631 +0500
++++ b/src/freedreno/drm/msm/msm_bo.c	2026-12-23 16:43:21.091872067 +0500
+@@ -69,6 +69,11 @@
+    };
+    int ret;
+ 
++#ifdef __APPLE__
++   /* lavender: our kernel keeps every buffer's memory, asking it is a call for nothing, twice for each use of a buffer */
++   return 1;
++#endif
++
+    /* older kernels do not support this: */
+    if (bo->dev->version < FD_VERSION_MADVISE)
+       return willneed;
+@@ -107,6 +112,10 @@
+    char buf[32];
+    int sz;
+ 
++#ifdef __APPLE__
++   return;              /* lavender: (and keeps no names) */
++#endif
++
+    if (bo->dev->version < FD_VERSION_SOFTPIN)
+       return;
+ 
+diff --color -ruN a/src/gallium/drivers/freedreno/freedreno_batch.c b/src/gallium/drivers/freedreno/freedreno_batch.c
+--- a/src/gallium/drivers/freedreno/freedreno_batch.c	2026-12-23 16:43:21.104974000 +0500
++++ b/src/gallium/drivers/freedreno/freedreno_batch.c	2026-12-23 16:43:21.093290220 +0500
+@@ -96,7 +96,8 @@
+       batch->gmem = alloc_ring(batch, 0x100000, FD_RINGBUFFER_PRIMARY);
+ 
+       /* a6xx+ re-uses draw rb for both draw and binning pass: */
+-      if (ctx->screen->gen < 6) {
++      /* tulip: (nothing goes there without tiles, freedreno-a5xx-nobinning.patch) */
++      if (ctx->screen->gen < 6 && !FD_DBG(SYSMEM)) {
+          batch->binning = alloc_ring(batch, 0x100000, 0);
+       }
+    }

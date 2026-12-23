@@ -1,0 +1,38 @@
+lavender: fast clears in sysmem mode: not with the buffer's old pixels left in the colour cache, and of UBWC buffers too.
+diff --color -ruN a/src/gallium/drivers/freedreno/a5xx/fd5_draw.c b/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_draw.c	2026-12-23 17:44:21.611342696 +0500
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_draw.c	2026-12-23 17:44:21.611428276 +0500
+@@ -235,11 +235,32 @@
+     * BYPASS too (FD_MESA_DEBUG=sysmem), and a BYPASS clear of UBWC was never seen
+     * (docs/UBWC-A5XX.md 9); draws into UBWC in BYPASS were (3).
+     */
++   bool ubwc = false;
+    for (unsigned i = 0; i < pfb->nr_cbufs; i++) {
+       if (pfb->cbufs[i] && (buffers & (PIPE_CLEAR_COLOR0 << i)) &&
+           fd_resource_ubwc_enabled(fd_resource(pfb->cbufs[i]->texture),
+                                    pfb->cbufs[i]->u.tex.level))
+-         return false;
++         ubwc = true;
++   }
++   /* (freedreno-a5xx-ubwcwipe.patch): it does that right (tools/metal/ab/lvtex.m, "clears"), in 0.19 ms for
++    * 828x1792 pixels instead of the draw's 0.65. FD_A5XX_UBWC_CLEAR=0: the draw */
++   static int lv_fast = -1;
++   if (lv_fast < 0)
++      lv_fast = debug_get_num_option("FD_A5XX_UBWC_CLEAR", 1);
++   if (ubwc && !lv_fast)
++      return false;
++
++   /* straight to memory (sysmem), this clear does not go through the colour cache. What was there of the
++    * buffer from its last pass stayed, and a draw that blends saw it in place of the clear: the smooth edge
++    * of a layer got harder from frame to frame, in the 16 pixel blocks drawn last. (The invalidate at the
++    * batch's beginning is not waited for.)
++    */
++   if (FD_DBG(SYSMEM) && (buffers & FD_BUFFER_COLOR)) {
++      fd5_event_write(ctx->batch, ring, PC_CCU_FLUSH_COLOR_TS, true);
++      OUT_WFI5(ring);
++      fd5_cache_flush(ctx->batch, ring);
++      fd5_event_write(ctx->batch, ring, PC_CCU_INVALIDATE_COLOR, false);
++      OUT_WFI5(ring);
+    }
+ 
+    fd5_emit_render_cntl(ctx, true, false);
