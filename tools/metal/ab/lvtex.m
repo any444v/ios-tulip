@@ -7,6 +7,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <math.h>
+#include <sys/resource.h>
 
 static id<MTLDevice> dev;
 static id<MTLCommandQueue> q;
@@ -499,6 +500,131 @@ depth(const char *name, MTLPixelFormat f, NSUInteger w, NSUInteger h, int how)  
 	result(line, wrong, (unsigned)(w * h), first);
 }
 
+static double
+cpu_ms(void)
+{
+	struct rusage u;
+	getrusage(RUSAGE_SELF, &u);
+	return (double)(u.ru_utime.tv_sec + u.ru_stime.tv_sec) * 1e3 + (double)(u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e3;
+}
+
+/* what a clock takes now, in ms (the core and its clock change all the time): additions that wait for each other */
+static double
+clock_ms(void)
+{
+	const double from = cpu_ms();
+	unsigned long n = 1000000, x = 0;
+	__asm__ volatile("1: add %1, %1, #1\n add %1, %1, #1\n add %1, %1, #1\n add %1, %1, #1\n add %1, %1, #1\n add %1, %1, #1\n"
+	    "add %1, %1, #1\n add %1, %1, #1\n subs %0, %0, #8\n b.ne 1b" : "+r"(n), "+r"(x) : : "cc");
+	return (cpu_ms() - from) / 1e6;
+}
+
+static int
+by_size(const void *a, const void *b)
+{
+	const double x = *(const double *)a, y = *(const double *)b;
+	return x < y ? -1 : x > y;
+}
+
+/* a thousand draws in a pass, a 4x4 cell each, with another state every time: what one of them leaves must not reach the next.
+ * plain: the same state for all of them but the cell and its corners (what a draw costs at the least) */
+static void
+draws(const char *name, bool plain, int rounds)
+{
+	if (!wanted(name)) {
+		return;
+	}
+	const NSUInteger w = 160, h = 100, n = 1000;
+	MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+	pd.vertexFunction = [lib newFunctionWithName:@"side_v"];
+	pd.fragmentFunction = [lib newFunctionWithName:@"tex_f"];
+	pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Float;
+	id<MTLRenderPipelineState> copy = [dev newRenderPipelineStateWithDescriptor:pd error:nil], add, face;
+	pd.colorAttachments[0].blendingEnabled = YES;
+	pd.colorAttachments[0].sourceRGBBlendFactor = pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOne;
+	pd.colorAttachments[0].sourceAlphaBlendFactor = pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+	add = [dev newRenderPipelineStateWithDescriptor:pd error:nil];
+	pd.colorAttachments[0].blendingEnabled = NO;
+	pd.fragmentFunction = [lib newFunctionWithName:@"side_f"];
+	face = [dev newRenderPipelineStateWithDescriptor:pd error:nil];
+	NSMutableArray<id<MTLTexture>> *ts = [NSMutableArray new];
+	float *px = malloc(w * h * 16);
+	for (NSUInteger k = 0; k < 7; k++) {
+		for (NSUInteger i = 0; i < w * h * 4; i++) {
+			px[i] = (float)(k + 1) / 16 + (float)(i % 4) / 4;
+		}
+		[ts addObject:tex(MTLPixelFormatRGBA32Float, w, h, 1, MTLTextureType2D)];
+		[ts[k] replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:px bytesPerRow:w * 16];
+	}
+	free(px);
+	/* corners: a triangle over everything, clockwise, then the same the other way round, each cell's own two in a buffer */
+	static const float all[2][12] = { { -1, -1, 0, 1, -1, 3, 0, 1, 3, -1, 0, 1 }, { -1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1 } };
+	id<MTLBuffer> own = [dev newBufferWithLength:n * 96 options:MTLResourceStorageModeShared];
+	for (NSUInteger i = 0; i < n; i++) {
+		memcpy((char *)own.contents + i * 96, all, 96);
+	}
+	const uint16_t ix[6] = { 7, 7, 7, 0, 1, 2 };
+	id<MTLBuffer> index = [dev newBufferWithBytes:ix length:sizeof(ix) options:MTLResourceStorageModeShared];
+	id<MTLTexture> t = tex(MTLPixelFormatRGBA32Float, w, h, 1, MTLTextureType2D);
+	if (getenv("ROUNDS") != NULL) {
+		rounds = atoi(getenv("ROUNDS"));
+	}
+	double *clocks = calloc((size_t)rounds, sizeof(double)), *us = calloc((size_t)rounds, sizeof(double));
+	for (int r = 0; r < rounds; r++) {
+		@autoreleasepool {
+			const double unit = clock_ms(), from = cpu_ms();
+			id<MTLCommandBuffer> cb = [q commandBuffer];
+			id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(t, nil, 0)];
+			if (plain) {
+				[e setRenderPipelineState:copy];
+				[e setFragmentTexture:ts[0] atIndex:0];
+			}
+			for (NSUInteger i = 0; i < n; i++) {
+				const NSUInteger turn = plain ? 0 : i % 3 == 1;
+				[e setScissorRect:(MTLScissorRect){ i % 40 * 4, i / 40 * 4, 4, 4 }];
+				if (!plain) {
+					[e setRenderPipelineState:i % 13 == 0 ? face : (i / 3) % 2 ? add : copy];
+					[e setFragmentTexture:ts[i % 7] atIndex:0];
+					[e setCullMode:i % 11 == 0 ? MTLCullModeBack : MTLCullModeNone];
+				}
+				if (!plain && i % 4 == 0) {
+					[e setVertexBytes:all[turn] length:48 atIndex:0];
+				} else {
+					[e setVertexBuffer:own offset:i * 96 + turn * 48 atIndex:0];
+				}
+				if (!plain && i % 5 == 0) {
+					[e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16 indexBuffer:index
+					    indexBufferOffset:6];
+				} else {
+					[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+				}
+			}
+			[e endEncoding];
+			[cb commit];
+			[cb waitUntilCompleted];
+			us[r] = cpu_ms() - from;
+			clocks[r] = us[r] * 2 / (unit + clock_ms());
+		}
+	}
+	NSData *got = bytes(t, 0, 16);
+	NSString *first = nil;
+	const unsigned wrong = compare(got.bytes, w * h, ^(NSUInteger at, float *c) {
+		const NSUInteger i = at / w / 4 * 40 + at % w / 4;
+		const bool front = plain || i % 3 != 1;
+		for (int k = 0; k < 4; k++) {
+			const float v = (float)((plain ? 0 : i % 7) + 1) / 16 + (float)k / 4, clear = k == 3;
+			c[k] = !plain && i % 11 == 0 && !front ? clear : !plain && i % 13 == 0 ? k == 3 || k == (front ? 0 : 1)
+			    : !plain && (i / 3) % 2 ? v + clear : v;
+		}
+	}, 0.0001f, &first);
+	result(name, wrong, (unsigned)(w * h), first);
+	qsort(us, (size_t)rounds, sizeof(double), by_size);
+	qsort(clocks, (size_t)rounds, sizeof(double), by_size);
+	printf("     %-44s %.0f clocks, %.2f us of the CPU each\n", name, clocks[rounds / 2] / (double)n, us[rounds / 2] * 1e3 / (double)n);
+	free(clocks);
+	free(us);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -520,6 +646,8 @@ main(int argc, char **argv)
 		cube();
 		sides();
 		attributes();
+		draws("1000 draws, another state each", false, 40);
+		draws("1000 draws, the same state", true, 40);
 		step("copies: 16x16 from one buffer", 0, 208, 16);
 		step("copies: 64x64 from one buffer", 0, 256, 64);
 		step("copies: 16x16, a buffer for each", 1, 208, 16);

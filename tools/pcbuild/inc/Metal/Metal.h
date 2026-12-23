@@ -29,6 +29,7 @@ LVE(MTLPurgeableState) { MTLPurgeableStateKeepCurrent = 1, MTLPurgeableStateNonV
 LVE(MTLPrimitiveType) { MTLPrimitiveTypePoint = 0, MTLPrimitiveTypeLine, MTLPrimitiveTypeLineStrip, MTLPrimitiveTypeTriangle, MTLPrimitiveTypeTriangleStrip };
 LVE(MTLIndexType) { MTLIndexTypeUInt16 = 0, MTLIndexTypeUInt32 = 1 };
 LVE(MTLWinding) { MTLWindingClockwise = 0, MTLWindingCounterClockwise = 1 };
+enum { MTLBlendFactorZero = 0, MTLBlendFactorOne = 1 };
 LVE(MTLCullMode) { MTLCullModeNone = 0, MTLCullModeFront = 1, MTLCullModeBack = 2 };
 LVE(MTLTriangleFillMode) { MTLTriangleFillModeFill = 0, MTLTriangleFillModeLines = 1 };
 LVE(MTLDepthClipMode) { MTLDepthClipModeClip = 0, MTLDepthClipModeClamp = 1 };
@@ -219,7 +220,9 @@ typedef void (^MTLDrawablePresentedHandler)(id<MTLDrawable> d);
 - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i; - (void)setFragmentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i;
 - (void)setVertexBytes:(const void *)b length:(NSUInteger)n atIndex:(NSUInteger)i;
 - (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i; - (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i;
-- (void)setFrontFacingWinding:(MTLWinding)w; - (void)setCullMode:(MTLCullMode)c;
+- (void)setFrontFacingWinding:(MTLWinding)w; - (void)setCullMode:(MTLCullMode)c; - (void)setScissorRect:(MTLScissorRect)r;
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)b
+	indexBufferOffset:(NSUInteger)o;
 - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n;
 - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i;
 @end

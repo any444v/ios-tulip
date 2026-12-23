@@ -68,7 +68,7 @@ INI
 metal() {
 	local f p=()
 	for f in LVMetal LVMetalObjects LVMetalGPU LVMetalAIR LVMetalCapture LVMetalDisplay; do
-		ccache "${CC[@]}" -O1 -fobjc-arc -Wno-protocol -Wno-objc-protocol-property-synthesis -Wno-objc-property-no-attribute \
+		ccache "${CC[@]}" -O2 -fobjc-arc -Wno-protocol -Wno-objc-protocol-property-synthesis -Wno-objc-property-no-attribute \
 			-Wno-incomplete-implementation -Wno-deprecated-declarations -c "$M/$f.m" -o "$TMP/$f.o" & p+=($!)
 	done
 	for f in "${p[@]}"; do wait "$f"; done
