@@ -3073,10 +3073,25 @@ lv_aspect(MTLPixelFormat f, MTLBlitOption o)
 /* a buffer it reads or writes: kept in mind if it is on the program's own memory */
 - (void)lv_usesBuffer:(id)b
 {
+	_outside = _outside || ![b isKindOfClass:[LVBuffer class]] || ((LVBuffer *)b)->_surface != NULL || ((LVBuffer *)b)->_user != NULL;
 	if ([b isKindOfClass:[LVBuffer class]] && ((LVBuffer *)b)->_user != NULL) {
 		_users = _users ?: [NSMutableArray array];
 		[_users addObject:b];
 	}
+}
+/* copies between textures and buffers of this program alone */
+- (BOOL)lv_ownOnly
+{
+	for (id o in _used) {
+		LVTexture *t = o;
+		while ([t isKindOfClass:[LVTexture class]] && t->_parent != nil) {
+			t = t->_parent;
+		}
+		if (![t isKindOfClass:[LVTexture class]] || t->_iosurface != NULL || t->_memOwner != nil) {
+			return NO;
+		}
+	}
+	return !_outside;
 }
 /*
  * Texture copies (NRF's still pipeline uses copyFromTexture:sourceSlice:...; it went to forwardInvocation and nothing
@@ -4159,6 +4174,11 @@ lv_pipe_like_me(void)
 	_asked = YES;
 	for (id enc in _passes) {
 		LVRenderEncoder *const e = enc;
+		/* (CoreAnimation measures how bright it is behind the status bar 5 times a second and copies that out after the picture:
+		 * those frames, every 13th of a list being scrolled, were handed over 4 ms late) */
+		if ([enc isKindOfClass:[LVBlitEncoder class]] && [(LVBlitEncoder *)enc lv_ownOnly]) {
+			continue;
+		}
 		if (![enc isKindOfClass:[LVRenderEncoder class]]) {
 			return NO;
 		}
@@ -4183,6 +4203,7 @@ lv_pipe_like_me(void)
 			on = t;
 		}
 	}
+	_ownOnly = on == nil && _passes.count != 0 && _drawables.count == 0 && _waits == nil && _signals == nil;
 	if (on == nil || _drawables.count != 0 || _waits != nil) {
 		return NO;
 	}
@@ -4504,14 +4525,26 @@ lv_finish_upto(LVCommandBuffer *cb)
 - (BOOL)commitAndWaitUntilSubmitted
 {
 	static dispatch_group_t last;           /* (lv_order_lock) the display's frame before this */
-	if (lv_piped() && [self lv_promiseFrame]) {
+	static IOSurfaceID lastOn;              /* ... and what it was drawn on */
+	const BOOL piped = lv_piped(), frame = piped && [self lv_promiseFrame];
+	if (piped && !frame && _ownOnly) {
+		/* (the first part of a frame, see LV_FRAME_PART, up to its picture: nobody else sees any of it) */
+		lv_pipe_like_me();
+		[self commit];
+		return YES;
+	}
+	if (frame) {
+		const IOSurfaceID on = IOSurfaceGetID(_shownOn);
 		lv_pipe_like_me();
 		[self commit];
 		os_unfair_lock_lock(&lv_order_lock);
 		dispatch_group_t before = last;
 		last = _sent;
+		/* (the second part of a frame does not wait for the first one) */
+		const bool same = lastOn == on;
+		lastOn = on;
 		os_unfair_lock_unlock(&lv_order_lock);
-		if (before != nil) {            /* (one frame ahead, not more) */
+		if (before != nil && !same) {   /* (one frame ahead, not more) */
 			dispatch_group_wait(before, DISPATCH_TIME_FOREVER);
 		}
 		return YES;

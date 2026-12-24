@@ -259,7 +259,9 @@ void lv_recs_free(struct lv_recs *r);
 	NSMutableArray *_used;          /* the textures they read and write */
 	NSMutableArray *_users;         /* the buffers among them on the program's own memory */
 	unsigned _back;                 /* how many of them go to memory the CPU reads */
+	bool _outside;                  /* a buffer among them is not this program's own (a surface, given memory) */
 }
+- (BOOL)lv_ownOnly;
 @end
 
 /* stage 3: a kernel; its gallium shader per threadgroup size (Iridium: SpecIds 0-2) */
@@ -354,6 +356,7 @@ id lv_arg_object(const struct lvmtl_air_info *in, unsigned n, id const __strong 
 	IOSurfaceRef _shownOn;                   /* (+1) the display's surface this draws on, given to the display before it is with the GPU: */
 	uint32_t _promise;                       /* the number of that promise to the kernel; 0: none */
 	BOOL _asked;                             /* whether it can be promised */
+	BOOL _ownOnly;                           /* it draws on textures of this program alone (lv_promiseFrame) */
 	NSMutableArray<LVTexture *> *_reads;     /* textures on other programs' surfaces, not to be drawn on before it is */
 	BOOL _late;                              /* waited long enough for its events */
 	CFTimeInterval _begun, _gone, _ended;    /* the commit, its end, the GPU's end (seconds of mach_absolute_time) */
