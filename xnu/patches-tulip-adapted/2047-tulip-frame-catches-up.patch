@@ -44,7 +44,7 @@ index 7b622d1..35e6a07 100644
  		IOLockWakeup(cd_lock, &cd_event, true);
  	}
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index eebd196..6fe387b 100644
+index eebd196..183f137 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
 @@ -473,7 +473,9 @@ public:
@@ -110,7 +110,7 @@ index eebd196..6fe387b 100644
  		IOLockLock(fQLock);
  		while (fQWaiting == 0) {
  			IOLockSleep(fQLock, fQRec, THREAD_UNINT);
-@@ -2502,10 +2514,19 @@ AppleCLCD::presenter(void)
+@@ -2502,12 +2514,22 @@ AppleCLCD::presenter(void)
  		memcpy(held, fQHeld[fQFirst], sizeof(held));
  		memcpy(due, fQDue[fQFirst], sizeof(due));
  		memcpy(number, fQDueNumber[fQFirst], sizeof(number));
@@ -130,8 +130,11 @@ index eebd196..6fe387b 100644
 +			}
  		} else {
  			showPending(rec, held);
++			sweet_hold_set(passed, false);
  		}
-@@ -2550,8 +2571,64 @@ AppleCLCD::settle(uint8_t *rec, SweetSurface **held, SweetSurface **due, const u
+ 		IOLockLock(fQLock);
+ 		fQFirst = (fQFirst + 1) % 2;
+@@ -2550,8 +2572,64 @@ AppleCLCD::settle(uint8_t *rec, SweetSurface **held, SweetSurface **due, const u
  	}
  }
  
@@ -198,7 +201,7 @@ index eebd196..6fe387b 100644
  {
  	SweetSurface *held[4];
  	memcpy(held, heldIn, sizeof(held));
-@@ -2602,6 +2679,40 @@ AppleCLCD::showDirect(const uint8_t *rec, SweetSurface **heldIn)
+@@ -2602,6 +2680,40 @@ AppleCLCD::showDirect(const uint8_t *rec, SweetSurface **heldIn)
  				cal_frames = frames;
  			}
  		}
@@ -239,7 +242,7 @@ index eebd196..6fe387b 100644
  		if (latch_sleep && frame_us != 0 && fCtl0 != NULL && fVTotal > 100 && (fCtl0[0x18 / 4] & 0x20001) != 0) {
  			uint32_t line = fIntf1[(0x800 + 0x0b0) / 4] & 0xffff;
  			if (line < fVTotal) {
-@@ -2628,6 +2739,7 @@ AppleCLCD::showDirect(const uint8_t *rec, SweetSurface **heldIn)
+@@ -2628,6 +2740,7 @@ AppleCLCD::showDirect(const uint8_t *rec, SweetSurface **heldIn)
  			IOLog("SWEET FB: %llu swaps (direct)\n", sweet_fb_swap_count);
  		}
  	}
