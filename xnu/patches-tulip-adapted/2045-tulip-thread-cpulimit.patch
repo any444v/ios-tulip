@@ -1,0 +1,44 @@
+tulip 2045: the interface threads are not put to sleep in the middle of an animation
+
+iOS gives backboardd's display thread, SpringBoard's main thread and some others a fixed priority and, against one that never ends, a limit:
+proc_setthread_cpupercent(90, 30), 27 ms of work in every 30. An iPhone never comes near it. On this phone an app's opening keeps the display
+thread busy for all of its 0.6 s, so the kernel put it to sleep for 3.3 ms every 30 ms (kdebug: 34 times in an opening and a closing), with
+the Metal library's lock held: a dropped frame, and the other drawing thread waited with it. Such short limits (80 % and more of 100 ms and
+less) are now 99 % of a second: the guard stays, an animation does not meet it. lv_cpulimit=1 brings the asked numbers back.
+
+diff --git a/bsd/kern/kern_resource.c b/bsd/kern/kern_resource.c
+index d5fd541..24f210f 100644
+--- a/bsd/kern/kern_resource.c
++++ b/bsd/kern/kern_resource.c
+@@ -118,6 +118,7 @@
+ 
+ #if CONFIG_MACF
+ #include <security/mac_framework.h>
++#include <pexpert/pexpert.h>    /* tulip (2045) */
+ #endif
+ 
+ static void proc_limitblock(proc_t p);
+@@ -2741,6 +2742,23 @@ proc_rlimit_control(__unused struct proc *p, struct proc_rlimit_control_args *ua
+ 			break;
+ 		}
+ 
++		/*
++		 * tulip (2045): iOS holds its fixed-priority interface threads (backboardd's display thread, SpringBoard's main
++		 * thread) to 90 % of a core in every 30 ms. An iPhone's core never gets there; here a whole animation does, and the
++		 * thread was put to sleep for 3 ms every 30 ms, with its locks held. The guard against a thread that never ends
++		 * stays: 99 % of a second. lv_cpulimit=1: as asked.
++		 */
++		static uint32_t lv_cpulimit = ~0u;
++		if (lv_cpulimit == ~0u) {
++			uint32_t as_asked = 0;
++			(void)PE_parse_boot_argn("lv_cpulimit", &as_asked, sizeof(as_asked));
++			lv_cpulimit = as_asked;
++		}
++		if (lv_cpulimit == 0 && percent >= 80 && ms_refill != 0 && ms_refill <= 100) {
++			percent = 99;
++			ms_refill = 1000;
++		}
++
+ 		ns_refill = ((uint64_t)ms_refill) * NSEC_PER_MSEC;
+ 
+ 		error = mach_to_bsd_rv(thread_set_cpulimit(THREAD_CPULIMIT_BLOCK, percent, ns_refill));

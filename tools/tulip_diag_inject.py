@@ -153,4 +153,5 @@ assert "_security_mac_sandbox, OID_AUTO, sentinel" in Path("bsd/kern/sweet_amfi.
 assert "drawableToPool(s);" in Path("iokit/Kernel/arm/SweetSurface.cpp").read_text(), "2042 named drawables missing!"
 assert "setProperty(kIOUserClientDefaultLockingKey, kOSBooleanFalse);" in Path("iokit/Kernel/arm/RedwoodGPU.cpp").read_text(), "2043 GPU client lock missing!"
 assert "entries_out(address, size);" in Path("iokit/Kernel/arm/TopazAdreno.cpp").read_text(), "2044 GPU map runs missing!"
-print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2044 (dual boot)")
+assert "lv_cpulimit == 0 && percent >= 80" in Path("bsd/kern/kern_resource.c").read_text(), "2045 thread CPU limits missing!"
+print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2045 (dual boot)")
