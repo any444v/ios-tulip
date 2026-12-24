@@ -1,0 +1,21 @@
+tulip: is a shader's code made yet? (lvmtl.c draws with the general shader until the one made for the draw's parameters is there.)
+diff --git a/src/gallium/drivers/freedreno/ir3/ir3_gallium.c b/src/gallium/drivers/freedreno/ir3/ir3_gallium.c
+--- a/src/gallium/drivers/freedreno/ir3/ir3_gallium.c
++++ b/src/gallium/drivers/freedreno/ir3/ir3_gallium.c
+@@ -40,6 +40,16 @@
+    struct util_queue_fence ready;
+ };
+ 
++/* tulip (freedreno-lvready.patch) */
++bool ir3_lv_shader_ready(void *hwcso);
++
++bool
++ir3_lv_shader_ready(void *hwcso)
++{
++   struct ir3_shader_state *s = hwcso;
++   return util_queue_fence_is_signalled(&s->ready);
++}
++
+ /**
+  * Should initial variants be compiled synchronously?
+  *

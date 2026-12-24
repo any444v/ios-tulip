@@ -140,7 +140,19 @@ struct cso_info {
    bool ids;            /* its vertex or instance number too */
    char why[28];        /* why not known (for a log) */
    uint64_t words[16 * PARAM_MASKS], half[16 * PARAM_MASKS];        /* (half: of this word its low 16 bits) */
+   struct lv_answers *answers;                                      /* (lv_conds_find) NULL: it asks nothing */
 };
+
+/* a fragment function's questions to its parameters, and the shaders made for how the draws answered them (cso_answered) */
+struct lv_answers {
+   struct lv_conds q;
+   unsigned n;
+   struct {
+      uint32_t is, seen;
+      void *cso;
+   } a[8];
+};
+extern bool ir3_lv_shader_ready(void *hwcso);           /* (freedreno-lvready.patch) */
 static struct cso_info *cso_infos;
 static unsigned cso_n, cso_cap;
 
@@ -822,6 +834,34 @@ sampling_flags(const nir_shader *nir)
    return f;
 }
 
+static int
+arg_answers(void)
+{
+   static int on = -1;
+   if (on < 0)
+      on = lower_arg("lv_answers=");
+   return on;
+}
+
+/* (after lv_params_to_consts) only for functions that go this way or that: elsewhere a shader more is not worth it */
+static struct lv_answers *
+answers_of(nir_shader *nir)
+{
+   bool branches = false;
+   nir_foreach_function_impl(impl, nir) {
+      foreach_list_typed(nir_cf_node, node, node, &impl->body)
+         branches |= node->type != nir_cf_node_block;
+   }
+   struct lv_answers *w = branches ? calloc(1, sizeof(*w)) : NULL;
+   if (!w)
+      return NULL;
+   lv_conds_find(nir, &w->q);
+   if (w->q.n != 0)
+      return w;
+   free(w);
+   return NULL;
+}
+
 static void *
 make_cso(int stage, nir_shader *nir, const struct cso_src *src)
 {
@@ -850,6 +890,7 @@ make_cso(int stage, nir_shader *nir, const struct cso_src *src)
          memcpy(copy, b.data, b.size);
          info.nir = copy;
          info.nir_size = b.size;
+         info.answers = stage == 1 && arg_answers() ? answers_of(nir) : NULL;
       }
       blob_finish(&b);
    } else {
@@ -1122,6 +1163,13 @@ lvmtl_shader_destroy(void *shader, int stage)
          pctx->delete_fs_state(pctx, ci->slow);
       else if (ci->slow)
          pctx->delete_vs_state(pctx, ci->slow);
+      for (unsigned i = 0; ci->answers && i < ci->answers->n; i++) {
+         if (ci->answers->a[i].cso) {
+            lv5_forget(pctx, ci->answers->a[i].cso);
+            pctx->delete_fs_state(pctx, ci->answers->a[i].cso);
+         }
+      }
+      free(ci->answers);
       if (!ci->borrowed)
          free((void *)ci->nir);
       *ci = cso_infos[--cso_n];
@@ -2734,6 +2782,46 @@ cso_slow(struct cso_info *ci)
    return ci->slow;
 }
 
+/*
+ * The shader for a draw with these parameters: the one with only the code they let run, once enough draws answered its questions
+ * alike and the driver has made it (in a thread of its own); else the general one.
+ */
+static void *
+cso_answered(struct cso_info *ci, const uint8_t *params)
+{
+   struct lv_answers *w = ci->answers;
+   uint32_t is;
+   if (!w || !lv_conds_ask(&w->q, params, &is))
+      return ci->cso;
+   unsigned i = 0;
+   while (i < w->n && w->a[i].is != is)
+      i++;
+   if (i == w->n) {
+      if (w->n == ARRAY_SIZE(w->a))
+         return ci->cso;
+      w->n++;
+      w->a[i].is = is;
+   }
+   if (w->a[i].cso)
+      return ir3_lv_shader_ready(w->a[i].cso) ? w->a[i].cso : ci->cso;
+   if (++w->a[i].seen != 16 || !ci->nir)
+      return ci->cso;
+   const nir_shader_compiler_options *o = screen->get_compiler_options(screen, PIPE_SHADER_IR_NIR, PIPE_SHADER_FRAGMENT);
+   struct blob_reader r;
+   blob_reader_init(&r, ci->nir, ci->nir_size);
+   nir_shader *nir = nir_deserialize(NULL, o, &r);
+   struct lv_params k;
+   lv_params_to_consts(nir, &k);
+   lv_conds_answer(nir, &w->q, is);
+   free(screen->finalize_nir(screen, nir));
+   struct pipe_shader_state ss = { .type = PIPE_SHADER_IR_NIR, .ir.nir = nir };
+   w->a[i].cso = pctx->create_fs_state(pctx, &ss);
+   static int told;
+   if (told++ < 32)
+      fprintf(stderr, "lvmtl: a fragment function of %u questions, answered %#x: a shader of its own (%u)\n", w->q.n, is, i + 1);
+   return ci->cso;
+}
+
 /* a draw's stage: its parameters' copy in `to` (its size in *size, 0: the pointers only), or the shader without need of one */
 static void *
 stage_shader(struct cso_info *ci, const struct lvmtl_stage *s, lvmtl_res *const *ssbo, unsigned nssbo, uint8_t *to, unsigned *size)
@@ -2748,7 +2836,7 @@ stage_shader(struct cso_info *ci, const struct lvmtl_stage *s, lvmtl_res *const 
       if (ci->k.params & (1u << p))
          *size = align(LV_PARAM_AT(p) + ci->k.need[p], 16);
    }
-   return s->shader;
+   return cso_answered(ci, to);
 }
 
 /* the buffers a shader writes: what the CPU sees of them may be behind from now on */

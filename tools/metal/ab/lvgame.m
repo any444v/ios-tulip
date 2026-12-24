@@ -1166,6 +1166,96 @@ unwritten(void)
 	result("unwritten: the attachments without an output", wrong, of, say);
 }
 
+static NSString *const asked = @"#include <metal_stdlib>\nusing namespace metal;\n"
+"struct P { uint masking; int wrap; float edge, radius, fade; uint flags; float2 lo, hi; float4 c; };\n"
+"struct V { float4 at [[position]]; float2 uv; };\n"
+"vertex V corner(uint n [[vertex_id]]) { float2 p = float2(n & 1, n >> 1); return { float4(p * 2 - 1, 0, 1), p }; }\n"
+"float inset(constant P &p, float2 uv) { float2 d = max(p.lo - uv, uv - p.hi) + p.radius; float m = max(d.x, d.y);\n"
+"    return m > 0 ? length(max(d, 0)) : m; }\n"
+"fragment float4 asks(V v [[stage_in]], constant P &p [[buffer(0)]], texture2d<float> t [[texture(0)]]) {\n"
+"    constexpr sampler s(filter::linear); float2 uv = v.uv * 1.5 - 0.25; bool out = false;\n"
+"    if (p.wrap == 1) uv = clamp(uv, 0.0, 1.0); else if (p.wrap == 3) uv = fract(uv); else if (p.wrap == 2) out = any(uv < 0) || any(uv > 1);\n"
+"    float4 c = out ? float4(0) : t.sample(s, uv, level(0)); c *= p.c;\n"
+"    if (p.masking != 0) { float d = inset(p, v.uv);\n"
+"        if (d > p.radius) return float4(0, 0, 0, 1);\n"
+"        if (p.edge > 0) c.rgb = mix(c.rgb, float3(1, 0.5, 0), saturate((d - p.radius + p.edge) / p.edge)); }\n"
+"    for (uint i = 0; i < 4; i++) if (p.flags >> i & 1) c[i % 3] = 1 - c[i % 3];\n"
+"    if (p.fade < 1) c.rgb *= p.fade; else if (p.fade != 1) c.rgb = c.bgr;\n"
+"    if (p.radius >= p.edge && p.masking == 2) c.g = 0.25; return float4(c.rgb, 1); }\n";
+
+/* A function whose parameters say which of its parts run, over and over: the driver makes shaders of only those parts, which have to
+ * draw what the first draw did, made before there was one. More kinds of draws than it keeps shaders for, numbers that are none. */
+static void
+answers(void)
+{
+	if (only != NULL && strncmp(only, "answers", 7) != 0) {
+		return;
+	}
+	struct P { uint32_t masking; int32_t wrap; float edge, radius, fade; uint32_t flags; float lo[2], hi[2]; float pad[2]; float c[4]; };
+	static const struct { uint32_t masking; int32_t wrap; float edge, radius, fade; uint32_t flags; } kinds[] = {
+		{ 0, 0, 0, 0, 1, 0 }, { 0, 1, 0, 0, 1, 0 }, { 0, 3, 0, 0, 0.5f, 0 }, { 1, 2, 0, 0.1f, 1, 0 }, { 1, 1, 0.05f, 0.2f, 1, 5 }, { 2, 3, 0.3f, 0.2f, 0.25f, 2 },
+		{ 2, 1, 0.1f, 0.2f, 1.5f, 15 }, { 1, 1, NAN, 0.2f, 1, 0 }, { 1, 1, 1e-40f, 0.2f, 1, 0 }, { 1, 1, -1, 0.2f, NAN, 0 }, { 0, -1, 0, 0, 2, 8 },
+		{ 1, 2, 0.2f, 0.1f, 0, 1 }, { 2, 2, 0.1f, 0.1f, 1, 9 },
+	};
+	enum { n = sizeof(kinds) / sizeof(kinds[0]), w = 96, h = 64 };
+	NSError *err = nil;
+	id<MTLLibrary> l = [(id)dev newLibraryWithSource:asked options:nil error:&err];
+	NSString *say = err.localizedDescription ?: @"no pipeline";
+	MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+	d.vertexFunction = [l newFunctionWithName:@"corner"];
+	d.fragmentFunction = [l newFunctionWithName:@"asks"];
+	d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+	id<MTLRenderPipelineState> ps = [dev newRenderPipelineStateWithDescriptor:d error:&err];
+	id<MTLTexture> from = tex(MTLPixelFormatRGBA8Unorm, 16, 16, 1), to = tex(MTLPixelFormatRGBA8Unorm, w, h, 5);
+	uint32_t px[16 * 16];
+	for (unsigned i = 0; i < 16 * 16; i++) {
+		px[i] = 0xff000000u | (i % 16 * 16) | (i / 16 * 16) << 8 | (i * 37 % 256) << 16;
+	}
+	[from replaceRegion:MTLRegionMake2D(0, 0, 16, 16) mipmapLevel:0 withBytes:px bytesPerRow:64];
+	NSMutableArray<NSData *> *first = [NSMutableArray array];
+	unsigned wrong = ps == nil || d.fragmentFunction == nil, of = wrong;       /* (no function: a pipeline that draws nothing) */
+	for (unsigned round = 0; round < 3 && ps != nil; round++) {
+		for (unsigned k = 0; k < n; k++) {
+			struct P p = { kinds[k].masking, kinds[k].wrap, kinds[k].edge, kinds[k].radius, kinds[k].fade, kinds[k].flags, { 0.1f, 0.1f }, { 0.9f, 0.9f }, { 0 },
+				{ 1, 0.9f, 0.8f, 1 } };
+			/* (the second round: draws enough for its own shader, with other numbers and the same answers) */
+			for (unsigned i = 0; i < (round == 1 ? 24 : 1); i++) {
+				struct P now = p;
+				now.c[0] = round == 1 && i < 23 ? i / 24.0f : 1;
+				id<MTLCommandBuffer> cb = [q commandBuffer];
+				id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(to, (MTLClearColor){ 0, 0, 1, 1 })];
+				[e setRenderPipelineState:ps];
+				[e setFragmentBytes:&now length:sizeof(now) atIndex:0];
+				[e setFragmentTexture:from atIndex:0];
+				[e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+				[e endEncoding];
+				[cb commit];
+			}
+			NSData *got = [bytes(to, 4) copy];
+			if (round == 0) {
+				[first addObject:got];
+				continue;
+			}
+			of++;
+			if (![got isEqualToData:first[k]] && wrong++ == 0) {
+				const uint8_t *a = got.bytes, *b = first[k].bytes;
+				unsigned at = 0, many = 0, most = 0;
+				for (unsigned x = w * h * 4; x-- > 0;) {
+					if (a[x] != b[x]) {
+						at = x;
+						many++;
+						most = MAX(most, (unsigned)abs(a[x] - b[x]));
+					}
+				}
+				say = [NSString stringWithFormat:@"kind %u, round %u: %u bytes, by up to %u, the first at %u,%u channel %u: %u for %u", k, round, many, most,
+				    at / 4 % w, at / 4 / w, at % 4, a[at], b[at]];
+			}
+		}
+		usleep(300000);         /* (the driver's shaders are made in a thread) */
+	}
+	result("answers: shaders of only the parts that run", wrong, of, say);
+}
+
 /*
  * A buffer on the program's own memory, which the program takes back as soon as the work is done, with the buffer still there; and
  * another thread that gives the GPU work meanwhile. (The commits of the other looked at that memory, too: WebKit's GPU process died.)
@@ -2186,6 +2276,7 @@ main(int argc, char **argv)
 		depths("depth 32F filtered", MTLPixelFormatDepth32Float);
 		depths("depth 32F_S8 filtered", MTLPixelFormatDepth32Float_Stencil8);
 		unwritten();
+		answers();
 		reflection();
 		engines();
 		argument_buffers();

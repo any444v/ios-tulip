@@ -1025,6 +1025,156 @@ lv_params_to_consts(nir_shader *s, struct lv_params *k)
    return k->params != 0;
 }
 
+/*
+ * Comparisons of a draw's parameters with constants or with each other, `if (g_IsMasking)`: the same for every pixel of the draw,
+ * and known to the CPU, which has the parameters' copy. A shader made for how they come out has only the code that runs. (osu!
+ * draws everything with one function of 500 instructions, nearly all of them behind such questions.) What is kept is the answers,
+ * not the values: those of a fading picture are new in each frame, the answers are not.
+ */
+#define LV_CONDS 32
+
+struct lv_conds {
+   unsigned n;
+   struct lv_cond {
+      uint16_t op;              /* nir_op */
+      uint16_t at[2];           /* the operand's place in UBO 1; 0: `value` */
+      uint32_t value[2];
+   } c[LV_CONDS];
+};
+
+static bool
+lv_cond_of(const nir_alu_instr *a, struct lv_cond *c)
+{
+   switch (a->op) {
+   case nir_op_ieq: case nir_op_ine: case nir_op_ilt: case nir_op_ige: case nir_op_ult: case nir_op_uge:
+   case nir_op_feq: case nir_op_fneu: case nir_op_flt: case nir_op_fge:
+      break;
+   default:
+      return false;
+   }
+   memset(c, 0, sizeof(*c));
+   c->op = a->op;
+   if (a->def.num_components != 1 || a->def.bit_size != 1)
+      return false;
+   for (unsigned i = 0; i < 2; i++) {
+      const nir_scalar s = nir_scalar_chase_movs(nir_get_scalar(a->src[i].src.ssa, a->src[i].swizzle[0]));
+      if (s.def->bit_size != 32)
+         return false;
+      if (nir_scalar_is_const(s)) {
+         c->value[i] = nir_scalar_as_uint(s);
+         continue;
+      }
+      if (!nir_scalar_is_intrinsic(s))
+         return false;
+      const nir_intrinsic_instr *in = nir_instr_as_intrinsic(s.def->parent_instr);
+      if (in->intrinsic != nir_intrinsic_load_ubo || !nir_src_is_const(in->src[0]) || nir_src_as_uint(in->src[0]) != 1 ||
+          !nir_src_is_const(in->src[1]))
+         return false;
+      const uint64_t at = nir_src_as_uint(in->src[1]) + s.comp * 4;
+      if (at < LV_PARAM_AT(0) || at % 4 != 0 || at + 4 > LV_PARAM_AT(16))
+         return false;
+      c->at[i] = (uint16_t)at;
+   }
+   return c->at[0] || c->at[1];
+}
+
+static int
+lv_cond_index(const struct lv_conds *k, const struct lv_cond *c)
+{
+   for (unsigned i = 0; i < k->n; i++) {
+      if (!memcmp(&k->c[i], c, sizeof(*c)))
+         return (int)i;
+   }
+   return -1;
+}
+
+static bool
+lv_cond_note(nir_builder *b, nir_alu_instr *a, void *data)
+{
+   struct lv_conds *k = data;
+   struct lv_cond c;
+   (void)b;
+   if (k->n < LV_CONDS && lv_cond_of(a, &c) && lv_cond_index(k, &c) < 0)
+      k->c[k->n++] = c;
+   return false;
+}
+
+struct lv_conds_set {
+   const struct lv_conds *k;
+   uint32_t is;
+};
+
+static bool
+lv_cond_set(nir_builder *b, nir_alu_instr *a, void *data)
+{
+   const struct lv_conds_set *w = data;
+   struct lv_cond c;
+   int i;
+   if (!lv_cond_of(a, &c) || (i = lv_cond_index(w->k, &c)) < 0)
+      return false;
+   b->cursor = nir_before_instr(&a->instr);
+   nir_def_replace(&a->def, nir_imm_bool(b, w->is >> i & 1));
+   return true;
+}
+
+/* after lv_params_to_consts: the questions there are */
+static void
+lv_conds_find(nir_shader *s, struct lv_conds *k)
+{
+   memset(k, 0, sizeof(*k));
+   nir_shader_alu_pass(s, lv_cond_note, nir_metadata_all, k);
+}
+
+/* ... answered: bit i of `is` for question i */
+static void
+lv_conds_answer(nir_shader *s, const struct lv_conds *k, uint32_t is)
+{
+   struct lv_conds_set w = { k, is };
+   NIR_PASS_V(s, nir_shader_alu_pass, lv_cond_set, nir_metadata_control_flow, &w);
+   NIR_PASS_V(s, nir_opt_constant_folding);
+   NIR_PASS_V(s, nir_opt_dead_cf);
+   NIR_PASS_V(s, nir_opt_dce);
+}
+
+/* false: one of the numbers is none (NaN), or so small that the GPU may take it for 0 */
+static bool
+lv_conds_ask(const struct lv_conds *k, const uint8_t *ubo, uint32_t *is)
+{
+   *is = 0;
+   for (unsigned i = 0; i < k->n; i++) {
+      const struct lv_cond *c = &k->c[i];
+      uint32_t u[2];
+      float f[2];
+      for (unsigned j = 0; j < 2; j++) {
+         u[j] = c->value[j];
+         if (c->at[j])
+            memcpy(&u[j], ubo + c->at[j], 4);
+      }
+      memcpy(f, u, sizeof(f));
+      const bool real = c->op == nir_op_feq || c->op == nir_op_fneu || c->op == nir_op_flt || c->op == nir_op_fge;
+      for (unsigned j = 0; real && j < 2; j++) {
+         const uint32_t e = u[j] & 0x7f800000u, m = u[j] & 0x007fffffu;
+         if (m != 0 && (e == 0 || e == 0x7f800000u))
+            return false;
+      }
+      bool r = false;
+      switch (c->op) {
+      case nir_op_ieq: r = u[0] == u[1]; break;
+      case nir_op_ine: r = u[0] != u[1]; break;
+      case nir_op_ilt: r = (int32_t)u[0] < (int32_t)u[1]; break;
+      case nir_op_ige: r = (int32_t)u[0] >= (int32_t)u[1]; break;
+      case nir_op_ult: r = u[0] < u[1]; break;
+      case nir_op_uge: r = u[0] >= u[1]; break;
+      case nir_op_feq: r = f[0] == f[1]; break;
+      case nir_op_fneu: r = f[0] != f[1]; break;
+      case nir_op_flt: r = f[0] < f[1]; break;
+      case nir_op_fge: r = f[0] >= f[1]; break;
+      }
+      *is |= (uint32_t)r << i;
+   }
+   return true;
+}
+
 static nir_shader *
 lv_spirv_lower(const uint32_t *words, size_t nwords, gl_shader_stage stage, const char *entry,
                struct nir_spirv_specialization *spec, unsigned nspec, const nir_shader_compiler_options *nir_options)
