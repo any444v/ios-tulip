@@ -13,7 +13,7 @@ battery guard are as they were. Boot-args lv_therm_avg=0: the cap at once, as be
 power in use, the allowance and what is left.
 
 diff --git a/iokit/Kernel/arm/LavenderMetrics.cpp b/iokit/Kernel/arm/LavenderMetrics.cpp
-index 35e6a07..256ef1a 100644
+index 35e6a07..8f99181 100644
 --- a/iokit/Kernel/arm/LavenderMetrics.cpp
 +++ b/iokit/Kernel/arm/LavenderMetrics.cpp
 @@ -476,6 +476,13 @@ static volatile uint32_t cd_cur;                /* the L now */
@@ -88,7 +88,7 @@ index 35e6a07..256ef1a 100644
 +#if defined(TOPAZ_4K) || defined(TOPAZ_MIXED)
 +	silver = sv_sum;
 +#endif
-+	pkg_now_mw = 250 + (gold > 20 ? 150 : 0) + gold * core[at] / 100 + silver * 160 / 100 + lv_gpu_mw_now();
++	pkg_now_mw = 100 + (gold > 20 ? 150 : 0) + gold * core[at] / 100 + silver * 160 / 100 + lv_gpu_mw_now();
 +	if (allowed >= 20000) {
 +		pkg_left_mj = (int32_t)pkg_burst_mj;
 +		gold_cap_ios = pkg_hi;
