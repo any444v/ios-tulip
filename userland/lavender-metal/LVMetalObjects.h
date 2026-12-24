@@ -344,6 +344,7 @@ id lv_arg_object(const struct lvmtl_air_info *in, unsigned n, id const __strong 
 	dispatch_group_t _done;
 @public
 	NSMutableArray *_when;                   /* of each drawable: 0 as soon as it is done, > 0 at that time, < 0 so long after the last */
+	BOOL _behind;                           /* (lv_late) counted */
 	LVPlace *_place;
 	dispatch_group_t _sent;                  /* a commit that was held back: until its work is with the GPU */
 	NSMutableArray *_waits, *_signals;       /* @[ event, value ] */

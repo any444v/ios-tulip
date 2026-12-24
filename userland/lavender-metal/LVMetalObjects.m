@@ -3855,6 +3855,7 @@ lv_stat_add(int what, CFAbsoluteTime s)
  */
 static os_unfair_lock lv_pend_lock = OS_UNFAIR_LOCK_INIT;
 static NSMutableArray *lv_pending;
+static _Atomic int lv_late;     /* command buffers not done that have a drawable to show then, or something for the CPU to put on a surface */
 static char lv_done_key;
 static void lv_finish_upto(LVCommandBuffer *cb);
 
@@ -4049,6 +4050,7 @@ lv_finish_upto(LVCommandBuffer *cb)
 	_status = MTLCommandBufferStatusCompleted;
 	lv_call_handlers(_scheduled, self);
 	[self lv_show];
+	lv_late -= _behind;
 	lv_call_handlers(_completed, self);
 	lv_stat_add(1, t1 - t0);
 	lv_stat_add(2, t2 - t1);
@@ -4769,6 +4771,23 @@ again:
 		if ((lv_surface_written || surfaceBuffers != nil) && g->submit != NULL) {
 			g->submit(_fence);
 		}
+		/*
+		 * So a drawable is shown now, as Metal does it (when the work is scheduled), not when the GPU has drawn it: the frame
+		 * reaches the display's server up to a refresh earlier. (Often in a command buffer of its own, after the one that drew
+		 * it.) Not when the CPU has a part in the picture after the GPU, here or in a command buffer before this one, nor past a
+		 * drawable that still waits. lv_metal_early=0: after the GPU.
+		 */
+		static int early = -1;
+		if (early < 0) {
+			early = (int)lv_bootarg("lv_metal_early", 1);
+		}
+		if (early != 0 && _drawables.count != 0 && whole && surfaceBuffers == nil && staged.count == 0 && g->submit != NULL &&
+		    lv_late == 0) {
+			g->submit(_fence);
+			[self lv_show];
+			[_drawables removeAllObjects];
+			[_when removeAllObjects];
+		}
 		lv_surface_written = NO;
 		_staged = staged;
 		_surfaceBuffers = surfaceBuffers;
@@ -4800,6 +4819,8 @@ again:
 		}
 		[lv_pending addObject:self];
 		_pending = YES;
+		_behind = _drawables.count != 0 || _staged.count != 0 || _surfaceBuffers != nil;
+		lv_late += _behind;
 		os_unfair_lock_unlock(&lv_pend_lock);
 		dispatch_async(q, ^{
 			lv_finish_upto(self);
