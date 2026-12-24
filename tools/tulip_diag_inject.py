@@ -157,4 +157,5 @@ assert "lv_cpulimit == 0 && percent >= 80" in Path("bsd/kern/kern_resource.c").r
 assert "sweet_surface_kept(s, number[i], 2000, &shown)" in Path("iokit/Kernel/arm/SweetFramebuffer.cpp").read_text(), "2046 promised frames missing!"
 assert "pass = showDirect(rec, held, true);" in Path("iokit/Kernel/arm/SweetFramebuffer.cpp").read_text(), "2047 frames that catch up missing!"
 assert "lv_cpu_touched();" in Path("iokit/Kernel/arm/TopazRpm.cpp").read_text(), "2047 GPU touch boost missing!"
-print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2047 (dual boot)")
+assert "cd_budget(gold, ns);" in Path("iokit/Kernel/arm/LavenderMetrics.cpp").read_text(), "2048 average power limit missing!"
+print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2048 (dual boot)")

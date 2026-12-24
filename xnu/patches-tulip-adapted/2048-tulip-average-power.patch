@@ -1,0 +1,220 @@
+tulip 2048: iOS's heat limit is an average power, not a clock
+
+thermalmonitord tells the kernel how much power the package may use on average (pkg-avg-therm-power-target: 4.4 W, 3.4, 2.6, 2.1, 1.4 ... as the
+phone gets warmer) and how much the GPU may. The kernel (1349) made a cap of it at once: the Gold clock at which four cores busy all the time
+stay below it, and held the GPU at 300 MHz below 3 W, a limit of the iPhone's GPU that this one (0.6 W) never reaches. In 41 of the recorded
+test runs a phone at 45-65 C on the chip, far from any limit of its own, was held at 1747, 1401 or 1113 MHz in place of 2208 that way, also while
+one core was half busy with scrolling a list.
+
+Now the governor reckons the power in use from the load of the cores and the GPU (constants from the battery's current) and keeps account of
+what is left of the allowance, 12 J at most: no cap while half of it is left, then step by step down to the old cap, so a steady load over the
+limit still ends at the clock that keeps to it. The GPU is held at 300 MHz only below 950 mW. The kernel's own guard (85 C on the chip) and the
+battery guard are as they were. Boot-args lv_therm_avg=0: the cap at once, as before; lv_therm_burst_mj, lv_therm_gpu_mw. The LVF line says the
+power in use, the allowance and what is left.
+
+diff --git a/iokit/Kernel/arm/LavenderMetrics.cpp b/iokit/Kernel/arm/LavenderMetrics.cpp
+index 35e6a07..256ef1a 100644
+--- a/iokit/Kernel/arm/LavenderMetrics.cpp
++++ b/iokit/Kernel/arm/LavenderMetrics.cpp
+@@ -476,6 +476,13 @@ static volatile uint32_t cd_cur;                /* the L now */
+ static volatile uint32_t gold_cap = GOLD_L_MAX; /* the thermal guard's limit */
+ static volatile uint32_t gold_cap_ios = GOLD_L_MAX;     /* thermalmonitord's limit (mk_thermalact.py) */
+ static volatile uint32_t gold_cap_bat = GOLD_L_MAX;     /* the battery guard's limit (mk_vbatguard.py) */
++/* tulip (2048): what thermalmonitord's limit is made from now (cd_budget()) */
++static volatile uint32_t pkg_mw = 0xffffffffu;  /* the average power it allows the package */
++static volatile uint32_t pkg_lo = GOLD_L_MAX;   /* the step that keeps to it with all four cores busy all the time */
++static volatile uint32_t pkg_hi = GOLD_L_MAX;   /* the older limit, a share of the top clock */
++static uint32_t pkg_avg = 1, pkg_burst_mj = 12000, pkg_now_mw;
++static int32_t pkg_left_mj;
++extern "C" uint32_t lv_gpu_mw_now(void);        /* TopazRpm.cpp */
+ static volatile bool cd_running;
+ static uint32_t cd_cam = 91;                    /* lavender (mk_cpucam.py): lv_cpu_cam_l, the L while the camera streams */
+ extern "C" uint32_t lv_cam_streaming(void);     /* bsd/dev/sweet_cam.c */
+@@ -742,6 +749,7 @@ broken:
+ static const uint32_t sv_step[SV_STEPS] = { 58, 73, 91, 96, 105 };       /* 1113.6, 1401.6, 1747.2 MHz */
+ static uint32_t sv_on = 1, sv_volt = 1, sv_mv_lo = 768, sv_mv_mid = 808, sv_min = 58, sv_mv_1843 = 960, sv_mv_2016 = 1028, sv_max_arg = 0, sv_lvl = 2;
+ static bool sv_apc;
++static uint32_t sv_sum;                         /* tulip (2048): all four cores' shares together */
+ static uint32_t sv_cur, sv_max, sv_boot_mv, sv_now_mv, sv_top, sv_below, sv_ups, sv_downs, sv_rounds;
+ static uint32_t sv_lb[4], sv_la[4];
+ static uint64_t sv_at[SV_STEPS], sv_last, sv_said;
+@@ -865,7 +873,7 @@ sv_manual(void)
+ static void
+ sv_sample(void)
+ {
+-	sv_top = 0;
++	sv_top = sv_sum = 0;
+ 	for (int i = 0; i < 4 && 4 + i <= ml_get_max_cpu_number(); i++) {
+ 		processor_t p = cpu_to_processor(4 + i);
+ 		integer_t t[4] = { 0, 0, 0, 0 };
+@@ -879,6 +887,7 @@ sv_sample(void)
+ 		sv_lb[i] = b;
+ 		sv_la[i] = a;
+ 		sv_top = pct > sv_top ? pct : sv_top;
++		sv_sum += pct;
+ 	}
+ }
+ 
+@@ -1021,6 +1030,64 @@ cd_pin(uint32_t l)
+ 
+ extern "C" void lavender_ddr_load(bool calm);    /* TopazRpm.cpp (tulip 2027) */
+ 
++/*
++ * tulip (2048): thermalmonitord allows the package an AVERAGE power (`pkg-avg-therm-power-target); an iPhone's CLPC keeps to it
++ * by measuring what is used. Here it became a cap at once: the clock at which four cores busy all the time fit into it. So a
++ * phone a little warm in the hand (2.1 W allowed) scrolled a list with one core half busy (1.2 W) at 1401 MHz in place of 2208,
++ * and a warmer one at 1113. Now the power is reckoned from the load, and what is left of the allowance is kept account of:
++ * pkg_burst_mj (12 J) at most. With half of it left there is no cap; below that it goes down step by step to the old one, so
++ * a steady load over the limit ends at the clock that keeps to it. Boot-arg lv_therm_avg=0: as before.
++ * mW of a Gold core kept busy, from the battery's current (integer loops: four at 2208 MHz 2480, at 1113 MHz 900, one at
++ * 2208 MHz 830); the rest is an estimate on the high side.
++ */
++static void
++cd_budget(uint32_t gold, uint64_t ns)
++{
++	static const uint16_t core[CD_STEPS] = { 225, 300, 400, 490, 590, 625, 820 };
++	const uint32_t allowed = pkg_mw, hi = pkg_hi < cd_max ? (uint32_t)pkg_hi : cd_max;
++	const int32_t half = (int32_t)pkg_burst_mj / 2;
++	unsigned at = 0, a = 0, z = 0, was = 0;
++	uint32_t silver = 0;
++
++	for (unsigned i = 0; i < CD_STEPS; i++) {
++		at = cd_step[i] <= cd_cur ? i : at;
++		a = cd_step[i] <= pkg_lo ? i : a;
++		z = cd_step[i] <= hi ? i : z;
++		was = cd_step[i] <= gold_cap_ios ? i : was;
++	}
++	a = a < z ? a : z;
++#if defined(TOPAZ_4K) || defined(TOPAZ_MIXED)
++	silver = sv_sum;
++#endif
++	pkg_now_mw = 250 + (gold > 20 ? 150 : 0) + gold * core[at] / 100 + silver * 160 / 100 + lv_gpu_mw_now();
++	if (allowed >= 20000) {
++		pkg_left_mj = (int32_t)pkg_burst_mj;
++		gold_cap_ios = pkg_hi;
++		return;
++	}
++	pkg_left_mj += (int32_t)(((int64_t)allowed - pkg_now_mw) * (int64_t)(ns / 1000) / 1000000);
++	pkg_left_mj = pkg_left_mj < 0 ? 0 : pkg_left_mj > (int32_t)pkg_burst_mj ? (int32_t)pkg_burst_mj : pkg_left_mj;
++	unsigned to = z;
++	if (pkg_left_mj < half) {
++		const int32_t width = half / (int32_t)(z - a + 1);
++		to = a + (unsigned)(pkg_left_mj / width);
++		to = to > z ? z : to;
++		if (to > was && pkg_left_mj < (int32_t)(to - a) * width + width / 3) {
++			to--;                           /* (up again only a third into the step's share) */
++		}
++	}
++	if (cd_step[to] != gold_cap_ios) {
++		static uint64_t told;
++		const uint64_t now = mach_absolute_time();
++		if (now - told > 19200000) {
++			told = now;
++			IOLog("LV THERMAL: %u mW now of %u allowed, %d mJ left: Gold cap L %u -> %u (%u MHz)\n", pkg_now_mw, allowed, pkg_left_mj,
++			    (uint32_t)gold_cap_ios, cd_step[to], cd_step[to] * 192 / 10);
++		}
++		gold_cap_ios = cd_step[to];
++	}
++}
++
+ static void
+ cpu_dvfs_thread(__unused void *arg, __unused wait_result_t w)
+ {
+@@ -1056,6 +1123,7 @@ cpu_dvfs_thread(__unused void *arg, __unused wait_result_t w)
+ 		/* the busiest core's share, over a whole period (a touch may have woken us early) */
+ 		bool sampled = false;
+ 		if (now - load_at >= period_abs - period_abs / 8) {
++			uint32_t gold = 0;
+ 			top = 0;
+ 			for (int c = 0; c < LVM_CPUS && c <= ml_get_max_cpu_number(); c++) {
+ 				processor_t p = cpu_to_processor(c);
+@@ -1071,10 +1139,16 @@ cpu_dvfs_thread(__unused void *arg, __unused wait_result_t w)
+ 				lb[c] = b;
+ 				la[c] = a;
+ 				top = pct > top ? pct : top;
++				gold += pct;
+ 			}
+ #if defined(TOPAZ_4K) || defined(TOPAZ_MIXED)
+ 			sv_sample();                    /* lavender: mk_silverdvfs.py */
+ #endif
++			if (load_at != 0 && pkg_avg != 0) {
++				uint64_t ns = 0;
++				absolutetime_to_nanoseconds(now - load_at, &ns);
++				cd_budget(gold, ns);
++			}
+ 			sampled = load_at != 0;
+ 			load_at = now;
+ 		}
+@@ -1147,9 +1221,10 @@ cpu_dvfs_thread(__unused void *arg, __unused wait_result_t w)
+ 			absolutetime_to_nanoseconds(now - said, &ns);
+ 			if (!quiet && all != 0) {
+ 				IOLog("LVF %llu ms: 1113 %llu%% 1401 %llu%% 1747 %llu%% 1958 %llu%% 2150 %llu%% 2208 %llu%% 2457 %llu%% | %u ups %u downs "
+-				    "%u touch | top %u%% cap %u | %u mV %s acc %u\n", ns / 1000000, at[0] * 100 / all, at[1] * 100 / all, at[2] * 100 / all,
++				    "%u touch | top %u%% cap %u | %u mV %s acc %u | %u mW of %u, %d mJ left, cap %u\n", ns / 1000000, at[0] * 100 / all, at[1] * 100 / all, at[2] * 100 / all,
+ 				    at[3] * 100 / all, at[4] * 100 / all, at[5] * 100 / all, at[6] * 100 / all, ups, downs, boosts, top, (uint32_t)gold_cap,
+-				    cv_on ? cv_now : cv_read(0, 0x40), cv_apc ? "apc" : "mx", cv_lvl);
++				    cv_on ? cv_now : cv_read(0, 0x40), cv_apc ? "apc" : "mx", cv_lvl, pkg_now_mw,
++				    pkg_mw > 99999 ? 99999 : (uint32_t)pkg_mw, pkg_left_mj, (uint32_t)gold_cap_ios);
+ 			}
+ 			bzero(at, sizeof(at));
+ 			ups = downs = boosts = 0;
+@@ -1164,6 +1239,10 @@ cpu_dvfs_start(void)
+ 	thread_t t;
+ 
+ 	(void)PE_parse_boot_argn("lv_cpu_dvfs", &cd_on, sizeof(cd_on));
++	(void)PE_parse_boot_argn("lv_therm_avg", &pkg_avg, sizeof(pkg_avg));            /* tulip (2048) */
++	(void)PE_parse_boot_argn("lv_therm_burst_mj", &pkg_burst_mj, sizeof(pkg_burst_mj));
++	pkg_burst_mj = pkg_burst_mj < 1000 ? 1000 : pkg_burst_mj > 100000 ? 100000 : pkg_burst_mj;
++	pkg_left_mj = (int32_t)pkg_burst_mj;
+ 	(void)PE_parse_boot_argn("lv_cpu_dvfs_ms", &cd_ms, sizeof(cd_ms));
+ 	(void)PE_parse_boot_argn("lv_cpu_dvfs_up", &cd_up, sizeof(cd_up));
+ 	(void)PE_parse_boot_argn("lv_cpu_dvfs_hold", &cd_hold, sizeof(cd_hold));
+@@ -1777,7 +1856,7 @@ extern "C" void lv_therm_act_publish(IOService *provider);
+ #define TA_DVD_KEY      "AppleARMPerformanceControllerDVDFactor1-"
+ #define TA_KEYS         8
+ static IOLock *ta_lock;
+-static uint32_t ta_mode = 1, ta_ref_mw = 3500, ta_gpu_min_mw = 3000;
++static uint32_t ta_mode = 1, ta_ref_mw = 3500, ta_gpu_min_mw = 950;       /* (3000 before tulip 2048: this GPU uses 0.6 W) */
+ static uint32_t ta_dvd[4] = { 0x10000, 0x10000, 0x10000, 0x10000 };
+ static struct {
+ 	char     key[48];
+@@ -1807,12 +1886,18 @@ ta_apply(void)
+ 	}
+ 	if (cap != ta_cap) {
+ 		IOLog("LV THERMAL: iOS limit (CPU share %u %%, package %u mW): Gold cap L %u -> %u (%u MHz)%s\n", (f * 100) >> 16,
+-		    mw > 99999 ? 99999 : mw, ta_cap, cap, cap * 192 / 10, ta_mode == 1 ? "" : " - not followed (lv_therm_ios)");
++		    mw > 99999 ? 99999 : mw, ta_cap, cap, cap * 192 / 10, ta_mode != 1 ? " - not followed (lv_therm_ios)" :
++		    pkg_avg != 0 && cd_running ? " for a steady load" : "");
+ 		ta_cap = cap;
+-		if (ta_mode == 1) {
++		if (ta_mode == 1 && (pkg_avg == 0 || !cd_running)) {
+ 			gold_cap_ios = cap;
+ 		}
+ 	}
++	if (ta_mode == 1) {                             /* tulip (2048): cd_budget() */
++		pkg_hi = l > GOLD_L_MAX ? GOLD_L_MAX : l < cd_step[0] ? cd_step[0] : l;
++		pkg_lo = cap;
++		pkg_mw = mw;
++	}
+ 	uint32_t hot = ta_gpu_mw < ta_gpu_min_mw;
+ 	static uint32_t was_hot;
+ 	if (hot != was_hot) {
+diff --git a/iokit/Kernel/arm/TopazRpm.cpp b/iokit/Kernel/arm/TopazRpm.cpp
+index 1277fc6..b1ba9aa 100644
+--- a/iokit/Kernel/arm/TopazRpm.cpp
++++ b/iokit/Kernel/arm/TopazRpm.cpp
+@@ -1605,6 +1605,14 @@ lv_gpu_clock(bool high)
+ 	}
+ }
+ 
++/* tulip (2048): about what the GPU uses now, for the package's allowance (LavenderMetrics.cpp cd_budget()) */
++extern "C" uint32_t lv_gpu_mw_now(void);
++extern "C" uint32_t
++lv_gpu_mw_now(void)
++{
++	return lv_gpu_share * (lv_gpu_now_mhz > 300 ? 600 : 400) / 100;
++}
++
+ /*
+  * tulip (2047): the CPU went to its top step at a touch, the GPU only after a round or two of high load, and in the middle
+  * of an animation it went up and down several times a second ("down" was above "up": 35 % of 300 MHz is 24 % of 430).

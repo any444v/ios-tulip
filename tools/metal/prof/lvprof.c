@@ -1,5 +1,5 @@
 /*
- * lvprof NAME|PID SECONDS [HZ [THREAD]]: a sampling profiler for the phone (it has no sample(1), no perf). HZ times a second
+ * lvprof NAME|PID SECONDS [HZ [THREAD|=ID]]: a sampling profiler for the phone (it has no sample(1), no perf). HZ times a second
  * every running thread of the process is looked at: its stack (frame pointers) goes to stdout, and the load addresses of the
  * process' images at the end. prof.py makes a table of it on the PC. Root, and the entitlements of lvprof.ent.
  * THREAD: only the threads with this in their name, also when they wait (lines with W in place of S); "?": the names.
@@ -18,7 +18,7 @@ extern int proc_name(int pid, void *buffer, uint32_t size);
 extern int proc_pidpath(int pid, void *buffer, uint32_t size);
 extern kern_return_t mach_vm_read_overwrite(vm_map_t, uint64_t, uint64_t, uint64_t, uint64_t *);
 
-#define DEPTH 40
+#define DEPTH 90
 #define MASK 0x0000007fffffffffull          /* (no pointer signatures) */
 
 static int
@@ -78,22 +78,35 @@ main(int argc, char **argv)
 				thread_info(th[i], THREAD_EXTENDED_INFO, (thread_info_t)&x, &xc);
 				if (*only == '?')
 					printf("T %llx %s, priority %d\n", id.thread_id, x.pth_name, x.pth_curpri);
-				if (*only == '?' || strstr(x.pth_name, only) == NULL) {
+				if (*only == '?' || (*only == '=' ? strtoull(only + 1, NULL, 16) != id.thread_id : strstr(x.pth_name, only) == NULL)) {
 					mach_port_deallocate(mach_task_self(), th[i]);
 					continue;
 				}
 			}
-			if (thread_info(th[i], THREAD_BASIC_INFO, (thread_info_t)&bi, &c) == KERN_SUCCESS && (only != NULL || bi.run_state == TH_STATE_RUNNING) &&
+			/* one thread by its number: it stands still while its stack is copied (else the walk loses its way in a busy one) */
+			static char stack[24576];
+			const int known = thread_info(th[i], THREAD_BASIC_INFO, (thread_info_t)&bi, &c) == KERN_SUCCESS;
+			const int stop = only != NULL && *only == '=' && thread_suspend(th[i]) == KERN_SUCCESS;
+			uint64_t low = 0, high = 0;
+			if (known && (only != NULL || bi.run_state == TH_STATE_RUNNING) &&
 			    thread_get_state(th[i], ARM_THREAD_STATE64, (thread_state_t)&s, &sc) == KERN_SUCCESS) {
 				uint64_t fp = (uint64_t)arm_thread_state64_get_fp(s), f[2];
+				if (stop) {
+					low = (uint64_t)arm_thread_state64_get_sp(s);
+					for (size_t z = sizeof(stack); z >= 1024 && high == 0; z /= 2)
+						high = rd(t, low, stack, z) ? low + z : 0;
+					thread_resume(th[i]);
+				}
 				printf("%c %llx %llx %llx", bi.run_state == TH_STATE_RUNNING ? 'S' : 'W', id.thread_id, (uint64_t)arm_thread_state64_get_pc(s) & MASK, (uint64_t)arm_thread_state64_get_lr(s) & MASK);
-				for (int d = 0; d < DEPTH && fp && !(fp & 7) && rd(t, fp, f, 16); d++) {
+				for (int d = 0; d < DEPTH && fp && !(fp & 7) && (fp >= low && fp + 16 <= high ? memcpy(f, stack + (fp - low), 16) != NULL : rd(t, fp, f, 16)); d++) {
 					printf(" %llx", f[1] & MASK);
 					if (f[0] <= fp)
 						break;
 					fp = f[0];
 				}
 				putchar('\n');
+			} else if (stop) {
+				thread_resume(th[i]);
 			}
 			mach_port_deallocate(mach_task_self(), th[i]);
 		}
