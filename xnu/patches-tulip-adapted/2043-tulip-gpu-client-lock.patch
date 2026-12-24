@@ -1,0 +1,97 @@
+tulip 2043: the GPU's user client without IOKit's lock
+
+A user client that says nothing about locking gets IOKit's default: a lock taken for reading around every external method and for writing
+around every io_connect_map_memory. Freedreno maps each buffer it makes, and LVMetal has a thread that waits for the GPU (kMsmWaitFence)
+through most of every frame. So the thread that encoded the next frame stood at its first new buffer until the frame before was done, and
+who came after it, whatever they asked for, stood behind it: lvgame, 8 slow command buffers: each commit took as long as one took the GPU
+(42 ms). The driver has a lock of its own around everything (gGPULock, let go while it waits), and Apple's GPU driver works without the
+default lock too. clientClose, which had it to itself, now leaves a mark (fClosed): nothing is made or submitted after it.
+
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index ff3e79f..64d34bd 100644
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -634,6 +634,7 @@ class RedwoodGPUUserClient : public IOUserClient
+ 	uint64_t                fBufferBytes;
+ 	uint32_t                fSubmits;
+ 	uint32_t                fStrangers;             /* requests that named a buffer the client does not have */
++	bool                    fClosed;                /* no more buffers and no more work: everything was given back */
+ 	struct gpu_left         fLeft[GPU_LEFT];
+ 	uint32_t                fLeftCount;
+ 	struct gpu_kept         fKept[GPU_KEPT];
+@@ -688,6 +689,15 @@ RedwoodGPUUserClient::start(IOService * provider)
+ 			IOLog("RedwoodGPU: client %s (open %u)\n", name, opens);
+ 		}
+ 	}
++	/*
++	 * tulip: without this IOKit takes the client's lock for writing around every mapping of a buffer, and for reading around
++	 * every request: while one thread waited for the GPU (kMsmWaitFence, a frame's time) no other could map the buffer it had
++	 * just made, and those that came after it, whatever they asked for, stood behind it. Everything here is under gGPULock,
++	 * which a wait lets go. (Apple's GPU driver has no such lock either: IOKit leaves kexts that know IOSurface alone.)
++	 */
++	setProperty(kIOUserClientDefaultLockingKey, kOSBooleanFalse);
++	setProperty(kIOUserClientDefaultLockingSetPropertiesKey, kOSBooleanFalse);
++	setProperty(kIOUserClientDefaultLockingSingleThreadExternalMethodKey, kOSBooleanFalse);
+ 	fBuffers = IONewZero(struct gpu_buffer, GPU_BUFFERS);
+ 	return fBuffers != NULL;
+ }
+@@ -789,6 +799,7 @@ RedwoodGPUUserClient::clientClose(void)
+ {
+ 	if (fBuffers != NULL) {
+ 		IOLockLock(gGPULock);
++		fClosed = true;
+ 		/* what the client had the GPU do last may still be going on, in these buffers */
+ 		if (redwood_gpu_ready()) {
+ 			gpuWait(redwood_gpu_last(), 1000);
+@@ -846,6 +857,9 @@ RedwoodGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint
+ 	struct gpu_buffer * b = NULL;
+ 	bool mapped = true;
+ 
++	if (fClosed) {
++		return NULL;                    /* (it would be nobody's) */
++	}
+ 	for (uint32_t n = 0; n < GPU_BUFFERS; n++) {
+ 		uint32_t i = (fNextBuffer + n) % GPU_BUFFERS;
+ 
+@@ -980,7 +994,7 @@ RedwoodGPUUserClient::gemNew(struct msm_gem_new * request)
+ 			found = k;
+ 		}
+ 	}
+-	for (uint32_t n = 0; found != NULL && n < GPU_BUFFERS; n++) {
++	for (uint32_t n = 0; found != NULL && !fClosed && n < GPU_BUFFERS; n++) {
+ 		uint32_t h = (fNextBuffer + n) % GPU_BUFFERS;
+ 
+ 		if (fBuffers[h].memory == NULL) {
+@@ -998,13 +1012,18 @@ RedwoodGPUUserClient::gemNew(struct msm_gem_new * request)
+ 			found->memory = NULL;
+ 			fKeptBytes -= size;
+ 			gGPUStat.given_again++;
++			IOMemoryDescriptor * const again = b->memory;   /* (clientClose may come in between) */
++			uint8_t * const bytes = b->kernel;
++
++			again->retain();
+ 			IOLockUnlock(gGPULock);
+ 			if (gGPUKeep == 2) {
+-				bzero(b->kernel, (size_t) b->size);
++				bzero(bytes, (size_t) size);
+ 				if (!redwood_gpu_identity()) {
+-					redwood_gpu_to_memory(b->kernel, b->size);      /* (cached kernel view: mk_gpusmmuwc.py) */
++					redwood_gpu_to_memory(bytes, size);     /* (cached kernel view: mk_gpusmmuwc.py) */
+ 				}
+ 			}
++			again->release();
+ 			return kIOReturnSuccess;
+ 		}
+ 	}
+@@ -1296,6 +1315,11 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 		goto out;
+ 	}
+ 	IOLockLock(gGPULock);
++	if (fClosed) {
++		IOLockUnlock(gGPULock);
++		ret = kIOReturnNotOpen;
++		goto out;
++	}
+ 	/*
+ 	 * The GPU reads memory and writes memory. What this processor's cache holds of an IOSurface
+ 	 * (somebody has written it, or has read it, as the display's driver does, and the GPU is to

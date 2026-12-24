@@ -151,4 +151,5 @@ assert "bool readOnly, bool avoidSync)" in Path("iokit/Kernel/arm/SweetSurface.c
 assert "lv_sandbox_vnode_check_access," in Path("bsd/kern/sweet_amfi.c").read_text(), "2040 container root missing!"
 assert "_security_mac_sandbox, OID_AUTO, sentinel" in Path("bsd/kern/sweet_amfi.c").read_text(), "2041 sandbox sentinel missing!"
 assert "drawableToPool(s);" in Path("iokit/Kernel/arm/SweetSurface.cpp").read_text(), "2042 named drawables missing!"
-print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2042 (dual boot)")
+assert "setProperty(kIOUserClientDefaultLockingKey, kOSBooleanFalse);" in Path("iokit/Kernel/arm/RedwoodGPU.cpp").read_text(), "2043 GPU client lock missing!"
+print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2043 (dual boot)")
