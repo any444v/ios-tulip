@@ -154,4 +154,5 @@ assert "drawableToPool(s);" in Path("iokit/Kernel/arm/SweetSurface.cpp").read_te
 assert "setProperty(kIOUserClientDefaultLockingKey, kOSBooleanFalse);" in Path("iokit/Kernel/arm/RedwoodGPU.cpp").read_text(), "2043 GPU client lock missing!"
 assert "entries_out(address, size);" in Path("iokit/Kernel/arm/TopazAdreno.cpp").read_text(), "2044 GPU map runs missing!"
 assert "lv_cpulimit == 0 && percent >= 80" in Path("bsd/kern/kern_resource.c").read_text(), "2045 thread CPU limits missing!"
-print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2045 (dual boot)")
+assert "sweet_surface_kept(s, number[i], 2000, &shown)" in Path("iokit/Kernel/arm/SweetFramebuffer.cpp").read_text(), "2046 promised frames missing!"
+print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2046 (dual boot)")

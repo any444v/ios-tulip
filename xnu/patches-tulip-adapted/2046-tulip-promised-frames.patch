@@ -1,0 +1,300 @@
+tulip 2046: a frame may be given to the display before it is encoded for the GPU
+
+CoreAnimation gives a frame to the display (SwapEnd) right after the Metal library has submitted it, so making the frame and encoding it for
+the GPU was one thread's work: 13-20 ms of processor time for each frame of an opening app, 44 frames a second. The kernel shows frames in a
+thread of its own already, which waits for the GPU there. Now the Metal library can promise a picture on a surface (request 0x7d of the GPU's
+user client; the answer is the promise's number), give the surface to the display, and say later, from its encoding thread, that the picture
+is with the GPU and which surface it is on. Until then the frame waits in the presenter's queue (2 s at most), and no later one overtakes it.
+Surface 0 asks only whether the kernel knows the request. Without promises nothing changes.
+
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index 78f4b6a..e9d7d6f 100644
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -94,6 +94,7 @@ enum {
+ 	kMsmSubmitQueueNew      = 0x4a,
+ 	kMsmSubmitQueueClose    = 0x4b,
+ 	kMsmSubmitQueueQuery    = 0x4c,
++	kRedwoodPromise         = 0x7d,         /* ours: a picture on an IOSurface is promised, or made (tulip 2046) */
+ 	kRedwoodSurface         = 0x7e,         /* ours: an IOSurface's memory as a buffer */
+ 	kRedwoodShow            = 0x7f,         /* ours: pixels of the caller's onto the panel, to see a test's result */
+ };
+@@ -165,6 +166,13 @@ struct redwood_show {
+ 	uint32_t width, height, rowBytes, pad;
+ };
+ 
++struct redwood_promise {
++	uint32_t surface;                       /* the IOSurface's ID; 0: only whether there is such a request */
++	uint32_t number;                        /* 0: a promise, back: its number; else that one is kept, */
++	uint32_t shown;                         /* the picture being on this surface (0: where it was promised) */
++	uint32_t pad;
++};
++
+ #define kRedwoodDescribe        0xffffffffu
+ 
+ #define MSM_INFO_GET_OFFSET     0
+@@ -1728,6 +1736,7 @@ RedwoodGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
+ 		struct drm_gem_close close;
+ 		struct redwood_surface surface;
+ 		struct redwood_show show;
++		struct redwood_promise promise;
+ 	} r;
+ 	size_t size = args->structureInputSize;
+ 	struct gpu_buffer * b;
+@@ -1737,7 +1746,7 @@ RedwoodGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
+ 	if (args->structureInput == NULL || size > sizeof(r) || fBuffers == NULL) {
+ 		return kIOReturnBadArgument;
+ 	}
+-	if (!redwood_gpu_ready() && selector != kRedwoodShow) {
++	if (!redwood_gpu_ready() && selector != kRedwoodShow && selector != kRedwoodPromise) {
+ 		return kIOReturnNotReady;                       /* given back: the run is ending */
+ 	}
+ 	bzero(&r, sizeof(r));
+@@ -1811,6 +1820,21 @@ RedwoodGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
+ 	case kRedwoodSurface:
+ 		ret = surfaceBuffer(&r.surface);
+ 		break;
++	case kRedwoodPromise:
++		if (r.promise.surface != 0) {
++			SweetSurface * s = sweet_surface_copy(r.promise.surface);
++			if (s == NULL) {
++				ret = kIOReturnNotFound;
++				break;
++			}
++			if (r.promise.number == 0) {
++				r.promise.number = sweet_surface_promise(s);
++			} else {
++				sweet_surface_keep(s, r.promise.number, r.promise.shown);
++			}
++			s->release();
++		}
++		break;
+ 	case kRedwoodShow:
+ 		ret = show(&r.show);
+ 		break;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 05c6911..eebd196 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -466,6 +466,9 @@ public:
+ 	IOLock       *fQLock;
+ 	uint8_t       fQRec[2][SWEET_FB_SWAP_REC_SIZE];
+ 	SweetSurface *fQHeld[2][4];
++	SweetSurface *fQDue[2][4];      /* tulip (2046): layers whose picture is only promised yet (retained), */
++	uint32_t      fQDueNumber[2][4];        /* ... and which one it is */
++	void          settle(uint8_t *rec, SweetSurface **held, SweetSurface **due, const uint32_t *number);
+ 	unsigned      fQFirst, fQWaiting;
+ 	bool          fQStarted;
+ 	void          presenter(void);
+@@ -2351,6 +2354,9 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	 * the finished frame's copy, which CoreAnimation never draws into.
+ 	 */
+ 	uint8_t shownRec[SWEET_FB_SWAP_REC_SIZE];
++	SweetSurface *due[4] = {};
++	uint32_t dueNumber[4] = {};
++	bool waits = false;
+ 	static int show = -1;
+ 	if (show < 0) {
+ 		show = 1;
+@@ -2358,11 +2364,20 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	}
+ 	if (show != 0) {
+ 		bool changed = false;
++		const uint32_t on = get32(rec, 0x104);
+ 		memcpy(shownRec, rec, sizeof(shownRec));
+ 		for (uint32_t i = 0; i < 4 && i < SWEET_FB_LAYERS; i++) {
+ 			uint32_t sid = get32(shownRec, 0x54 + 4 * i);
+ 			SweetSurface *s = sid != 0 ? sweet_surface_copy(sid) : NULL;
+ 			uint32_t other = s != NULL ? s->showID : 0;
++			const uint32_t number = s != NULL && (on & (1u << i)) != 0 ? s->lvPromised : 0;
++			uint32_t at;
++			if (number != 0 && !sweet_surface_kept(s, number, 0, &at) && fQLock != NULL) {
++				due[i] = s;                     /* tulip (2046): not drawn yet: presenter() finds out where it is */
++				dueNumber[i] = number;
++				waits = true;
++				continue;
++			}
+ 			SweetSurface *z = other != 0 && other != sid ? sweet_surface_copy(other) : NULL;
+ 			if (z != NULL && z->gpuPool && z->width == s->width && z->height == s->height) {
+ 				static uint32_t told;
+@@ -2400,7 +2415,7 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	uint32_t mask = get32(rec, 0x104);
+ 	for (uint32_t i = 0; i < 4 && i < SWEET_FB_LAYERS; i++) {
+ 		uint32_t sid = get32(rec, 0x54 + 4 * i);
+-		if ((mask & (1u << i)) && sid != 0 && (held[i] = sweet_surface_copy(sid)) != NULL) {
++		if ((mask & (1u << i)) && sid != 0 && due[i] == NULL && (held[i] = sweet_surface_copy(sid)) != NULL) {
+ 			if (!sweet_fb_nohold()) {
+ 				sweet_hold(held[i], true);
+ 			}
+@@ -2413,7 +2428,7 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	 * vsync, 8 ms at most). Held two ticks, the two surfaces CoreAnimation draws into paced it
+ 	 * to 20 frames a second.
+ 	 */
+-	if (directEligible(rec, held) && fQLock != NULL) {
++	if (waits || (fQLock != NULL && (directEligible(rec, held) || fQWaiting != 0))) {       /* (2046: nothing overtakes a frame that waits) */
+ 		AbsoluteTime deadline;
+ 		clock_interval_to_deadline(200, kMillisecondScale, &deadline);
+ 		IOLockLock(fQLock);
+@@ -2421,12 +2436,17 @@ AppleCLCD::swap(const uint8_t *rec)
+ 			if (IOLockSleepDeadline(fQLock, &fQWaiting, deadline, THREAD_UNINT) == THREAD_TIMED_OUT && fQWaiting >= 2) {
+ 				IOLockUnlock(fQLock);
+ 				sweet_hold_set(held, false);    /* (the presenter is stuck: this frame is lost) */
++				for (uint32_t i = 0; i < 4; i++) {
++					OSSafeReleaseNULL(due[i]);
++				}
+ 				return;
+ 			}
+ 		}
+ 		unsigned slot = (fQFirst + fQWaiting) % 2;
+ 		memcpy(fQRec[slot], rec, SWEET_FB_SWAP_REC_SIZE);
+ 		memcpy(fQHeld[slot], held, sizeof(fQHeld[slot]));
++		memcpy(fQDue[slot], due, sizeof(fQDue[slot]));
++		memcpy(fQDueNumber[slot], dueNumber, sizeof(fQDueNumber[slot]));
+ 		fQWaiting++;
+ 		IOLockWakeup(fQLock, fQRec, true);
+ 		IOLockUnlock(fQLock);
+@@ -2470,7 +2490,8 @@ void
+ AppleCLCD::presenter(void)
+ {
+ 	static uint8_t rec[SWEET_FB_SWAP_REC_SIZE];     /* (one thread) */
+-	SweetSurface *held[4];
++	SweetSurface *held[4], *due[4];
++	uint32_t number[4];
+ 
+ 	for (;;) {
+ 		IOLockLock(fQLock);
+@@ -2479,7 +2500,10 @@ AppleCLCD::presenter(void)
+ 		}
+ 		memcpy(rec, fQRec[fQFirst], sizeof(rec));
+ 		memcpy(held, fQHeld[fQFirst], sizeof(held));
++		memcpy(due, fQDue[fQFirst], sizeof(due));
++		memcpy(number, fQDueNumber[fQFirst], sizeof(number));
+ 		IOLockUnlock(fQLock);
++		settle(rec, held, due, number);
+ 		if (directEligible(rec, held)) {
+ 			showDirect(rec, held);
+ 		} else {
+@@ -2493,6 +2517,39 @@ AppleCLCD::presenter(void)
+ 	}
+ }
+ 
++/* tulip (2046): the layers whose picture was only promised when they were given: which surface each is on, once it is made */
++void
++AppleCLCD::settle(uint8_t *rec, SweetSurface **held, SweetSurface **due, const uint32_t *number)
++{
++	for (uint32_t i = 0; i < 4 && i < SWEET_FB_LAYERS; i++) {
++		SweetSurface *const s = due[i];
++		uint32_t shown = 0;
++		if (s == NULL) {
++			continue;
++		}
++		/* (a long time: shaders may have to be compiled for it, and a frame given up may be the last one for a while) */
++		if (!sweet_surface_kept(s, number[i], 2000, &shown)) {
++			static uint32_t told;
++			if (told++ < 8) {
++				IOLog("SWEET FB: surface %u: picture %u was promised and did not come in 2 s\n", s->id, number[i]);
++			}
++		}
++		SweetSurface *z = shown != 0 && shown != s->id ? sweet_surface_copy(shown) : NULL;
++		if (z != NULL && !(z->gpuPool && z->width == s->width && z->height == s->height)) {
++			OSSafeReleaseNULL(z);
++		}
++		if (z != NULL) {
++			memcpy(&rec[0x54 + 4 * i], &shown, sizeof(shown));
++			s->release();
++		} else {
++			z = s;
++		}
++		sweet_hold(z, true);
++		held[i] = z;
++		due[i] = NULL;
++	}
++}
++
+ void
+ AppleCLCD::showDirect(const uint8_t *rec, SweetSurface **heldIn)
+ {
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 2dad983..cee2fa0 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -759,6 +759,46 @@ sweet_surface_copy(uint32_t id)
+ 	return s;
+ }
+ 
++/* tulip (2046): see SweetSurface.h */
++uint32_t
++sweet_surface_promise(SweetSurface *s)
++{
++	IOLockLock(sweet_surface_lock);
++	const uint32_t number = ++s->lvPromised != 0 ? s->lvPromised : ++s->lvPromised;
++	IOLockUnlock(sweet_surface_lock);
++	return number;
++}
++
++void
++sweet_surface_keep(SweetSurface *s, uint32_t number, uint32_t shown)
++{
++	IOLockLock(sweet_surface_lock);
++	s->lvKeptShow[number % 4] = shown;
++	if ((int32_t)(number - s->lvKept) > 0) {
++		s->lvKept = number;
++	}
++	IOLockWakeup(sweet_surface_lock, &s->lvKept, false);
++	IOLockUnlock(sweet_surface_lock);
++}
++
++bool
++sweet_surface_kept(SweetSurface *s, uint32_t number, uint32_t ms, uint32_t *shown)
++{
++	AbsoluteTime deadline;
++	bool kept;
++	clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
++	IOLockLock(sweet_surface_lock);
++	while (!(kept = (int32_t)(s->lvKept - number) >= 0) && ms != 0) {
++		if (IOLockSleepDeadline(sweet_surface_lock, &s->lvKept, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
++			kept = (int32_t)(s->lvKept - number) >= 0;
++			break;
++		}
++	}
++	*shown = kept && s->lvKeptShow[number % 4] != 0 ? s->lvKeptShow[number % 4] : s->showID;
++	IOLockUnlock(sweet_surface_lock);
++	return kept;
++}
++
+ /* The table lock; the framebuffer may publish a surface before the root starts. */
+ static void
+ sweet_surface_init_lock(void)
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index dd8bd50..91cbfd6 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -57,8 +57,10 @@ public:
+ 	int                       gpuWriter;    /* lavender: pid of the task that has the GPU draw into it (value "lv-gpuw"), mk_gpuwinval.py */
+ 	uint32_t                  freshFence;   /* lavender: the "drawn" fence its CPU cache lines were last dropped for */
+ 	uint32_t                  lvOtherWrites; /* lavender: write locks by tasks other than gpuWriter (mk_pushlazy.py) */
++	uint32_t                  lvPromised, lvKept;   /* tulip (2046): pictures its writer has promised, and made (sweet_surface_promise) */
++	uint32_t                  lvKeptShow[4];        /* ... the surfaces they are shown from, by number */
+ 
+-	bool init() APPLE_KEXT_OVERRIDE { scanoutPhys = 0; scanoutSlot = -1; values = NULL; purgeable = 0; wrapDelta = 0; wrapped = false; drawn = 0; showID = 0; gpuWriter = 0; freshFence = 0; lvOtherWrites = 0; gpuPool = false; poolSize = 0; creator[0] = 0; arenaChunk = -1; arenaFirst = arenaUnits = 0; allNext = allPrev = NULL; return OSObject::init(); }
++	bool init() APPLE_KEXT_OVERRIDE { scanoutPhys = 0; scanoutSlot = -1; values = NULL; purgeable = 0; wrapDelta = 0; wrapped = false; drawn = 0; showID = 0; gpuWriter = 0; freshFence = 0; lvOtherWrites = 0; lvPromised = lvKept = 0; gpuPool = false; poolSize = 0; creator[0] = 0; arenaChunk = -1; arenaFirst = arenaUnits = 0; allNext = allPrev = NULL; return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+ 
+ 	/* Kernel address of the pixels (mapped on first use), or 0. */
+@@ -68,6 +70,16 @@ public:
+ /* Retained surface for an id, or NULL. */
+ SweetSurface *sweet_surface_copy(uint32_t id);
+ 
++/*
++ * tulip (2046): the window server gives a frame to be shown (SwapEnd) while another thread of its own still encodes it for the
++ * GPU. It promises the picture first (the number of the promise is returned), and says when that is with the GPU and which
++ * surface it is to be shown from (0: the one it was promised for, or its lv-show). Who shows it waits for that, ms at most;
++ * false: not kept yet.
++ */
++uint32_t sweet_surface_promise(SweetSurface *s);
++void sweet_surface_keep(SweetSurface *s, uint32_t number, uint32_t shown);
++bool sweet_surface_kept(SweetSurface *s, uint32_t number, uint32_t ms, uint32_t *shown);
++
+ /* lavender (mk_fbmatrix.py): a 4:2:0 surface's colours: +1 BT.709's matrix (else BT.601's), +2 P3 primaries; its tags for another */
+ uint32_t sweet_surface_colour(SweetSurface *s);
+ void sweet_surface_tags(SweetSurface *to, SweetSurface *from);
