@@ -1,0 +1,242 @@
+tulip 2050: the vsync tick falls where frames are done just in time for the panel
+
+CoreAnimation starts a frame ~6 ms after the tick and hands it over ~13 ms after it; the GPU needs 2-7 ms more. With the
+tick at the start of the panel's frame that was a moment too late for the next refresh, so each picture waited nearly a
+whole one more: on the panel 30.6 ms after its tick. With the tick 11 ms into the panel's frame scrolling got there in
+20 ms. The kernel now measures tick-to-ready and moves the tick by at most 0.25 ms a refresh (0.3 to 12 ms into the frame).
+
+The catching up of 2047 no longer goes by a timer: it takes the frame behind once that was drawn in time 4 refreshes on
+end. SWEET FPS also counts refreshes in which the panel got nothing new. Boot-arg lv_fb_phase=0: the tick stays where
+sweetfb_lock_us puts it.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 183f137..8ea67af 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -63,6 +63,39 @@ bool topaz_surface_drawn(SweetSurface *surface, uint64_t milliseconds);   /* Red
+  */
+ static uint64_t sweet_fps_tick;         /* mach time of the last vsync tick (SWEET FPS) */
+ 
++/*
++ * tulip (2050): where in the panel's frame the tick falls. CoreAnimation starts a frame ~6 ms after the tick, and with the
++ * tick at the start of the panel's frame most frames were done ~2 ms before or after the panel took its next picture: too
++ * late for it, so each waited nearly a whole refresh more. The kernel knows when each picture was done (tick to ready), so
++ * it moves the tick, a little each refresh, to where nearly all frames are done LV_PHASE_SPARE_US before the panel looks:
++ * late in the panel's frame while frames are cheap, back to its start while they are dear. Boot-arg lv_fb_phase=0: off.
++ */
++#define LV_PHASE_SPARE_US       1800
++#define LV_PHASE_MIN_US         300
++#define LV_PHASE_MAX_US         12000
++static int lv_phase_on = -1;
++static uint32_t lv_phase_us = LV_PHASE_MIN_US;     /* the tick this long after the panel's frame starts */
++static uint32_t lv_phase_cost_us = 27000;          /* tick to ready: nearly all frames take less */
++
++static uint64_t lv_phase_seen, lv_phase_sample;    /* the last tick whose frame counted, that of the frame in hand */
++
++/* a frame of the tick at that time is ready now */
++static void
++lv_phase_ready(uint64_t tick)
++{
++	uint64_t ns = 0;
++	if (tick == 0) {
++		return;
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - tick, &ns);
++	const uint32_t us = (uint32_t)(ns / 1000 > 100000 ? 100000 : ns / 1000), was = lv_phase_cost_us;
++	if (us > 33000) {
++		return;                         /* (late for another reason: no place of the tick helps it) */
++	}
++	lv_phase_cost_us = us > was ? was + (us - was + 3) / 4 : was - (was - us) / 64;
++}
++
++
+ /* boot-arg sweetfb_nohold=1 (a test): frames on the panel are not marked in use */
+ static bool
+ sweet_fb_nohold(void)
+@@ -474,7 +507,7 @@ public:
+ 	void          presenter(void);
+ 	static void   presenterMain(void *self, wait_result_t result);
+ 	bool          showDirect(const uint8_t *rec, SweetSurface **held, bool mayPass = false);
+-	bool          nextReady(void);  /* tulip (2047) */
++	bool          nextReady(uint64_t *tick); /* tulip (2047) */
+ 	uint64_t      fQTick[2];        /* ... the refresh each frame was drawn for */
+ 	void          showPending(const uint8_t *rec, SweetSurface **held);
+ 	bool          directEligible(const uint8_t *rec, SweetSurface **held);
+@@ -1821,6 +1854,21 @@ AppleCLCD::vsyncNext(void)
+ 			lock_us = 300;
+ 		}
+ 	}
++	if (lv_phase_on < 0) {                  /* tulip (2050) */
++		lv_phase_on = 1;
++		PE_parse_boot_argn("lv_fb_phase", &lv_phase_on, sizeof(lv_phase_on));
++	}
++	if (lv_phase_on != 0 && fPanelUS > 15000) {
++		const uint32_t need = lv_phase_cost_us + LV_PHASE_SPARE_US, room = 2 * fPanelUS;
++		uint32_t to = room > need + LV_PHASE_MIN_US ? room - need : LV_PHASE_MIN_US;
++		to = to > LV_PHASE_MAX_US ? LV_PHASE_MAX_US : to;
++		if (to > lv_phase_us) {
++			lv_phase_us += to - lv_phase_us > 60 ? 60 : to - lv_phase_us;
++		} else {
++			lv_phase_us -= lv_phase_us - to > 250 ? 250 : lv_phase_us - to;
++		}
++		lock_us = lv_phase_us;
++	}
+ 	uint32_t next = left + lock_us;
+ 	/* lavender (mk_vlock60.py): 12 ms was for a 127 Hz panel (every second frame); a 60 Hz one gets every frame */
+ 	static uint32_t min_arg, min_read;
+@@ -1950,6 +1998,7 @@ static uint64_t lv_fps_gpu_abs;                    /* ... and the time spent wai
+ static uint64_t sweet_fps_wait_ns, sweet_fps_after_ns;  /* this second: latch waits, tick-to-swap */
+ static uint64_t lv_fps_lag_abs;                    /* tulip (2047): ... from the tick a frame was drawn at to the panel */
+ static uint32_t lv_fps_lag_n, lv_fps_passed;       /* ... of so many, and frames whose place the next one took */
++static uint32_t lv_fps_empty[2];                   /* tulip (2050): the panel got nothing new for 1 refresh, for 2 to 11 */
+ 
+ static void
+ sweet_fps_count(void)
+@@ -1994,11 +2043,13 @@ sweet_fps_count(void)
+ 		absolutetime_to_nanoseconds(lv_fps_lag_abs, &lag_ns);
+ 		IOLog("SWEET FPS: %u frames in %llu ms, longest gap %llu ms, %u late; a frame: %llu us in present + latch, "
+ 		    "came %llu us after the tick; direct %u copied %u, GPU waited %llu us a frame; gaps %u/%u/%u/%u; on the panel "
+-		    "%llu us after the tick, %u passed\n", frames, ns / 1000000,
++		    "%llu us after the tick, %u passed, %u/%u empty; ready in %u us, tick at %u\n", frames, ns / 1000000,
+ 		    gap_max / 1000000, late,
+ 		    frames ? sweet_fps_wait_ns / 1000 / frames : 0, frames ? sweet_fps_after_ns / 1000 / frames : 0,
+ 		    lv_fps_direct, lv_fps_copied, lv_fps_direct ? gpu_ns / 1000 / lv_fps_direct : 0,
+-		    lv_gaps[0], lv_gaps[1], lv_gaps[2], lv_gaps[3], lv_fps_lag_n != 0 ? lag_ns / 1000 / lv_fps_lag_n : 0, lv_fps_passed);
++		    lv_gaps[0], lv_gaps[1], lv_gaps[2], lv_gaps[3], lv_fps_lag_n != 0 ? lag_ns / 1000 / lv_fps_lag_n : 0, lv_fps_passed,
++		    lv_fps_empty[0], lv_fps_empty[1], lv_phase_cost_us, lv_phase_us);
++		lv_fps_empty[0] = lv_fps_empty[1] = 0;
+ 		lv_fps_lag_abs = 0;
+ 		lv_fps_lag_n = lv_fps_passed = 0;
+ 		lv_gaps[0] = lv_gaps[1] = lv_gaps[2] = lv_gaps[3] = 0;
+@@ -2518,6 +2569,7 @@ AppleCLCD::presenter(void)
+ 		IOLockUnlock(fQLock);
+ 		settle(rec, held, due, number);
+ 		if (directEligible(rec, held)) {
++			lv_phase_sample = tick != lv_phase_seen ? tick : 0;     /* (2050: not one the frame before it told already) */
+ 			pass = showDirect(rec, held, true);
+ 			if (pass) {                     /* (2047: in use until the frame that took its place is on the panel) */
+ 				memcpy(passed, held, sizeof(passed));
+@@ -2580,7 +2632,7 @@ lv_layers_of(const uint8_t *rec)
+ 
+ /* tulip (2047): is there a frame behind the one in hand, a single picture as that one, and is the GPU done with it? */
+ bool
+-AppleCLCD::nextReady(void)
++AppleCLCD::nextReady(uint64_t *tick)
+ {
+ 	SweetSurface *s = NULL;
+ 	uint32_t number = 0;
+@@ -2589,6 +2641,7 @@ AppleCLCD::nextReady(void)
+ 	IOLockLock(fQLock);
+ 	if (fQWaiting >= 2) {
+ 		const unsigned slot = (fQFirst + 1) % 2;
++		*tick = fQTick[slot];
+ 		for (uint32_t i = 0; lv_layers_of(fQRec[slot]) == 1 && i < 4; i++) {
+ 			if (get32(fQRec[slot], 0x104) & (1u << i)) {
+ 				promised = fQDue[slot][i] != NULL;
+@@ -2623,9 +2676,9 @@ AppleCLCD::nextReady(void)
+  * tulip (2047): a frame that came late is shown a refresh later than it should be, and the next one then waits behind it.
+  * Both sides make 60 a second, so that never caught up: from the first late frame (the start of nearly every gesture) to
+  * the next pause each picture was on the panel 32 ms after its tick, not 15, and the screen hung behind the finger by that
+- * much more. So while the frame in hand waits for the panel, the one behind it takes its place if it is drawn in time: the
+- * late frame costs its one refresh and no more. Where frames take too long for that the queue is of use (it hides the late
+- * ones), and passing would only skip pictures: a second one within a second doubles the time until the next is allowed.
++ * much more. So once the frame behind the one in hand was drawn in time for the panel 4 refreshes on end (12 within a second
++ * of the last time), it takes its place. Where frames take too long for that the queue is of use (it hides the late ones),
++ * and passing would only skip pictures.
+  * Returns true if the next frame is to go now, in the place of this one. Boot-arg lv_fb_pass=0: never.
+  */
+ bool
+@@ -2657,6 +2710,11 @@ AppleCLCD::showDirect(const uint8_t *rec, SweetSurface **heldIn, bool mayPass)
+ 		}
+ 		uint64_t waited = mach_absolute_time(), wns = 0;  /* (present waits for the GPU too) */
+ 		present(rec);
++		if (lv_phase_sample != 0) {             /* (2050; one that was ready while the frame before it waited counts as late) */
++			lv_phase_ready(lv_phase_sample);
++			lv_phase_seen = lv_phase_sample;
++			lv_phase_sample = 0;
++		}
+ 		/* lavender: sleep until the panel's frame is nearly over, then look (xnu/src/mk_latchsleep.py) */
+ 		static int latch_sleep = -1;
+ 		if (latch_sleep < 0) {
+@@ -2682,37 +2740,45 @@ AppleCLCD::showDirect(const uint8_t *rec, SweetSurface **heldIn, bool mayPass)
+ 		}
+ 		static int pass_on = -1;                /* tulip (2047) */
+ 		static uint64_t passed_at;
+-		static uint32_t pass_ms = 250;
++		static uint32_t in_time;                /* so many refreshes on end the frame behind was ready before the panel looked */
+ 		if (pass_on < 0) {
+ 			pass_on = 1;
+ 			PE_parse_boot_argn("lv_fb_pass", &pass_on, sizeof(pass_on));
+ 		}
+-		if (mayPass && pass_on != 0) {
+-			uint64_t since = 0;
+-			absolutetime_to_nanoseconds(mach_absolute_time() - passed_at, &since);
+-			if (since > 4000000000ull) {
+-				pass_ms = 250;
++		const bool look = mayPass && latch_sleep && frame_us != 0 && fCtl0 != NULL && fVTotal > 100 && lv_layers_of(rec) == 1 &&
++		    !lv_cam_on && lv_ramp_state == 0 && lv_logo_state != 1;
++		bool behind = false;
++		while (look && (fCtl0[0x18 / 4] & 0x20001) != 0) {
++			uint32_t line = fIntf1[(0x800 + 0x0b0) / 4] & 0xffff;
++			uint32_t left = line < fVTotal ? (uint32_t)((uint64_t)(fVTotal - line) * frame_us / fVTotal) : 0;
++			uint64_t tick = 0;
++			if (left < 1200) {
++				break;
+ 			}
+-			mayPass = latch_sleep && frame_us != 0 && fCtl0 != NULL && fVTotal > 100 && lv_layers_of(rec) == 1 && !lv_cam_on &&
+-			    lv_ramp_state == 0 && lv_logo_state != 1 && since > pass_ms * 1000000ull;
+-			while (mayPass && (fCtl0[0x18 / 4] & 0x20001) != 0) {
+-				uint32_t line = fIntf1[(0x800 + 0x0b0) / 4] & 0xffff;
+-				uint32_t left = line < fVTotal ? (uint32_t)((uint64_t)(fVTotal - line) * frame_us / fVTotal) : 0;
+-				if (left < 1200) {
+-					break;
++			if (nextReady(&tick)) {
++				uint64_t since = 0;
++				absolutetime_to_nanoseconds(mach_absolute_time() - passed_at, &since);
++				if (tick != lv_phase_seen) {
++					lv_phase_ready(tick);   /* (2050) */
++					lv_phase_seen = tick;
+ 				}
+-				if (nextReady()) {
+-					pass_ms = since < 1000000000ull ? (pass_ms < 4000 ? pass_ms * 2 : pass_ms) : pass_ms;
++				behind = true;
++				if (++in_time >= (since < 1000000000ull ? 12u : 4u) && pass_on != 0) {
++					in_time = 0;
+ 					passed_at = mach_absolute_time();
+ 					return true;
+ 				}
+-				/* until a frame comes, or (one is there) a moment for the GPU */
+-				AbsoluteTime deadline;
+-				IOLockLock(fQLock);
+-				clock_interval_to_deadline(fQWaiting >= 2 ? 500u : left - 1100u, kMicrosecondScale, &deadline);
+-				(void)IOLockSleepDeadline(fQLock, fQRec, deadline, THREAD_UNINT);
+-				IOLockUnlock(fQLock);
++				break;
+ 			}
++			/* until a frame comes, or (one is there) a moment for the GPU */
++			AbsoluteTime deadline;
++			IOLockLock(fQLock);
++			clock_interval_to_deadline(fQWaiting >= 2 ? 500u : left - 1100u, kMicrosecondScale, &deadline);
++			(void)IOLockSleepDeadline(fQLock, fQRec, deadline, THREAD_UNINT);
++			IOLockUnlock(fQLock);
++		}
++		if (!behind) {
++			in_time = 0;
+ 		}
+ 		if (latch_sleep && frame_us != 0 && fCtl0 != NULL && fVTotal > 100 && (fCtl0[0x18 / 4] & 0x20001) != 0) {
+ 			uint32_t line = fIntf1[(0x800 + 0x0b0) / 4] & 0xffff;
+@@ -2726,6 +2792,14 @@ AppleCLCD::showDirect(const uint8_t *rec, SweetSurface **heldIn, bool mayPass)
+ 		for (int t = 0; fCtl0 != NULL && t < 250 && (fCtl0[0x18 / 4] & 0x20001) != 0; t++) {
+ 			IODelay(100);                           /* until the MDP has latched it */
+ 		}
++		if (fIntf1 != NULL) {                           /* tulip (2050): refreshes in which the panel got nothing new */
++			static uint32_t at;
++			const uint32_t frames = fIntf1[(0x800 + 0x0ac) / 4], gone = frames - at;
++			at = frames;
++			if (gone >= 2 && gone <= 12) {
++				lv_fps_empty[gone == 2 ? 0 : 1]++;
++			}
++		}
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - waited, &wns);
+ 		sweet_fps_wait_ns += wns;
+ 		IOLockLock(fLock);

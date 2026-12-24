@@ -159,4 +159,5 @@ assert "pass = showDirect(rec, held, true);" in Path("iokit/Kernel/arm/SweetFram
 assert "lv_cpu_touched();" in Path("iokit/Kernel/arm/TopazRpm.cpp").read_text(), "2047 GPU touch boost missing!"
 assert "cd_budget(gold, ns);" in Path("iokit/Kernel/arm/LavenderMetrics.cpp").read_text(), "2048 average power limit missing!"
 assert " mach_assert" not in next(l for l in Path("config/MASTER.arm64.sweet").read_text().splitlines() if l.startswith("#  KERNEL_DEV =")), "2049 lean kernel missing!"
-print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2049 (dual boot)")
+assert "lv_phase_ready(uint64_t tick)" in Path("iokit/Kernel/arm/SweetFramebuffer.cpp").read_text(), "2050 tick place missing!"
+print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2050 (dual boot)")
