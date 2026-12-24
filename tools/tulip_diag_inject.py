@@ -158,4 +158,5 @@ assert "sweet_surface_kept(s, number[i], 2000, &shown)" in Path("iokit/Kernel/ar
 assert "pass = showDirect(rec, held, true);" in Path("iokit/Kernel/arm/SweetFramebuffer.cpp").read_text(), "2047 frames that catch up missing!"
 assert "lv_cpu_touched();" in Path("iokit/Kernel/arm/TopazRpm.cpp").read_text(), "2047 GPU touch boost missing!"
 assert "cd_budget(gold, ns);" in Path("iokit/Kernel/arm/LavenderMetrics.cpp").read_text(), "2048 average power limit missing!"
-print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2048 (dual boot)")
+assert "KERNEL_BASE development config_proc_resource_limits ]" in Path("config/MASTER.arm64").read_text(), "2049 lean kernel missing!"
+print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2049 (dual boot)")
