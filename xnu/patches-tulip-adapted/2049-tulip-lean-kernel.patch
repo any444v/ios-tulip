@@ -27,6 +27,36 @@ index e305f0d..82f9064 100644
  #  PERF_DBG_DEBUG = [ PERF_DBG_BASE lock_stats zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection config_iotrace ]
  #if SOC_IS_VIRTUALIZED
  #  PARAVIRT_BASE =  [ config_pv_ticket ]
+diff --git a/iokit/conf/Makefile.template b/iokit/conf/Makefile.template
+index 7613d9b..1a91bba 100644
+--- a/iokit/conf/Makefile.template
++++ b/iokit/conf/Makefile.template
+@@ -22,7 +22,7 @@ SFLAGS+= -include meta_features.h
+ #-DIOKITDEBUG=-1
+ 
+ CFLAGS_RELEASE += -DIOASSERT=0
+-CFLAGS_DEVELOPMENT += -DIOASSERT=1
++CFLAGS_DEVELOPMENT += -DIOASSERT=0
+ CFLAGS_DEBUG += -DIOASSERT=1
+ 
+ #
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index 4626e34..5dd5da7 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -271,9 +271,10 @@ const struct page_table_attr * const native_pt_attr = &pmap_pt_attr_4k;
+ #endif /* !__ARM_16K_PG__ */
+ 
+ 
+-#if MACH_ASSERT
++#if MACH_ASSERT || DEVELOPMENT  /* tulip (2049): bsd/vm/vm_unix.c has a sysctl for it in every DEVELOPMENT kernel */
+ int vm_footprint_suspend_allowed = 1;
+-
++#endif
++#if MACH_ASSERT
+ extern int pmap_ledgers_panic;
+ extern int pmap_ledgers_panic_leeway;
+ 
 diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
 index 52bdbba..6cfb397 100644
 --- a/osfmk/kern/exception.c
