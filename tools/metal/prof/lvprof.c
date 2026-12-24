@@ -3,6 +3,7 @@
  * every running thread of the process is looked at: its stack (frame pointers) goes to stdout, and the load addresses of the
  * process' images at the end. prof.py makes a table of it on the PC. Root, and the entitlements of lvprof.ent.
  * THREAD: only the threads with this in their name, also when they wait (lines with W in place of S); "?": the names.
+ * N lines: when the round began, ms (timeline.py).
  */
 #include <mach/mach.h>
 #include <mach/mach_time.h>
@@ -60,6 +61,7 @@ main(int argc, char **argv)
 		thread_act_array_t th;
 		mach_msg_type_number_t n;
 		rounds++;
+		printf("N %.2f\n", (double)(mach_absolute_time() - t0) * tb.numer / tb.denom / 1e6);
 		if (task_threads(t, &th, &n) != KERN_SUCCESS)
 			break;
 		for (unsigned i = 0; i < n; i++) {

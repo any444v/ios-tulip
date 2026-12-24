@@ -24,6 +24,8 @@
 #include <execinfo.h>
 #include <sys/sysctl.h>
 #include <os/lock.h>
+#include <mach/mach.h>
+#include <pthread.h>
 
 #import "LVMetalObjects.h"
 
@@ -128,6 +130,22 @@ typedef struct {
 - (NSUInteger)size
 {
 	return [self lv_offsetOfLevel:_levels slice:0];
+}
+/* memory in this order into a texture of the same descriptor */
+- (void)lv_fill:(id<MTLTexture>)t from:(const void *)memory
+{
+	const BOOL solid = t.textureType == MTLTextureType3D;
+	for (NSUInteger l = 0; l < _levels; l++) {
+		const NSUInteger w = MAX(_w >> l, (NSUInteger)1), h = MAX(_h >> l, (NSUInteger)1);
+		const NSUInteger slices = solid ? MAX(_slices >> l, (NSUInteger)1) : _slices;
+		NSUInteger across, down;
+		[self lv_level:l across:&across down:&down];
+		for (NSUInteger s = 0; s < slices; s++) {
+			[t replaceRegion:MTLRegionMake3D(0, 0, solid ? s : 0, w, h, 1) mipmapLevel:l slice:solid ? 0 : s
+			    withBytes:(const uint8_t *)memory + [self lv_offsetOfLevel:l slice:s] bytesPerRow:across * _bb
+			    bytesPerImage:across * down * _bb];
+		}
+	}
 }
 - (NSUInteger)alignment
 {
@@ -3872,6 +3890,19 @@ lv_done_queue(void)
 	return q;
 }
 
+/* the handlers of work that is with the GPU, in commit order (not in the commit itself: the caller may hold a lock they take) */
+static dispatch_queue_t
+lv_sent_queue(void)
+{
+	static dispatch_queue_t q;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		q = dispatch_queue_create("lv.metal.sent", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
+		    QOS_CLASS_USER_INTERACTIVE, 0));
+	});
+	return q;
+}
+
 /* every commit that did not wait is at its end (before work that reads the surfaces by itself) */
 static void
 lv_finish_all(void)
@@ -4003,7 +4034,227 @@ lv_users_of(NSArray *passes)
 	return a;
 }
 
+/*
+ * tulip: the window server's work is put together for the GPU in a thread of its own. A frame of an application that opens or of
+ * the control centre takes CoreAnimation 6-9 ms and us 8-11, all in the display's thread: at 1113 MHz the control centre and the
+ * notifications came with 38 frames a second, with this 51. The display's thread is at the next frame while the last one is
+ * encoded: not only -commit returns before that, which is what
+ * Metal's does, but -commitAndWaitUntilSubmitted too when only the display's surfaces are drawn on. The surface goes to the display
+ * then before its picture is with the GPU: the kernel is promised that one, and waits for it (xnu patch 2046).
+ * There is one such thread for all queues, so that the work goes to the GPU in the order of the commits as before.
+ * lv_metal_pipe=0: every commit encodes its work itself; 2: in every program, whatever the kernel knows (tests).
+ */
+static NSMutableArray<LVCommandBuffer *> *lv_pipe;      /* (lv_order_lock) */
+static dispatch_semaphore_t lv_pipe_some;
+static pthread_t lv_pipe_thread;
+/*
+ * After every 64th pass of a frame CoreAnimation commits what there is (its set_surface; it may be the end of the frame too). So such
+ * a command buffer's picture is not copied out to be shown when the next one comes within a few milliseconds: it was half a frame.
+ * (Of the thread that encodes, both.)
+ */
+#define LV_FRAME_PART 64
+static NSMutableArray<LVCommandBuffer *> *lv_owed;      /* those whose promise is to be kept with the next picture */
+static CFTimeInterval lv_owed_until;
+
+static void
+lv_show_owed(void)
+{
+	const struct lvmtl_api *const g = lv_gpu();
+	const uint32_t shown = lv_canvas_show(g, lv_owed.lastObject->_shownOn);
+	void *const fence = g->flush_fence();
+	g->submit(fence);
+	for (LVCommandBuffer *cb in lv_owed) {
+		[cb lv_keepPromise:shown];
+	}
+	[lv_owed removeAllObjects];
+	dispatch_async(lv_done_queue(), ^{ g->wait(fence); });
+}
+
+static void *
+lv_pipe_main(void *arg)
+{
+	(void)arg;
+	pthread_setname_np("lv.metal.encode");
+	lv_owed = [NSMutableArray array];
+	for (;;) {
+		const CFTimeInterval left = lv_owed_until - lv_now();
+		if (dispatch_semaphore_wait(lv_pipe_some, lv_owed.count == 0 ? DISPATCH_TIME_FOREVER :
+		    dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MAX(left, 0) * NSEC_PER_SEC))) != 0) {
+			@autoreleasepool {
+				lv_show_owed();
+			}
+			continue;
+		}
+		@autoreleasepool {
+			os_unfair_lock_lock(&lv_order_lock);
+			LVCommandBuffer *const cb = lv_pipe[0];
+			[lv_pipe removeObjectAtIndex:0];
+			os_unfair_lock_unlock(&lv_order_lock);
+			[cb lv_commit];
+			dispatch_group_leave(cb->_sent);
+		}
+	}
+	return NULL;
+}
+
+static bool
+lv_piped(void)
+{
+	static dispatch_once_t once;
+	static bool on;
+	dispatch_once(&once, ^{
+		const struct lvmtl_api *const g = lv_gpu();
+		const int mode = (int)lv_bootarg("lv_metal_pipe", 1);
+		if (mode == 0 || lv_bootarg("lv_metal_async", 1) == 0 || g == NULL || g->surface_promise == NULL || g->submit == NULL ||
+		    (mode != 2 && (strcmp(getprogname(), "backboardd") != 0 || g->surface_promise(0, 0, 0) == 0))) {
+			return;
+		}
+		lv_pipe = [NSMutableArray array];
+		lv_pipe_some = dispatch_semaphore_create(0);
+		on = pthread_create(&lv_pipe_thread, NULL, lv_pipe_main, NULL) == 0;
+		fprintf(stderr, "LVMetal: commits are encoded in a thread of their own: %s\n", on ? "yes" : "no");
+	});
+	return on;
+}
+
+static int
+lv_priority_of(pthread_t t)
+{
+	thread_extended_info_data_t i;
+	mach_msg_type_number_t n = THREAD_EXTENDED_INFO_COUNT;
+	return thread_info(pthread_mach_thread_np(t), THREAD_EXTENDED_INFO, (thread_info_t)&i, &n) == KERN_SUCCESS ? i.pth_priority : 0;
+}
+
+/* the thread that encodes is as urgent as the one that gives the frames, whose priority is fixed */
+static void
+lv_pipe_like_me(void)
+{
+	static _Atomic int is;
+	const int mine = lv_priority_of(pthread_self());
+	if (mine == 0 || abs(mine - is) <= 1) {        /* (it goes up and down by one) */
+		return;
+	}
+	is = mine;
+	struct sched_param p = { .sched_priority = mine };
+	pthread_setschedparam(lv_pipe_thread, SCHED_RR, &p);
+	const int got = lv_priority_of(lv_pipe_thread);
+	if (got != 0 && got != mine) {          /* (it counts from 31, the task's may be another) */
+		p.sched_priority += mine - got;
+		pthread_setschedparam(lv_pipe_thread, SCHED_RR, &p);
+	}
+	static int told;
+	if (told++ < 4) {
+		fprintf(stderr, "LVMetal: the encoding thread's priority: %d as %d\n", lv_priority_of(lv_pipe_thread), mine);
+	}
+}
+
 @implementation LVCommandBuffer
+/*
+ * Before a commit that is not waited for: does it draw on one of the display's surfaces and write no other surface? Then its
+ * picture is promised to the kernel.
+ */
+- (BOOL)lv_promiseFrame
+{
+	LVTexture *on = nil;
+	_asked = YES;
+	for (id enc in _passes) {
+		LVRenderEncoder *const e = enc;
+		if (![enc isKindOfClass:[LVRenderEncoder class]]) {
+			return NO;
+		}
+		for (NSUInteger i = 0; i < LVMTL_MAX_COLOR; i++) {
+			MTLRenderPassColorAttachmentDescriptor *const a = e.pass.colorAttachments[i];
+			LVTexture *t = (LVTexture *)a.texture;
+			if (a.resolveTexture != nil || (t != nil && ![t isKindOfClass:[LVTexture class]])) {
+				return NO;
+			}
+			while (t != nil && t->_parent != nil) {
+				t = t->_parent;
+			}
+			if (t == nil || t->_iosurface == NULL) {
+				continue;
+			}
+			if (!t->_gpuTried) {
+				(void)[t lv_gpuRes];
+			}
+			if (!t->_canvas || (on != nil && on->_iosurface != t->_iosurface)) {
+				return NO;
+			}
+			on = t;
+		}
+	}
+	if (on == nil || _drawables.count != 0 || _waits != nil) {
+		return NO;
+	}
+	_promise = lv_gpu()->surface_promise(IOSurfaceGetID(on->_iosurface), 0, 0);
+	if (_promise == 0) {
+		return NO;
+	}
+	_shownOn = (IOSurfaceRef)CFRetain(on->_iosurface);
+	return YES;
+}
+
+/*
+ * The other programs' surfaces it reads are in use until it is with the GPU: CoreAnimation takes a commit that has returned for
+ * that, and may give them back at once. (After that the GPU's order does.)
+ */
+- (void)lv_holdReads
+{
+	for (id enc in _passes) {
+		NSArray *const all = [enc isKindOfClass:[LVRenderEncoder class]] ? ((LVRenderEncoder *)enc)->_keep :
+		    [enc isKindOfClass:[LVComputeEncoder class]] ? ((LVComputeEncoder *)enc)->_keep :
+		    [enc isKindOfClass:[LVBlitEncoder class]] ? ((LVBlitEncoder *)enc)->_used : nil;
+		for (__unsafe_unretained id o in all) {
+			if (![o isKindOfClass:[LVTexture class]]) {
+				continue;
+			}
+			LVTexture *t = o;
+			while (t->_parent != nil) {
+				t = t->_parent;
+			}
+			if (t->_iosurface == NULL || t->_canvas || (_reads != nil && [_reads indexOfObjectIdenticalTo:t] != NSNotFound)) {
+				continue;
+			}
+			_reads = _reads ?: [NSMutableArray array];
+			[_reads addObject:t];
+			IOSurfaceIncrementUseCount(t->_iosurface);
+		}
+	}
+}
+
+/* its picture is with the GPU, on the surface `shown` */
+- (void)lv_keepPromise:(uint32_t)shown
+{
+	if (_promise != 0) {
+		lv_gpu()->surface_promise(IOSurfaceGetID(_shownOn), _promise, shown);
+		_promise = 0;
+		CFRelease(_shownOn);
+		_shownOn = NULL;
+	}
+}
+
+/* its work is; owes: but it is not copied out to be shown yet */
+- (void)lv_isWithGPU:(uint32_t)shown owes:(bool)owes
+{
+	for (LVTexture *t in _reads) {
+		IOSurfaceDecrementUseCount(t->_iosurface);
+	}
+	_reads = nil;
+	if (owes) {
+		if (_promise != 0) {
+			[lv_owed addObject:self];
+		}
+		return;
+	}
+	[self lv_keepPromise:shown];
+	if (lv_owed.count != 0 && pthread_equal(pthread_self(), lv_pipe_thread)) {
+		for (LVCommandBuffer *cb in lv_owed) {
+			[cb lv_keepPromise:shown];
+		}
+		[lv_owed removeAllObjects];
+	}
+}
+
 /* on the queue only: the ends of the commits in their order, up to and with cb (nil: all there are) */
 static void
 lv_finish_upto(LVCommandBuffer *cb)
@@ -4047,6 +4298,9 @@ lv_finish_upto(LVCommandBuffer *cb)
 	_staged = _surfaceBuffers = nil;
 	const CFAbsoluteTime t2 = CFAbsoluteTimeGetCurrent();
 	_ended = lv_now();
+	if (_told != nil) {                      /* (those of the start come first; not for ever: one may wait for this end) */
+		dispatch_group_wait(_told, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 4));
+	}
 	_status = MTLCommandBufferStatusCompleted;
 	lv_call_handlers(_scheduled, self);
 	[self lv_show];
@@ -4116,7 +4370,17 @@ lv_finish_upto(LVCommandBuffer *cb)
 	}
 }
 
-- (void)addScheduledHandler:(__unsafe_unretained MTLCommandBufferHandler)block { [_scheduled addObject:lv_handler((__bridge void *)block)]; }
+- (void)addScheduledHandler:(__unsafe_unretained MTLCommandBufferHandler)block
+{
+	LVHandler *const h = lv_handler((__bridge void *)block);
+	if (_status >= MTLCommandBufferStatusScheduled) {       /* (too late for the list: CoreAnimation may do that) */
+		dispatch_async(lv_sent_queue(), ^{
+			lv_call_handlers(@[ h ], self);
+		});
+		return;
+	}
+	[_scheduled addObject:h];
+}
 - (void)addCompletedHandler:(__unsafe_unretained MTLCommandBufferHandler)block { [_completed addObject:lv_handler((__bridge void *)block)]; }
 - (void)lv_present:(id<MTLDrawable>)d when:(CFTimeInterval)t
 {
@@ -4231,7 +4495,31 @@ lv_finish_upto(LVCommandBuffer *cb)
 	lv_stat_add(4, CFAbsoluteTimeGetCurrent() - t0);
 }
 /* (VideoToolbox commits this way: forwarded to nothing, its transfers never ran, run vtf) */
-- (void)commitAndWaitUntilSubmitted { [self commit]; }
+/*
+ * Whether the work is submitted. CoreAnimation gives the pictures of applications (its 'asynchronous pages') that a frame used
+ * free at once then, else in scheduled handlers it adds after this; and the next frame draws nothing in the place of a picture
+ * that is not free. Without a result (whatever the register held) the card of an application being closed flickered black and
+ * that of one being opened was not there at all.
+ */
+- (BOOL)commitAndWaitUntilSubmitted
+{
+	static dispatch_group_t last;           /* (lv_order_lock) the display's frame before this */
+	if (lv_piped() && [self lv_promiseFrame]) {
+		lv_pipe_like_me();
+		[self commit];
+		os_unfair_lock_lock(&lv_order_lock);
+		dispatch_group_t before = last;
+		last = _sent;
+		os_unfair_lock_unlock(&lv_order_lock);
+		if (before != nil) {            /* (one frame ahead, not more) */
+			dispatch_group_wait(before, DISPATCH_TIME_FOREVER);
+		}
+		return YES;
+	}
+	[self commit];
+	[self waitUntilScheduled];
+	return YES;
+}
 - (NSError *)error { return nil; }
 - (CFTimeInterval)kernelStartTime { return _begun; }
 - (CFTimeInterval)kernelEndTime { return _gone; }
@@ -4546,25 +4834,47 @@ lv_thumb(id enc, unsigned commit)
  * several threads) waits for those in front of it in its queue, and one that waits for an event nobody has promised yet (neither set, nor
  * to be signaled by work that is committed) for that: half a second at most, the event may be another process' or another device's.
  */
+- (void)lv_committed
+{
+	_done = dispatch_group_create();
+	_sent = dispatch_group_create();
+	dispatch_group_enter(_done);
+	dispatch_group_enter(_sent);
+	_status = MTLCommandBufferStatusCommitted;
+}
 - (void)commit
 {
 	LVCommandQueue *const q = (LVCommandQueue *)_commandQueue;
+	const bool piped = lv_piped();
 	_begun = lv_now();
+	if (piped) {
+		if (!_asked) {
+			(void)[self lv_promiseFrame];
+		}
+		[self lv_holdReads];
+	}
 	os_unfair_lock_lock(&lv_order_lock);
 	if (_place == nil && q->_order.count == 0 && !q->_going && (_waits == nil || [self lv_free])) {
+		if (piped) {
+			[self lv_committed];
+			[lv_pipe addObject:self];
+		}
 		os_unfair_lock_unlock(&lv_order_lock);
-		[self lv_commit];
+		if (!piped) {
+			[self lv_commit];
+			return;
+		}
+		dispatch_semaphore_signal(lv_pipe_some);
+		for (NSArray *s in _signals) {  /* (whatever is committed from now on comes after it) */
+			[(LVSharedEvent *)s[0] lv_promise:[s[1] unsignedLongLongValue]];
+		}
 		return;
 	}
 	if (_place == nil) {
 		[self lv_place];
 	}
 	_place->_ready = self;
-	_done = dispatch_group_create();
-	_sent = dispatch_group_create();
-	dispatch_group_enter(_done);
-	dispatch_group_enter(_sent);
-	_status = MTLCommandBufferStatusCommitted;
+	[self lv_committed];
 	const BOOL waits = _waits != nil && ![self lv_free];
 	os_unfair_lock_unlock(&lv_order_lock);
 	if (waits) {
@@ -4749,9 +5059,20 @@ again:
 		}
 	}
 	lv_own_written = NULL;
+	uint32_t shown = 0;
+	bool owes = false;
 	if (g != NULL) {
 		[LVTexture lv_ownOut:own];
-		lv_canvas_show(g);
+		if (lv_piped()) {
+			const bool before = lv_owed.count != 0, part = _promise != 0 && _passes.count % LV_FRAME_PART == 0;
+			if (part && !before) {
+				lv_owed_until = lv_now() + 0.006;
+			}
+			owes = part || (before && _promise == 0 && lv_now() < lv_owed_until);
+		}
+		if (!owes) {
+			shown = lv_canvas_show(g, _shownOn != NULL ? _shownOn : lv_owed.lastObject != nil ? lv_owed.lastObject->_shownOn : NULL);
+		}
 	}
 	static int async = -1, still = -1;
 	if (async < 0) {
@@ -4768,25 +5089,43 @@ again:
 		_fence = g->flush_fence();
 		/* Others may read a surface as soon as this returns: the display, the scaler, the client of a snapshot. The kernel has
 		 * them wait for the work it knows of, and the driver keeps small submissions back. */
-		if ((lv_surface_written || surfaceBuffers != nil) && g->submit != NULL) {
+		if ((lv_surface_written || surfaceBuffers != nil || _promise != 0 || _reads != nil) && g->submit != NULL) {
 			g->submit(_fence);
 		}
+		[self lv_isWithGPU:shown owes:owes];
 		/*
 		 * So a drawable is shown now, as Metal does it (when the work is scheduled), not when the GPU has drawn it: the frame
 		 * reaches the display's server up to a refresh earlier. (Often in a command buffer of its own, after the one that drew
 		 * it.) Not when the CPU has a part in the picture after the GPU, here or in a command buffer before this one, nor past a
 		 * drawable that still waits. lv_metal_early=0: after the GPU.
 		 */
-		static int early = -1;
+		static int early = -1, sched = -1;
 		if (early < 0) {
+			sched = (int)lv_bootarg("lv_metal_sched", 1);
 			early = (int)lv_bootarg("lv_metal_early", 1);
 		}
-		if (early != 0 && _drawables.count != 0 && whole && surfaceBuffers == nil && staged.count == 0 && g->submit != NULL &&
-		    lv_late == 0) {
+		const BOOL alone = whole && surfaceBuffers == nil && staged.count == 0 && g->submit != NULL && lv_late == 0;
+		if (early != 0 && _drawables.count != 0 && alone) {
 			g->submit(_fence);
 			[self lv_show];
 			[_drawables removeAllObjects];
 			[_when removeAllObjects];
+		}
+		/*
+		 * The scheduled handlers too, as Metal does it: programs show a drawable in one, or give free there what later work writes
+		 * again (the GPU does all work in the order of the commits). lv_metal_sched=0: after the GPU.
+		 */
+		if (sched != 0 && _scheduled.count != 0 && alone) {
+			g->submit(_fence);
+			NSArray *const list = _scheduled;
+			_scheduled = nil;
+			_status = MTLCommandBufferStatusScheduled;
+			dispatch_group_t running = _told = dispatch_group_create();
+			dispatch_group_enter(running);
+			dispatch_async(lv_sent_queue(), ^{
+				lv_call_handlers(list, self);
+				dispatch_group_leave(running);
+			});
 		}
 		lv_surface_written = NO;
 		_staged = staged;
@@ -4803,7 +5142,9 @@ again:
 		lv_staged_written = NULL;
 		extern volatile unsigned lv_commits;
 		lv_commits++;
-		_status = MTLCommandBufferStatusCommitted;
+		if (_told == nil) {
+			_status = MTLCommandBufferStatusCommitted;
+		}
 		dispatch_queue_t q = lv_done_queue();
 		if (_done == nil) {
 			_done = dispatch_group_create();
@@ -4819,7 +5160,7 @@ again:
 		}
 		[lv_pending addObject:self];
 		_pending = YES;
-		_behind = _drawables.count != 0 || _staged.count != 0 || _surfaceBuffers != nil;
+		_behind = _drawables.count != 0 || _staged.count != 0 || _surfaceBuffers != nil || _scheduled.count != 0;
 		lv_late += _behind;
 		os_unfair_lock_unlock(&lv_pend_lock);
 		dispatch_async(q, ^{
@@ -4829,6 +5170,7 @@ again:
 	}
 	if (g != NULL) {
 		g->flush(1);
+		[self lv_isWithGPU:shown owes:owes];
 		const CFAbsoluteTime t2 = CFAbsoluteTimeGetCurrent();
 		[LVTexture lv_stagedBack:staged];
 		for (LVBuffer *b in surfaceBuffers) {
@@ -4951,6 +5293,7 @@ lv_heaplog(void)
 /* those at the front that are committed and need not wait go to the GPU, one after the other, by one thread */
 - (void)lv_go
 {
+	const bool piped = lv_piped();
 	for (;;) {
 		LVCommandBuffer *first = nil;
 		__attribute__((objc_precise_lifetime)) LVCommandBuffer *there = nil;       /* (not let go under the lock: see its dealloc) */
@@ -4965,7 +5308,11 @@ lv_heaplog(void)
 				p->_ready = nil;
 				first->_place = nil;
 				[_order removeObjectAtIndex:0];
-				_going = YES;
+				if (piped) {
+					[lv_pipe addObject:first];
+				} else {
+					_going = YES;
+				}
 			}
 			if (_order.count != 0) {
 				lv_held = lv_held ?: [NSHashTable weakObjectsHashTable];
@@ -4977,6 +5324,10 @@ lv_heaplog(void)
 		os_unfair_lock_unlock(&lv_order_lock);
 		if (first == nil) {
 			return;
+		}
+		if (piped) {
+			dispatch_semaphore_signal(lv_pipe_some);
+			continue;
 		}
 		[first lv_commit];
 		os_unfair_lock_lock(&lv_order_lock);

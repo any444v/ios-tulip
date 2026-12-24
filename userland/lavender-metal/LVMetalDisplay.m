@@ -18,9 +18,11 @@
 #import "LVMetalObjects.h"
 #include <math.h>
 #include <os/lock.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define LV_SCANS 4
 static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
@@ -30,14 +32,22 @@ static lvmtl_res *aside, *aside_srgb;           /* the canvas of a screen on its
 static unsigned aside_turn;                     /* (its textures' rotation) */
 static bool on_aside;                           /* which of the two has the last frame */
 static struct lv_box behind_aside;              /* (while it is that one) where the upright canvas has not got it, upright */
-static struct lv_box drawn;                     /* on the canvas since the last copy out, as it lies on the surface */
-static IOSurfaceRef drawn_for;                  /* the surface CoreAnimation meant (+1) */
+/*
+ * On the canvas since the last copy out, by the command buffer a thread is at. (CoreAnimation draws the pictures of applications
+ * that open and close in a thread of its own, one or two passes a command buffer: with one place for all, each of those had a frame
+ * of the other thread copied out as far as it had come, the whole screen, up to five times a frame.)
+ */
+static struct lv_drawn {
+	IOSurfaceRef surface;                   /* the one CoreAnimation meant (+1); NULL: a free place */
+	pthread_t by;
+	struct lv_box box;                      /* as it lies on the surface */
+} drawns[4];
 static struct {
 	IOSurfaceRef surface;
 	lvmtl_res *res;
 	struct lv_box behind;
 } scans[LV_SCANS];
-static int scan_last = -1;
+static int scan_last = -1, scan_before = -1;     /* the two shown last */
 
 static void
 lv_box_add(struct lv_box *a, struct lv_box b)
@@ -109,6 +119,25 @@ lv_canvas_for(const struct lvmtl_api *g, IOSurfaceRef s, MTLPixelFormat format, 
 	return r;
 }
 
+/* what a thread's command buffer has drawn there; NULL: nothing (make: a new place) */
+static struct lv_drawn *
+lv_drawn_by(pthread_t me, bool make)
+{
+	struct lv_drawn *room = &drawns[0];
+	for (unsigned i = 0; i < sizeof(drawns) / sizeof(drawns[0]); i++) {
+		if (drawns[i].surface == NULL) {
+			room = &drawns[i];
+		} else if (pthread_equal(drawns[i].by, me)) {
+			return &drawns[i];
+		}
+	}
+	if (!make) {
+		return NULL;
+	}
+	room->by = me;                          /* (more than four at once: the first one's goes with this one's) */
+	return room;
+}
+
 /* a pass drew on the canvas in place of surface s, inside this rectangle (no width: all of it) of the texture */
 void
 lv_canvas_drawn(IOSurfaceRef s, unsigned turn, int x, int y, int w, int h)
@@ -127,15 +156,16 @@ lv_canvas_drawn(IOSurfaceRef s, unsigned turn, int x, int y, int w, int h)
 	b.x1 = MIN(b.x1, all.x1);
 	b.y1 = MIN(b.y1, all.y1);
 	os_unfair_lock_lock(&lock);
-	lv_box_add(&drawn, b);
 	if (turn != 0) {
 		lv_box_add(&behind_aside, b);
 	}
-	if (drawn_for != s) {
-		if (drawn_for != NULL) {
-			CFRelease(drawn_for);
+	struct lv_drawn *const mine = lv_drawn_by(pthread_self(), true);
+	lv_box_add(&mine->box, b);
+	if (mine->surface != s) {
+		if (mine->surface != NULL) {
+			CFRelease(mine->surface);
 		}
-		drawn_for = (IOSurfaceRef)CFRetain(s);
+		mine->surface = (IOSurfaceRef)CFRetain(s);
 	}
 	os_unfair_lock_unlock(&lock);
 }
@@ -239,19 +269,27 @@ lv_scan_make(const struct lvmtl_api *g, unsigned i, IOSurfaceRef like)
 	return true;
 }
 
-/* before the submission of a command buffer: what it drew on the canvas goes to the surface to be shown */
-void
-lv_canvas_show(const struct lvmtl_api *g)
+/*
+ * Before the submission of a command buffer: what it drew on the canvas goes to the surface to be shown; its number is returned (0:
+ * none). promised (or NULL): the surface of CoreAnimation's that the kernel has been given already, and waits to be told of that.
+ */
+uint32_t
+lv_canvas_show(const struct lvmtl_api *g, IOSurfaceRef promised)
 {
 	os_unfair_lock_lock(&lock);
-	IOSurfaceRef s = drawn_for;
-	const struct lv_box d = drawn;
-	drawn_for = NULL;
-	drawn = (struct lv_box){ 0 };
-	if (s == NULL) {
+	struct lv_drawn *const mine = lv_drawn_by(pthread_self(), false);
+	if (mine == NULL) {
+		/* (nothing new: the canvas is as it was shown last) */
+		const uint32_t same = promised != NULL && scan_last >= 0 ? IOSurfaceGetID(scans[scan_last].surface) : 0;
+		if (same != 0) {
+			IOSurfaceSetValue(promised, CFSTR("lv-show"), (__bridge CFTypeRef)@((int)same));
+		}
 		os_unfair_lock_unlock(&lock);
-		return;
+		return same;
 	}
+	IOSurfaceRef s = mine->surface;
+	const struct lv_box d = mine->box;
+	*mine = (struct lv_drawn){ 0 };
 	int pick = -1;
 	for (unsigned i = 0; i < LV_SCANS; i++) {
 		if (scans[i].surface == NULL && !lv_scan_make(g, i, s)) {
@@ -263,15 +301,28 @@ lv_canvas_show(const struct lvmtl_api *g)
 		}
 		lv_box_add(&scans[i].behind, d);
 	}
-	for (int n = 1; n <= LV_SCANS && pick < 0; n++) {
-		const int i = (scan_last + n) % LV_SCANS;
-		if (scans[i].surface != NULL && !IOSurfaceIsInUse(scans[i].surface)) {
-			pick = i;
+	/*
+	 * (A frame that was only promised when it was given to the display is held once the kernel comes to it: the last two are left
+	 * alone whatever they say. The two others are the one on the panel and the one before, which is free as soon as that is.)
+	 */
+	for (int tries = 0; pick < 0 && tries < (promised != NULL ? 40 : 1); tries++) {
+		if (tries != 0) {
+			os_unfair_lock_unlock(&lock);
+			usleep(500);
+			os_unfair_lock_lock(&lock);
+		}
+		for (int n = 1; n <= LV_SCANS && pick < 0; n++) {
+			const int i = (scan_last + n) % LV_SCANS;
+			if (scans[i].surface != NULL && !IOSurfaceIsInUse(scans[i].surface) && (promised == NULL || (i != scan_last && i != scan_before))) {
+				pick = i;
+			}
 		}
 	}
 	if (pick < 0) {                         /* (all held: the one shown longest ago) */
 		pick = (scan_last + 1) % LV_SCANS;
+		pick = pick == scan_before ? (pick + 1) % LV_SCANS : pick;
 	}
+	uint32_t shown = 0;
 	if (scans[pick].surface != NULL) {
 		const struct lv_box b = scans[pick].behind;
 		if (b.x1 > b.x0 && b.y1 > b.y0) {
@@ -284,11 +335,14 @@ lv_canvas_show(const struct lvmtl_api *g)
 			}
 		}
 		scans[pick].behind = (struct lv_box){ 0 };
+		scan_before = scan_last;
 		scan_last = pick;
-		IOSurfaceSetValue(s, CFSTR("lv-show"), (__bridge CFTypeRef)@((int)IOSurfaceGetID(scans[pick].surface)));
+		shown = IOSurfaceGetID(scans[pick].surface);
+		IOSurfaceSetValue(s, CFSTR("lv-show"), (__bridge CFTypeRef)@((int)shown));
 	}
 	os_unfair_lock_unlock(&lock);
 	CFRelease(s);
+	return shown;
 }
 
 /*

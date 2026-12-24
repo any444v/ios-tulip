@@ -16,6 +16,8 @@ NSUInteger lv_bpp(MTLPixelFormat f);
 /* the layout of a texture's storage (MTLTextureLayout, Metal SPI; ImageIO's ASTC "twiddler") */
 @interface LVTextureLayout : NSObject
 - (instancetype)initWithDescriptor:(MTLTextureDescriptor *)d;
+- (NSUInteger)size;
+- (void)lv_fill:(id<MTLTexture>)t from:(const void *)memory;
 @end
 
 @interface LVBuffer : LVObject <MTLBuffer, LVGPUResource> {
@@ -342,18 +344,25 @@ id lv_arg_object(const struct lvmtl_air_info *in, unsigned n, id const __strong 
 	NSMutableArray *_staged, *_surfaceBuffers;
 	BOOL _pending;
 	dispatch_group_t _done;
+	dispatch_group_t _told;                  /* the scheduled handlers were given to their queue at the commit: until they have run */
 @public
 	NSMutableArray *_when;                   /* of each drawable: 0 as soon as it is done, > 0 at that time, < 0 so long after the last */
 	BOOL _behind;                           /* (lv_late) counted */
 	LVPlace *_place;
 	dispatch_group_t _sent;                  /* a commit that was held back: until its work is with the GPU */
 	NSMutableArray *_waits, *_signals;       /* @[ event, value ] */
+	IOSurfaceRef _shownOn;                   /* (+1) the display's surface this draws on, given to the display before it is with the GPU: */
+	uint32_t _promise;                       /* the number of that promise to the kernel; 0: none */
+	BOOL _asked;                             /* whether it can be promised */
+	NSMutableArray<LVTexture *> *_reads;     /* textures on other programs' surfaces, not to be drawn on before it is */
 	BOOL _late;                              /* waited long enough for its events */
 	CFTimeInterval _begun, _gone, _ended;    /* the commit, its end, the GPU's end (seconds of mach_absolute_time) */
 }
 @property (nonatomic, readonly, strong) id<MTLCommandQueue> commandQueue;
 @property (nonatomic, readonly) MTLCommandBufferStatus status;
 - (instancetype)initWithQueue:(LVCommandQueue *)queue;
+- (void)lv_commit;
+- (void)lv_keepPromise:(uint32_t)shown;
 @end
 
 /* one pass to a file (LVMetalCapture.m); lv_capture_on: from how many draws on, 0: this process has none to write */
@@ -361,7 +370,7 @@ id lv_arg_object(const struct lvmtl_air_info *in, unsigned n, id const __strong 
 lvmtl_res *lv_canvas_for(const struct lvmtl_api *g, IOSurfaceRef s, MTLPixelFormat format, NSUInteger w, NSUInteger h, unsigned turn,
     bool target);
 void lv_canvas_drawn(IOSurfaceRef s, unsigned turn, int x, int y, int w, int h);
-void lv_canvas_show(const struct lvmtl_api *g);
+uint32_t lv_canvas_show(const struct lvmtl_api *g, IOSurfaceRef promised);
 void lv_canvas_upright(const struct lvmtl_api *g, LVRenderEncoder *e);
 /* what of the passes need not be drawn: a beginning as in the last frames (the wallpaper) is copied, and what later draws hide
  * is left out; true: lv_memo_end is to be called when they have run */

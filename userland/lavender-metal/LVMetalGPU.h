@@ -30,6 +30,7 @@ struct lvmtl_api {
 	void (*flush)(int);
 	void *(*flush_fence)(void);
 	void (*submit)(void *);
+	uint32_t (*surface_promise)(uint32_t, uint32_t, uint32_t);
 	void (*wait)(void *);
 	void (*dispatch)(const struct lvmtl_dispatch *);
 	lvmtl_res *(*texture_view)(lvmtl_res *, unsigned, unsigned, unsigned, unsigned, unsigned);

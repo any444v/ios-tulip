@@ -3,7 +3,7 @@ lavender: fd_lv_zero, a new texture's memory cleared by the processor as it lies
 diff --color -ruN mu.orig/src/gallium/drivers/freedreno/freedreno_resource.c mu/src/gallium/drivers/freedreno/freedreno_resource.c
 --- mu.orig/src/gallium/drivers/freedreno/freedreno_resource.c	2026-12-22 17:18:31.048275099 +0500
 +++ mu/src/gallium/drivers/freedreno/freedreno_resource.c	2026-12-22 17:18:31.067308703 +0500
-@@ -1098,6 +1098,27 @@
+@@ -1098,6 +1098,35 @@
     return ret;
  }
  
@@ -28,17 +28,26 @@ diff --color -ruN mu.orig/src/gallium/drivers/freedreno/freedreno_resource.c mu/
 +   return true;
 +}
 +
++/* a new buffer's memory mapped, before anybody takes a lock for it (LVMetal: lvmtl_buffer_create) */
++void
++fd_lv_map(struct pipe_resource *prsc)
++{
++   if (fd_resource(prsc)->bo)
++      fd_bo_map(fd_resource(prsc)->bo);
++}
++
  static void
  fd_resource_destroy(struct pipe_screen *pscreen, struct pipe_resource *prsc)
  {
 diff --color -ruN mu.orig/src/gallium/drivers/freedreno/freedreno_resource.h mu/src/gallium/drivers/freedreno/freedreno_resource.h
 --- mu.orig/src/gallium/drivers/freedreno/freedreno_resource.h	2026-12-22 17:18:31.048559937 +0500
 +++ mu/src/gallium/drivers/freedreno/freedreno_resource.h	2026-12-22 17:18:31.064186985 +0500
-@@ -330,6 +330,7 @@
+@@ -330,6 +330,8 @@
  
  uint32_t fd_setup_slices(struct fd_resource *rsc);
  void fd_resource_resize(struct pipe_resource *prsc, uint32_t sz);
 +bool fd_lv_zero(struct pipe_resource *prsc);
++void fd_lv_map(struct pipe_resource *prsc);
  void fd_replace_buffer_storage(struct pipe_context *ctx,
                                 struct pipe_resource *dst,
                                 struct pipe_resource *src,

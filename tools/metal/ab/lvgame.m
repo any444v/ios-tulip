@@ -305,6 +305,105 @@ parts(const char *name, unsigned n)
 	result(name, wrong, 64, first);
 }
 
+/* CoreAnimation's way for a compressed picture (an app's launch image): the memory is filled as the device's layout says */
+@protocol LVLayouts
+- (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)d isHeapOrBufferBacked:(BOOL)backed;
+- (id<MTLTexture>)newTextureWithBytesNoCopy:(void *)bytes length:(NSUInteger)length descriptor:(MTLTextureDescriptor *)d
+                                deallocator:(void (^)(void *pointer, NSUInteger length))deallocator;
+- (NSUInteger)size;
+- (void)initializeTextureMemory:(void *)memory;
+- (void)finalizeTextureMemory:(void *)memory;
+- (void)copyFromLinearBytes:(const void *)linear linearOffset:(NSUInteger)offset linearBytesPerRow:(NSUInteger)bpr
+        linearBytesPerImage:(NSUInteger)bpi toTextureMemory:(void *)memory textureSlice:(NSUInteger)slice
+               textureLevel:(NSUInteger)level textureRegion:(MTLRegion)region;
+@end
+
+/* a texture made on memory with `d`: blocks of 16 bytes 4x4 or so (one level, one slice), or RGBA8 for all levels and slices */
+static id<MTLTexture>
+inmemory(MTLPixelFormat f, MTLTextureType type, unsigned w, unsigned h, unsigned levels, unsigned slices, NSData *d)
+{
+	MTLTextureDescriptor *td = [MTLTextureDescriptor new];
+	td.pixelFormat = f;
+	td.textureType = type;
+	td.width = w;
+	td.height = h;
+	td.mipmapLevelCount = levels;
+	td.arrayLength = slices;
+	td.usage = MTLTextureUsageShaderRead;
+	id<LVLayouts> how = (id)dev, layout = [how newTextureLayoutWithDescriptor:td isHeapOrBufferBacked:NO];
+	const size_t page = 16384, n = ([layout size] + page - 1) / page * page;
+	void *m = NULL;
+	if (layout == nil || posix_memalign(&m, page, n) != 0) {
+		return nil;
+	}
+	[layout initializeTextureMemory:m];
+	size_t at = 0;
+	for (unsigned l = 0; l < levels; l++) {
+		const unsigned lw = MAX(w >> l, 1u), lh = MAX(h >> l, 1u);
+		for (unsigned s = 0; s < slices; s++) {
+			const size_t all = levels * slices == 1 ? d.length : lw * lh * 4;
+			const size_t row = f == MTLPixelFormatRGBA8Unorm ? lw * 4 : 0;
+			[layout copyFromLinearBytes:d.bytes linearOffset:at linearBytesPerRow:row linearBytesPerImage:0 toTextureMemory:m
+			    textureSlice:s textureLevel:l textureRegion:MTLRegionMake2D(0, 0, lw, lh)];
+			at += all;
+		}
+	}
+	[layout finalizeTextureMemory:m];
+	__block unsigned freed = 0;
+	id<MTLTexture> t = [how newTextureWithBytesNoCopy:m length:n descriptor:td deallocator:^(void *p, NSUInteger length) {
+		freed += p == m && length == n;
+		memset(p, 0x55, length);
+		free(p);
+	}];
+	if (t == nil) {
+		return nil;
+	}
+	/* (the deallocator is called once, at the latest when the texture is gone: ours copies, and is done at once) */
+	return freed <= 1 ? t : nil;
+}
+
+/* ... with levels and slices: every one read back */
+static void
+onmemory(const char *name, unsigned w, unsigned h, unsigned levels, unsigned slices)
+{
+	if (!wanted(name)) {
+		return;
+	}
+	NSMutableData *d = [NSMutableData data];
+	for (unsigned l = 0; l < levels; l++) {
+		for (unsigned i = 0; i < MAX(w >> l, 1u) * MAX(h >> l, 1u) * slices; i++) {
+			const uint32_t v = (uint32_t)(d.length / 4) * 2654435761u;
+			[d appendBytes:&v length:4];
+		}
+	}
+	id<MTLTexture> t = inmemory(MTLPixelFormatRGBA8Unorm, slices > 1 ? MTLTextureType2DArray : MTLTextureType2D, w, h, levels, slices, d);
+	id<MTLBuffer> b = [dev newBufferWithLength:d.length options:MTLResourceStorageModeShared];
+	memset(b.contents, 0, d.length);
+	id<MTLCommandBuffer> cb = [q commandBuffer];
+	id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+	size_t at = 0;
+	for (unsigned l = 0; t != nil && l < levels; l++) {
+		const unsigned lw = MAX(w >> l, 1u), lh = MAX(h >> l, 1u);
+		for (unsigned s = 0; s < slices; s++) {
+			[e copyFromTexture:t sourceSlice:s sourceLevel:l sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(lw, lh, 1)
+			    toBuffer:b destinationOffset:at destinationBytesPerRow:lw * 4 destinationBytesPerImage:lw * lh * 4];
+			at += lw * lh * 4;
+		}
+	}
+	[e endEncoding];
+	[cb commit];
+	[cb waitUntilCompleted];
+	unsigned wrong = 0;
+	NSString *first = nil;
+	const uint32_t *is = b.contents, *want = d.bytes;
+	for (unsigned i = 0; i < d.length / 4; i++) {
+		if (is[i] != want[i] && wrong++ == 0) {
+			first = [NSString stringWithFormat:@"pixel %u: %08x, not %08x%s", i, is[i], want[i], t == nil ? " (no texture)" : ""];
+		}
+	}
+	result(name, wrong, (unsigned)d.length / 4, first);
+}
+
 /* blocks of one colour (red 1, blue 1/2) in a compressed format, w x h */
 static void
 packed(const char *name, MTLPixelFormat f, unsigned bw, unsigned bh, unsigned w, unsigned h, bool pvr)
@@ -321,11 +420,11 @@ packed(const char *name, MTLPixelFormat f, unsigned bw, unsigned bh, unsigned w,
 	}
 	unsigned wrong = 0;
 	NSString *first = nil;
-	for (int how = 0; how < 2; how++) {
-		id<MTLTexture> t = tex(f, w, h, 1);
+	for (int how = 0; how < (pvr ? 2 : 3); how++) {
+		id<MTLTexture> t = how < 2 ? tex(f, w, h, 1) : inmemory(f, MTLTextureType2D, w, h, 1, 1, d);
 		if (how == 0) {
 			[t replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:d.bytes bytesPerRow:pvr ? 0 : nx * size];
-		} else {
+		} else if (how == 1) {
 			id<MTLBuffer> b = [dev newBufferWithBytes:d.bytes length:d.length options:MTLResourceStorageModeShared];
 			id<MTLCommandBuffer> cb = [q commandBuffer];
 			id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
@@ -336,10 +435,10 @@ packed(const char *name, MTLPixelFormat f, unsigned bw, unsigned bh, unsigned w,
 		}
 		const uint32_t s = drawn(@"pick", NULL, 0, @[ t ], [dev newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]]);
 		if (((s & 0xff00ffff) != 0xff0000ff || abs((int)(s >> 16 & 255) - 128) > 13) && wrong++ == 0) {
-			first = [NSString stringWithFormat:@"%s: %08x, not ff8000ff", how ? "from a buffer" : "from memory", s];
+			first = [NSString stringWithFormat:@"%s: %08x, not ff8000ff", how == 2 ? "made on memory" : how ? "from a buffer" : "from memory", s];
 		}
 	}
-	result(name, wrong, 2, first);
+	result(name, wrong, pvr ? 2 : 3, first);
 }
 
 /* a depth texture of 2x2, cleared to 0.2, read with both filters */
@@ -1062,6 +1161,90 @@ drawables(void)
 		result([NSString stringWithFormat:@"drawables: %s (%u of %u in the display's memory)", named == 0 ? "without a name" : named == 1 ?
 		    "with the name from the start" : "named a moment later", pool, all].UTF8String, wrong, all, say);
 	}
+}
+
+static NSString *const slowly = @"#include <metal_stdlib>\nusing namespace metal;\n"
+"vertex float4 full(uint i [[vertex_id]]) { return float4(float2(i & 1, i >> 1) * 4 - 1, 0, 1); }\n"
+"fragment float4 slow(float4 p [[position]], constant uint &n [[buffer(0)]]) {\n"
+"  float2 a = p.xy / 512; for (uint i = 0; i < n; i++) a = fract(a * a + a.yx * 1.7 + 0.3); return float4(a, 0, 1); }\n";
+
+@protocol LVSubmits
+- (BOOL)commitAndWaitUntilSubmitted;
+@end
+
+/* the handlers of a command buffer: scheduled ones when the work is with the GPU, not when it is done, each once and in order;
+ * -commitAndWaitUntilSubmitted (CoreAnimation's commit) tells that it is, else CoreAnimation takes its pictures for still in use */
+static void
+handlers(void)
+{
+	if (only != NULL && strncmp(only, "handlers", 8) != 0) {
+		return;
+	}
+	NSError *err = nil;
+	id<MTLLibrary> l = [(id)dev newLibraryWithSource:slowly options:nil error:&err];
+	MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+	pd.vertexFunction = [l newFunctionWithName:@"full"];
+	pd.fragmentFunction = [l newFunctionWithName:@"slow"];
+	pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+	id<MTLRenderPipelineState> way = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+	MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:512 height:512 mipmapped:NO];
+	d.usage = MTLTextureUsageRenderTarget;
+	id<MTLTexture> to = [dev newTextureWithDescriptor:d];
+	enum { N = 8 };
+	static _Atomic unsigned turn, ran[3][N], when[3][N];    /* scheduled, added after the commit, completed */
+	static double at[3][N];
+	unsigned wrong = way == nil, all = 0;
+	NSString *say = way == nil ? [NSString stringWithFormat:@"no pipeline: %@", err] : @"";
+	double early = 0, whole = 0;
+	id<MTLCommandBuffer> last = nil;
+	for (unsigned k = 0; k < N && way != nil; k++) {
+		id<MTLCommandBuffer> cb = last = [q commandBuffer];
+		id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(to, (MTLClearColor){ 0, 0, 0, 0 })];
+		const uint32_t n = 400;
+		[e setRenderPipelineState:way];
+		[e setFragmentBytes:&n length:4 atIndex:0];
+		[e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+		[e endEncoding];
+		void (^note)(unsigned) = ^(unsigned what) {
+			at[what][k] = CFAbsoluteTimeGetCurrent();
+			when[what][k] = ++turn;
+			ran[what][k]++;
+		};
+		[cb addScheduledHandler:^(id<MTLCommandBuffer> c) { note(0); }];
+		[cb addCompletedHandler:^(id<MTLCommandBuffer> c) { note(2); }];
+		if (k & 1) {
+			if (![(id<LVSubmits>)cb commitAndWaitUntilSubmitted]) {
+				wrong++;
+				say = @"commitAndWaitUntilSubmitted: NO";
+			}
+			[cb addScheduledHandler:^(id<MTLCommandBuffer> c) { note(1); }];
+		} else {
+			[cb commit];
+		}
+	}
+	[last waitUntilCompleted];
+	for (unsigned i = 0; i < 100 && ran[1][N - 1] == 0; i++) {
+		usleep(1000);
+	}
+	for (unsigned k = 0; k < N && way != nil; k++) {
+		all++;
+		early += at[2][k] - at[0][k];
+		whole = at[2][k] - at[0][0];
+		const bool ok = ran[0][k] == 1 && ran[1][k] == (k & 1) && ran[2][k] == 1 && when[0][k] < when[2][k] &&
+		    (k == 0 || (when[0][k - 1] < when[0][k] && when[2][k - 1] < when[2][k]));
+		if (!ok) {
+			wrong++;
+			say = [NSString stringWithFormat:@"buffer %u: ran %u %u %u, turns %u %u %u", k, ran[0][k], ran[1][k], ran[2][k], when[0][k],
+			    when[1][k], when[2][k]];
+		}
+	}
+	/* (all eight are given over long before the last one is done) */
+	if (way != nil && (whole < 0.02 || at[0][N - 1] - at[0][0] > whole / 2)) {
+		wrong++;
+		say = [NSString stringWithFormat:@"the last scheduled handler ran %.1f ms after the first, all the work took %.1f ms",
+		    (at[0][N - 1] - at[0][0]) * 1e3, whole * 1e3];
+	}
+	result([NSString stringWithFormat:@"handlers: scheduled %.1f ms before completed on average", early / N * 1e3].UTF8String, wrong, all, say);
 }
 
 static NSString *const numbered = @"#include <metal_stdlib>\nusing namespace metal;\n"
@@ -2259,6 +2442,9 @@ main(int argc, char **argv)
 		copies("copies, R8", 10, 10, 1, 1, 1, 64, 64);
 		copies("copies, RG8", 30, 30, 1, 1, 2, 64, 64);
 		copies("copies, R32F", 55, 55, 1, 1, 4, 64, 64);
+		onmemory("made on memory, one level", 64, 32, 1, 1);
+		onmemory("made on memory, levels", 100, 52, 5, 1);
+		onmemory("made on memory, levels and slices", 64, 64, 4, 3);
 		packed("ASTC 4x4, 4x4", 204, 4, 4, 4, 4, false);
 		packed("ASTC 4x4, 64x64", 204, 4, 4, 64, 64, false);
 		packed("ASTC 4x4, 256x256", 204, 4, 4, 256, 256, false);
@@ -2290,6 +2476,7 @@ main(int argc, char **argv)
 		locks();
 		neighbours();
 		drawables();
+		handlers();
 		borrowed();
 		stencil_out();
 		printf("%d bad\n", bad);

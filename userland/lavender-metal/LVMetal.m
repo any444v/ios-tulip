@@ -1176,6 +1176,29 @@ lv_say_to_file(void)
 	return [[LVTextureLayout alloc] initWithDescriptor:d];
 }
 
+/*
+ * Metal SPI, asked by CoreAnimation for every compressed picture (an app's launch image is one, ASTC 4x4): a texture on
+ * memory the caller has filled in the order of LVTextureLayout. Ours is a copy, so the memory is given back at once.
+ * (Without it the picture was not drawn: an app started cold opened as an empty card.)
+ */
+- (id<MTLTexture>)newTextureWithBytesNoCopy:(void *)bytes length:(NSUInteger)length descriptor:(MTLTextureDescriptor *)d
+                                deallocator:(void (^)(void *pointer, NSUInteger length))deallocator
+{
+	LVTextureLayout *const layout = [[LVTextureLayout alloc] initWithDescriptor:d];
+	id<MTLTexture> t = nil;
+	if (bytes != NULL && length >= [layout size]) {
+		t = [self newTextureWithDescriptor:d];
+		[layout lv_fill:t from:bytes];
+	} else {
+		fprintf(stderr, "LVMetal: %lu bytes are not enough for a texture of %lux%lu fmt %lu (%lu)\n", (unsigned long)length,
+		    (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.pixelFormat, (unsigned long)[layout size]);
+	}
+	if (deallocator != nil) {
+		deallocator(bytes, length);
+	}
+	return t;
+}
+
 - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)d
 {
 	return [[LVSampler alloc] initWithDevice:(id<MTLDevice>)self descriptor:d];

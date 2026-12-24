@@ -1431,6 +1431,8 @@ lvmtl_state_destroy(void *state, int kind)
    UNLOCK;
 }
 
+extern void fd_lv_map(struct pipe_resource *prsc);    /* (userland/mesa/freedreno-lvzero.patch) */
+
 LVMTL_EXPORT lvmtl_res *
 lvmtl_buffer_create(size_t size, void **map)
 {
@@ -1443,8 +1445,11 @@ lvmtl_buffer_create(size_t size, void **map)
    t.usage = PIPE_USAGE_DEFAULT;
    t.flags = PIPE_RESOURCE_FLAG_MAP_PERSISTENT | PIPE_RESOURCE_FLAG_MAP_COHERENT;
    lvmtl_res *r = calloc(1, sizeof(*r));
-   LOCK;
+   /* (what the kernel takes its time for, before the lock: CoreAnimation draws a frame and the cards of apps on two threads) */
    r->pr = screen->resource_create(screen, &t);
+   if (r->pr)
+      fd_lv_map(r->pr);
+   LOCK;
    if (r->pr)
       *map = pipe_buffer_map(pctx, r->pr, PIPE_MAP_READ | PIPE_MAP_WRITE | PIPE_MAP_PERSISTENT | PIPE_MAP_COHERENT |
                                        PIPE_MAP_UNSYNCHRONIZED, &r->xfer);
@@ -1486,8 +1491,8 @@ lvmtl_texture_create(unsigned format, unsigned type, unsigned w, unsigned h, uns
       t.bind |= PIPE_BIND_RENDER_TARGET;
    t.usage = PIPE_USAGE_DEFAULT;
    lvmtl_res *r = calloc(1, sizeof(*r));
-   LOCK;
-   /* (what a format cannot be is left out: ANGLE asks for ASTC textures as targets, too) */
+   /* (without the lock: a screen's functions may be called from any thread, and new memory takes milliseconds)
+    * What a format cannot be is left out: ANGLE asks for ASTC textures as targets, too. */
    if (!screen->is_format_supported(screen, t.format, t.target, 0, 0, t.bind))
       t.bind &= ~(PIPE_BIND_RENDER_TARGET | PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SHADER_IMAGE);
    const bool ok = screen->is_format_supported(screen, t.format, t.target, 0, 0, t.bind);
@@ -1495,7 +1500,6 @@ lvmtl_texture_create(unsigned format, unsigned type, unsigned w, unsigned h, uns
       t.bind |= PIPE_BIND_CONST_BW;
    if (ok)
       r->pr = screen->resource_create(screen, &t);
-   UNLOCK;
    if (!r->pr) {
       free(r);
       return NULL;
@@ -1790,6 +1794,17 @@ lvmtl_texture_iosurface_plane(uint32_t surface_id, unsigned format, unsigned w, 
       return NULL;
    }
    return r;
+}
+
+LVMTL_EXPORT uint32_t
+lvmtl_surface_promise(uint32_t surface, uint32_t number, uint32_t shown)
+{
+   struct {
+      uint32_t surface, number, shown, pad;
+   } r = { surface, number, shown, 0 };         /* (the kernel's struct redwood_promise, its call 0x7d) */
+   if (query_fd < 0 || drmCommandWriteRead(query_fd, 0x7d - DRM_COMMAND_BASE, &r, sizeof(r)) != 0)
+      return 0;
+   return surface ? r.number : 1;
 }
 
 LVMTL_EXPORT lvmtl_res *

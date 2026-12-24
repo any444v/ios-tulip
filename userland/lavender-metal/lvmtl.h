@@ -291,6 +291,12 @@ void lvmtl_texture_from_buffer(lvmtl_res *tex, unsigned level, unsigned slice, u
 /* a fragment shader that writes nothing: pipelines without a fragment function (depth only: shadows) */
 void *lvmtl_shader_empty_fs(void);
 lvmtl_res *lvmtl_texture_iosurface(uint32_t surface_id, unsigned format, unsigned w, unsigned h);
+/*
+ * The kernel shows an IOSurface that is given to the display before its picture is with the GPU, when that was promised (xnu patch
+ * 2046). number 0: a promise, returns its number (0: no); else that one is kept now, the picture being on the surface `shown`.
+ * surface 0: whether the kernel knows this.
+ */
+uint32_t lvmtl_surface_promise(uint32_t surface, uint32_t number, uint32_t shown);
 /* one plane of a two-plane 4:2:0 surface (R8 luma, RG8 chroma) in place; NULL: copy it instead */
 lvmtl_res *lvmtl_texture_buffer(lvmtl_res *buf, unsigned format, unsigned w, unsigned h, size_t offset, size_t row_bytes);
 lvmtl_res *lvmtl_texture_iosurface_plane(uint32_t surface_id, unsigned format, unsigned w, unsigned h, uint32_t offset,
