@@ -1,0 +1,194 @@
+tulip 2044: a GPU buffer's pages changed, cleaned and mapped many at a time
+
+A screen-sized texture took 7 ms to make, in the thread that draws the frame, so an app's opening began with a gap. Every 4 KB was looked up in
+the memory descriptor by itself and written into the GPU's page tables with two barriers of its own (an IOSurface, which needs only this: 2.5 ms);
+every 16 KB page got its own TLB shootdown for write-combining and was cleaned out of the cache a second time. Now: runs of memory that lie
+together are mapped at once and a table's entries cleaned together, pmap's batch call changes the attributes, and the zeroes are cleaned out once,
+after that.
+
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index 64d34bd..78f4b6a 100644
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -60,8 +60,8 @@ bool topaz_gpu_midmem(void);
+ bool redwood_gpu_parameter(uint32_t which, uint64_t * value);
+ uint64_t redwood_gpu_address(uint64_t size);
+ void redwood_gpu_address_free(uint64_t address, uint64_t size);
+-bool redwood_gpu_map(uint64_t address, uint64_t phys, bool read_only);
+-void redwood_gpu_mapped(void);
++bool redwood_gpu_map(uint64_t address, uint64_t phys, uint64_t size, bool read_only);
++void redwood_gpu_mapped(uint64_t address, uint64_t size);
+ void redwood_gpu_unmap(uint64_t address, uint64_t size);
+ void redwood_gpu_to_memory(void * start, uint64_t size);
+ uint32_t redwood_gpu_submit(const uint64_t * addresses, const uint32_t * words, uint32_t count);
+@@ -335,31 +335,44 @@ extern "C" void redwood_gpu_watchdog(void);
+  * (osfmk/arm/memory_types.h: VM_WIMG_WCOMB 0x6, VM_WIMG_DEFAULT 0x2). Every mapping of a page uses
+  * its attribute; pmap cleans the page out of the cache when it changes.
+  */
+-extern "C" void pmap_set_cache_attributes(ppnum_t pn, unsigned int cacheattr);
++extern "C" bool pmap_batch_set_cache_attributes(upl_page_info_array_t pages, unsigned int count, unsigned int cacheattr);
+ extern "C" unsigned int pmap_cache_attributes(ppnum_t pn);
+ #define LV_WIMG_DEFAULT 0x2
+ #define LV_WIMG_WCOMB   0x6
+ 
++/* tulip (2044): many pages at a time, with one flush of the address translations for all. What is dirty in the cache stays there:
++ * the caller cleans it out after a change to write-combined. */
+ static void
+ lv_pages_wimg(IOMemoryDescriptor * m, uint64_t size, unsigned int wimg)
+ {
+ 	static uint32_t said;
++	upl_page_info_t pages[128];
++	unsigned int n = 0;
+ 
+-	for (uint64_t off = 0; off < size; off += PAGE_SIZE) {
++	for (uint64_t off = 0; off < size;) {
+ 		IOByteCount len = 0;
+ 		addr64_t pa = m->getPhysicalSegment(off, &len, kIOMemoryMapperNone);
++		uint64_t run = (uint64_t) len < PAGE_SIZE ? PAGE_SIZE : (uint64_t) len & ~(uint64_t) PAGE_MASK;
+ 
+-		if (pa == 0) {
+-			continue;
+-		}
+-		unsigned int was = pmap_cache_attributes((ppnum_t) atop_64(pa));
+-		pmap_set_cache_attributes((ppnum_t) atop_64(pa), wimg);
+ 		if (said < 3 && off == 0) {
+ 			said++;
+-			IOLog("RedwoodGPU: buffer pages at %#llx: cache attribute %#x -> %#x (now %#x), %llu KB\n", pa, was, wimg,
+-			    pmap_cache_attributes((ppnum_t) atop_64(pa)), size >> 10);
++			IOLog("RedwoodGPU: buffer pages at %#llx: cache attribute %#x -> %#x, %llu KB\n", pa,
++			    pa != 0 ? pmap_cache_attributes((ppnum_t) atop_64(pa)) : 0, wimg, size >> 10);
++		}
++		for (uint64_t k = 0; k < run && off < size; k += PAGE_SIZE, off += PAGE_SIZE) {
++			if (pa == 0) {
++				continue;
++			}
++			pages[n++].phys_addr = (ppnum_t) atop_64(pa + k);
++			if (n == sizeof(pages) / sizeof(pages[0])) {
++				(void) pmap_batch_set_cache_attributes(pages, n, wimg);
++				n = 0;
++			}
+ 		}
+ 	}
++	if (n != 0) {
++		(void) pmap_batch_set_cache_attributes(pages, n, wimg);
++	}
+ }
+ void
+ redwood_gpu_watchdog(void)
+@@ -886,13 +899,16 @@ RedwoodGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint
+ 		IOLog("RedwoodGPU: no %s left for a buffer of %llu bytes\n", b ? "addresses" : "handles", size);
+ 		return NULL;
+ 	}
+-	for (uint64_t offset = 0; offset < size && mapped && !redwood_gpu_identity(); offset += 4096) {
++	for (uint64_t offset = 0, run; offset < size && mapped && !redwood_gpu_identity(); offset += run) {
+ 		IOByteCount length = 0;
+ 		addr64_t phys = memory->getPhysicalSegment(from + offset, &length, kIOMemoryMapperNone);
+ 
+-		mapped = phys != 0 && redwood_gpu_map(b->address + offset, phys, flags & MSM_BO_GPU_READONLY);
++		/* tulip (2044): as much as lies together in memory */
++		run = (uint64_t) length < 4096 ? 4096 : (uint64_t) length & ~4095ull;
++		run = run < size - offset ? run : size - offset;
++		mapped = phys != 0 && redwood_gpu_map(b->address + offset, phys, run, flags & MSM_BO_GPU_READONLY);
+ 	}
+-	redwood_gpu_mapped();
++	redwood_gpu_mapped(b->address, size);
+ 	if (!mapped) {
+ 		redwood_gpu_unmap(b->address, size);
+ 		redwood_gpu_address_free(b->address, size);
+@@ -1083,10 +1099,11 @@ RedwoodGPUUserClient::gemNew(struct msm_gem_new * request)
+ 		    fBufferBytes >> 20);
+ 		return kIOReturnNoMemory;
+ 	}
+-	redwood_gpu_to_memory(memory->getBytesNoCopy(), size);     /* its zeroes into memory, out of the cache */
+ 	if (!gGPUCached) {
+ 		lv_pages_wimg(memory, size, LV_WIMG_WCOMB);     /* (mk_gpusmmuwc2.py) */
+ 	}
++	/* its zeroes into memory, out of the cache (tulip 2044: after the change, which leaves the cache alone now) */
++	redwood_gpu_to_memory(memory->getBytesNoCopy(), size);
+ 
+ 	IOLockLock(gGPULock);
+ 	b = newBuffer(memory, 0, size, request->flags, &request->handle);
+diff --git a/iokit/Kernel/arm/TopazAdreno.cpp b/iokit/Kernel/arm/TopazAdreno.cpp
+index 18edccc..3db1cb5 100644
+--- a/iokit/Kernel/arm/TopazAdreno.cpp
++++ b/iokit/Kernel/arm/TopazAdreno.cpp
+@@ -44,8 +44,8 @@ bool redwood_gpu_ready(void);
+ bool redwood_gpu_parameter(uint32_t which, uint64_t *value);
+ uint64_t redwood_gpu_address(uint64_t size);
+ void redwood_gpu_address_free(uint64_t address, uint64_t size);
+-bool redwood_gpu_map(uint64_t address, uint64_t phys, bool read_only);
+-void redwood_gpu_mapped(void);
++bool redwood_gpu_map(uint64_t address, uint64_t phys, uint64_t size, bool read_only);
++void redwood_gpu_mapped(uint64_t address, uint64_t size);
+ void redwood_gpu_unmap(uint64_t address, uint64_t size);
+ void redwood_gpu_to_memory(void *start, uint64_t size);
+ uint32_t redwood_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
+@@ -1361,20 +1361,50 @@ redwood_gpu_parameter(uint32_t which, uint64_t *value)
+ }
+ 
+ bool
+-redwood_gpu_map(uint64_t address, uint64_t phys, bool read_only)
++redwood_gpu_map(uint64_t address, uint64_t phys, uint64_t size, bool read_only)
+ {
+ 	if (gpu_identity) {
+ 		return true;
+ 	}
+-	return mmu_map(address, phys, read_only);
++	/* tulip (2044): a run of memory at once; the entries reach the memory in redwood_gpu_mapped(). (Each 4 KB had its own
++	 * barriers, and was looked up by itself: 2.5 ms for a screen.) */
++	if (((phys + size) >> 36) != 0) {
++		return false;
++	}
++	for (uint64_t off = 0; off < size;) {
++		uint64_t *const t = l3_for(address + off, true);
++		if (t == NULL) {
++			return false;
++		}
++		for (uint32_t i = (uint32_t)((address + off) >> 12) & 511; i < 512 && off < size; i++, off += 4096) {
++			t[i] = (phys + off) | PTE_PAGE | (read_only ? PTE_AP_RO : 0);
++		}
++	}
++	return true;
++}
++
++/* tulip (2044): the entries of these addresses out of the cache, a table at a time, then the SMMU told */
++static void
++entries_out(uint64_t address, uint64_t size)
++{
++	for (uint64_t off = 0; off < size;) {
++		uint64_t *const t = l3_for(address + off, false);
++		const uint32_t i = (uint32_t)((address + off) >> 12) & 511;
++		const uint64_t left = (size - off + 4095) >> 12, n = left < 512 - i ? left : 512 - i;
++		if (t != NULL) {
++			sweet_dcache_clean((vm_offset_t)&t[i], (unsigned)(n * 8));
++		}
++		off += n << 12;
++	}
++	tables_dirty = false;
++	tlb_flush();
+ }
+ 
+ void
+-redwood_gpu_mapped(void)
++redwood_gpu_mapped(uint64_t address, uint64_t size)
+ {
+-	if (tables_dirty) {
+-		tables_dirty = false;
+-		tlb_flush();
++	if (!gpu_identity) {
++		entries_out(address, size);
+ 	}
+ }
+ 
+@@ -1388,10 +1418,9 @@ redwood_gpu_unmap(uint64_t address, uint64_t size)
+ 		uint64_t *t = l3_for(address + off, false);
+ 		if (t != NULL) {
+ 			t[((address + off) >> 12) & 511] = 0;
+-			sweet_dcache_clean((vm_offset_t)&t[((address + off) >> 12) & 511], 8);
+ 		}
+ 	}
+-	tlb_flush();
++	entries_out(address, size);
+ }
+ 
+ void
