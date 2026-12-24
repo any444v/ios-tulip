@@ -27,3 +27,30 @@ index e305f0d..82f9064 100644
  #  PERF_DBG_DEBUG = [ PERF_DBG_BASE lock_stats zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection config_iotrace ]
  #if SOC_IS_VIRTUALIZED
  #  PARAVIRT_BASE =  [ config_pv_ticket ]
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index 52bdbba..6cfb397 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -143,6 +143,9 @@ extern char     *proc_name_address(struct proc *p);
+ 
+ #if (DEVELOPMENT || DEBUG)
+ TUNABLE_WRITEABLE(unsigned int, exception_log_max_pid, "exception_log_max_pid", 0);
++#ifdef MACH_BSD
++extern int proc_pid(struct proc *);     /* tulip (2049): came with a header of the self-checks' */
++#endif
+ #endif /* (DEVELOPMENT || DEBUG) */
+ 
+ /*
+diff --git a/osfmk/kern/zalloc_internal.h b/osfmk/kern/zalloc_internal.h
+index cdd5939..8fe5d43 100644
+--- a/osfmk/kern/zalloc_internal.h
++++ b/osfmk/kern/zalloc_internal.h
+@@ -84,7 +84,7 @@
+ 
+ #if KASAN
+ #define ZALLOC_ENABLE_LOGGING           0
+-#elif DEBUG || DEVELOPMENT
++#elif (DEBUG || DEVELOPMENT) && CONFIG_ZLEAKS      /* tulip (2049): the zones' logs are there only with zleaks */
+ #define ZALLOC_ENABLE_LOGGING           1
+ #else
+ #define ZALLOC_ENABLE_LOGGING           0
