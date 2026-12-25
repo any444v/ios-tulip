@@ -1,0 +1,233 @@
+tulip 2055: a Wi-Fi scan listens to the channels asked for
+
+iOS asks for 2, 3, 10, 14 or 23 channels at a time, 110 ms on each. The request was read and dropped: every scan went over all 37
+channels, 9.4 s of the receiver at about +400 mW, and with the display off iOS asks for two of them every two minutes. Now the list
+and the time per channel are the ones asked for. With the display off and the joined network heard at -70 dBm or better,
+channels listened to in the last ten minutes (lv_wlan_scan_keep, seconds; 0: never) are answered from what was heard then, with its age.
+
+diff --git a/bsd/dev/topaz_sta.c b/bsd/dev/topaz_sta.c
+index 2ee4c14..0f483f3 100644
+--- a/bsd/dev/topaz_sta.c
++++ b/bsd/dev/topaz_sta.c
+@@ -27,7 +27,8 @@ struct topaz_wlan_bss {
+ };
+ extern void (*topaz_wlan_ready_hook)(void);
+ extern bool topaz_wlan_ready(void);
+-extern int topaz_wlan_scan(void);
++extern int topaz_wlan_scan(const uint16_t *freqs, unsigned n, unsigned dwell_ms);
++extern volatile uint32_t lv_gpu_scr_off;        /* TopazRpm.cpp: the display is off */
+ extern bool topaz_wlan_heard(unsigned index, struct topaz_wlan_bss *bss);
+ extern void topaz_wlan_address(uint8_t address[6]);
+ extern int topaz_wlan_join(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, const uint8_t *pass, unsigned pass_len, bool sae);
+@@ -69,9 +70,9 @@ sta_power(bool on)
+ }
+ 
+ static int
+-sta_scan(__unused const struct redwood_sta_scan *what)
++sta_scan(const struct redwood_sta_scan *what)
+ {
+-	return topaz_wlan_scan();
++	return topaz_wlan_scan(what->frequencies, what->frequency_count, what->dwell_ms);     /* tulip (2055): only what is asked for */
+ }
+ 
+ static void
+@@ -80,8 +81,11 @@ sta_heard(void (*each)(const struct redwood_sta_bss *bss, void *context), void *
+ 	static struct topaz_wlan_bss t;
+ 	static struct redwood_sta_bss b;
+ 
++	/* tulip (2055): with the display off a scan may be answered from the last ten minutes */
++	const uint32_t oldest = lv_gpu_scr_off != 0 ? 660000 : 60000;
++
+ 	for (unsigned i = 0; topaz_wlan_heard(i, &t); i++) {
+-		if (t.age_ms > 60000) {
++		if (t.age_ms > oldest) {
+ 			continue;                       /* not heard in the last minute */
+ 		}
+ 		bzero(&b, sizeof(b));
+diff --git a/iokit/Kernel/arm/TopazModem.cpp b/iokit/Kernel/arm/TopazModem.cpp
+index e5d0444..0d9f28b 100644
+--- a/iokit/Kernel/arm/TopazModem.cpp
++++ b/iokit/Kernel/arm/TopazModem.cpp
+@@ -3694,12 +3694,24 @@ static uint32_t nbss, scans, scan_frames;
+ static volatile uint32_t api_scans_done;
+ static bool scan_started, scanning;
+ static unsigned next_scan_ms;
++/* tulip (2055): the channels of the scan under way, and when each was last listened to (0: never) */
++static uint16_t scan_now[NFREQ];
++static uint32_t scan_now_n, scan_began_ms;
++static uint32_t scan_last_ms[NFREQ];
+ 
++/* n == 0: every channel; dwell_ms == 0: the 150 ms of before */
+ static bool
+-scan_send_start(void)
++scan_send_start(const uint16_t *freqs = NULL, uint32_t n = 0, uint32_t dwell_ms = 0)
+ {
+ 	static uint8_t m[512];
+ 	uint8_t *p = m, *c;
++	if (freqs == NULL || n == 0 || n > NFREQ) {
++		freqs = scan_freqs;
++		n = NFREQ;
++	}
++	memcpy(scan_now, freqs, n * sizeof(freqs[0]));
++	scan_now_n = n;
++	scan_began_ms = g_ms;
+ 	bzero(m, sizeof(m));
+ 	c = wmi_put_tlv(p, TAG_START_SCAN_CMD, 100);
+ 	c = put32(c, 0xA000 | (scans + 1));         /* scan_id */
+@@ -3708,7 +3720,7 @@ scan_send_start(void)
+ 	c = put32(c, 1);                            /* priority low */
+ 	c = put32(c, 0x001 | 0x002 | 0x004 | 0x008 | 0x100 | 0x010);   /* events */
+ 	c = put32(c, 50);                           /* dwell active */
+-	c = put32(c, 150);                          /* dwell passive */
++	c = put32(c, dwell_ms != 0 ? dwell_ms : 150);       /* dwell passive */
+ 	c = put32(c, 50);                           /* min rest */
+ 	c = put32(c, 500);                          /* max rest */
+ 	c = put32(c, 0);
+@@ -3718,15 +3730,15 @@ scan_send_start(void)
+ 	c = put32(c, 5);                            /* probe delay */
+ 	c = put32(c, (0x01 | 0x10) ^ 0x20);         /* passive, chan stat; probe-req filter inverted on TLV */
+ 	c = put32(c, 0);
+-	c = put32(c, NFREQ);
++	c = put32(c, n);
+ 	c = put32(c, 1);                            /* bssids */
+ 	c = put32(c, 0);                            /* ssids */
+ 	c = put32(c, 0);                            /* ie_len */
+ 	c = put32(c, 3);                            /* num_probes */
+ 	p = c + 16;                                 /* mac addr + mask: zero */
+-	c = wmi_put_tlv(p, TAG_ARRAY_UINT32, NFREQ * 4);
+-	for (uint32_t i = 0; i < NFREQ; i++) {
+-		c = put32(c, scan_freqs[i]);
++	c = wmi_put_tlv(p, TAG_ARRAY_UINT32, n * 4);
++	for (uint32_t i = 0; i < n; i++) {
++		c = put32(c, freqs[i]);
+ 	}
+ 	p = wmi_put_tlv(c, TAG_ARRAY_FIXED_STRUCT, 0);
+ 	c = wmi_put_tlv(p, TAG_ARRAY_FIXED_STRUCT, 8);  /* bssid: broadcast */
+@@ -4140,7 +4152,15 @@ scan_event(const uint8_t *t, uint32_t len)
+ 	if (e[0] == 0x002 || e[0] == 0x040 || e[0] == 0x010) {
+ 		scanning = false;
+ 		scans++;
+-		LOG("t=%u ms: *** scan %u done (event %x): %u networks, %u beacons/probe responses, %u htt msdus ***", g_ms, scans, e[0], nbss, scan_frames, htt_msdus);
++		LOG("t=%u ms: *** scan %u done (event %x): %u networks, %u beacons/probe responses, %u htt msdus; %u channels in %u ms ***",
++		    g_ms, scans, e[0], nbss, scan_frames, htt_msdus, scan_now_n, g_ms - scan_began_ms);
++		for (uint32_t i = 0; e[0] == 0x002 && i < scan_now_n; i++) {
++			for (uint32_t k = 0; k < NFREQ; k++) {
++				if (scan_freqs[k] == scan_now[i]) {
++					scan_last_ms[k] = g_ms != 0 ? g_ms : 1;
++				}
++			}
++		}
+ 		next_scan_ms = scans < 3 ? g_ms + 10000 : 0;
+ 		api_scans_done++;
+ 	}
+@@ -4277,12 +4297,15 @@ struct topaz_wlan_bss {
+ };
+ void (*topaz_wlan_ready_hook)(void);
+ bool topaz_wlan_ready(void);
+-int topaz_wlan_scan(void);
++int topaz_wlan_scan(const uint16_t *freqs, unsigned n, unsigned dwell_ms);
+ bool topaz_wlan_heard(unsigned index, struct topaz_wlan_bss *bss);
+ void topaz_wlan_address(uint8_t address[6]);
+ }
+ 
+ static volatile bool api_scan_asked;
++static uint16_t api_scan_freqs[NFREQ];          /* tulip (2055): which channels, how long on each */
++static uint32_t api_scan_n, api_scan_dwell;
++static bool scan_known(void);
+ static bool api_ready;
+ 
+ bool
+@@ -4297,12 +4320,37 @@ topaz_wlan_address(uint8_t address[6])
+ 	memcpy(address, our_mac, 6);
+ }
+ 
++/*
++ * tulip (2055): a scan of the channels asked for, no longer of all of them (iOS asks for 2, 3, 10, 14 or 23 at a time,
++ * and got 37 each time: 9.4 s of the receiver at about +400 mW). With the display off and a good
++ * signal from the network joined, channels listened to in the last lv_wlan_scan_keep seconds (600; 0: never)
++ * are not listened to again: the caller reads what was heard then, with its true age.
++ */
+ int
+-topaz_wlan_scan(void)
++topaz_wlan_scan(const uint16_t *freqs, unsigned n, unsigned dwell_ms)
+ {
+ 	if (!api_ready) {
+ 		return ENXIO;
+ 	}
++	uint32_t k = 0;
++	for (unsigned i = 0; freqs != NULL && i < n; i++) {
++		bool have = false, known = false;
++		for (uint32_t j = 0; j < k; j++) {
++			have |= api_scan_freqs[j] == freqs[i];
++		}
++		for (uint32_t j = 0; j < NFREQ; j++) {
++			known |= scan_freqs[j] == freqs[i];
++		}
++		if (known && !have && k < NFREQ) {
++			api_scan_freqs[k++] = freqs[i];
++		}
++	}
++	api_scan_n = k;                             /* (none of them ours, or none named: every channel) */
++	/* listening only: a beacon comes every 102.4 ms */
++	api_scan_dwell = dwell_ms == 0 ? 0 : dwell_ms < 110 ? 110 : dwell_ms > 300 ? 300 : dwell_ms;
++	if (scan_known()) {
++		return 0;
++	}
+ 	uint32_t before = api_scans_done;
+ 	api_scan_asked = true;
+ 	mw_kick();                                  /* lavender: mk_modemirq.py */
+@@ -6207,6 +6255,45 @@ topaz_wlan_leave(void)
+ 	return 0;
+ }
+ 
++/* tulip (2055): is what is asked for known well enough not to turn the receiver on? See topaz_wlan_scan(). */
++extern "C" volatile uint32_t lv_gpu_scr_off;    /* TopazRpm.cpp: the display is off */
++
++static bool
++scan_known(void)
++{
++	static uint32_t keep = ~0u, spared;
++	if (keep == ~0u) {
++		uint32_t v = 600;
++		(void)PE_parse_boot_argn("lv_wlan_scan_keep", &v, sizeof(v));
++		keep = v > 3600 ? 3600 : v;
++	}
++	if (keep == 0 || lv_gpu_scr_off == 0 || s_state != S_UP) {
++		return false;
++	}
++	bool good = false;
++	for (uint32_t i = 0; i < nbss; i++) {
++		if (memcmp(bss[i].bssid, s_bssid, 6) == 0) {
++			good = bss[i].rssi >= -70;
++		}
++	}
++	if (!good) {
++		return false;
++	}
++	for (uint32_t k = 0; k < NFREQ; k++) {
++		bool asked = api_scan_n == 0;
++		for (uint32_t i = 0; i < api_scan_n; i++) {
++			asked |= api_scan_freqs[i] == scan_freqs[k];
++		}
++		if (asked && (scan_last_ms[k] == 0 || g_ms - scan_last_ms[k] > keep * 1000)) {
++			return false;
++		}
++	}
++	spared++;
++	LOG("t=%u ms: scan: %u channels known already, the display is off: not again (%u spared)", g_ms,
++	    api_scan_n != 0 ? api_scan_n : NFREQ, spared);
++	return true;
++}
++
+ bool
+ topaz_wlan_joined(void)
+ {
+@@ -6513,7 +6600,7 @@ radio_poll(unsigned ms)
+ 	if (scan_started && !scanning && api_scan_asked && (s_state == S_IDLE || s_state == S_UP)) {
+ 		api_scan_asked = false;
+ 		next_scan_ms = 0;
+-		scanning = scan_send_start();
++		scanning = scan_send_start(api_scan_freqs, api_scan_n, api_scan_dwell);
+ 		if (!scanning) {
+ 			api_scans_done++;
+ 		}

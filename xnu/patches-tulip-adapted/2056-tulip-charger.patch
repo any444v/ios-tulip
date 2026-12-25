@@ -1,0 +1,780 @@
+tulip 2056: a driver for the PM660's charger
+
+The charger ran as the bootloader left it. After one sag of the USB voltage (a hub that gives too little) it shut its input and kept it
+shut over restarts: the phone ran down with the cable in. Now a sag lowers the input current instead (the settings of Linux's qcom_smbx.c),
+the port is told apart with the USB data lines let go (lv_usb_run), a wall charger gives up to 2 A and one with Quick Charge up to 9 V,
+all within the stock device tree's limits; float voltage and the hardware's temperature limits are not touched.
+Charging can stop at a level, at once (the input goes on feeding the phone) or when iOS's Optimized Battery Charging asks for it
+(PredictiveChargingInhibit on the power source, which PowerUIAgent sets; TulipChargeLimit, TulipChargeBypass, TulipFastCharge are ours).
+lv:chg show | log | limit | bypass | fast | detect | reg; boot-args lv_chg_drv=0 (hands off), lv_chg_limit.
+
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index cbd82bd..c394ed7 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -1189,6 +1189,32 @@ volatile int lv_sns_fake[4];            /* lavender (mk_snsfake.py): value + 1 f
+ /* lavender (mk_lvchg.py): the charging input on or off; off comes back by itself after a while */
+ #define LV_USBIN_CMD_IL         0x1340u         /* PM660 SID 0: USBIN_CMD_IL, bit 0 USBIN_SUSPEND */
+ static thread_call_t lv_chg_call;
++static const char *ud_hex(const char *s, uint64_t *v);
++
++/*
++ * tulip (2055): DIAG, one of the charger's settings by hand, only those named here and never above
++ * the stock limits (input 2 A, charge 2.5 A); the float voltage and the temperature limits are not among them.
++ */
++static void
++lv_chg_reg(unsigned addr, uint64_t value)
++{
++	static const struct { uint16_t addr; uint8_t most; } may[] = {
++		{ 0x1042, 0x01 }, { 0x1051, 0xff }, { 0x1061, 100 }, { 0x1340, 0x01 }, { 0x1341, 0x03 }, { 0x1362, 0x7f },
++		{ 0x1363, 0xff }, { 0x1366, 0x07 }, { 0x1370, 80 }, { 0x1380, 0xff }, { 0x1381, 0x07 }, { 0x1384, 0x3f },
++		{ 0x1661, 0x03 },
++	};
++	for (unsigned i = 0; i < sizeof(may) / sizeof(may[0]); i++) {
++		if (may[i].addr == addr && value <= may[i].most) {
++			uint8_t was = 0, now = 0, v = (uint8_t)value;
++			(void)spmi_byte(false, addr, &was);
++			int r = spmi_byte(true, addr, &v);
++			(void)spmi_byte(false, addr, &now);
++			printf("LV CHG: reg %#x: %#x -> %#x, reads %#x (%d)\n", addr, was, v, now, r);
++			return;
++		}
++	}
++	printf("LV CHG: reg %#x = %#llx: not one to be written\n", addr, value);
++}
+ 
+ static void
+ lv_chg_set(bool suspend)
+@@ -1205,9 +1231,36 @@ lv_chg_back(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
+ 	lv_chg_set(false);
+ }
+ 
++/* tulip (2055): SweetBattery.cpp */
++extern int lv_charger_set(const char *what, int value);
++extern void lv_charger_show(int history);
++
+ static void
+ ud_chg(const char *arg)
+ {
++	int v[1] = { -1 };
++
++	if (strcmp(arg, "show") == 0 || strcmp(arg, "log") == 0) {
++		lv_charger_show(arg[0] == 'l');
++		return;
++	}
++	for (int i = 0; i < 4; i++) {
++		static const char *const names[4] = { "limit", "bypass", "fast", "detect" };
++		size_t n = strlen(names[i]);
++		if (strncmp(arg, names[i], n) == 0 && arg[n] == ' ' && ud_numbers(arg + n, v, 1) == 1) {
++			int r = lv_charger_set(names[i], v[0]);
++			printf("LV CHG: %s %d: %s\n", names[i], v[0], r == 0 ? "ok" : "REFUSED");
++			return;
++		}
++	}
++	if (strncmp(arg, "reg ", 4) == 0) {
++		uint64_t a = 0, b = 0;
++		const char *next = ud_hex(arg + 4, &a);
++		if (next != NULL && ud_hex(next, &b) != NULL) {
++			lv_chg_reg((unsigned)a, b);
++			return;
++		}
++	}
+ 	if (lv_chg_call == NULL) {
+ 		lv_chg_call = thread_call_allocate(lv_chg_back, NULL);
+ 	}
+@@ -1219,7 +1272,7 @@ ud_chg(const char *arg)
+ 		return;
+ 	}
+ 	if (strncmp(arg, "off", 3) != 0 || lv_chg_call == NULL) {
+-		printf("LV USB: lv:chg off [SECONDS] | lv:chg on\n");
++		printf("LV USB: lv:chg off [SECONDS] | on | show | log | limit 50..100 | bypass 0|1 | fast 0|1 | detect 1 | reg HEX HEX\n");
+ 		return;
+ 	}
+ 	int secs = 900;
+@@ -1876,6 +1929,8 @@ ud_event(uint32_t ev)
+ 	}
+ }
+ 
++static void ud_run_do(void);
++
+ static void
+ ud_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+@@ -1889,6 +1944,7 @@ ud_thread(void *arg __unused, wait_result_t wr __unused)
+ 		if (ud_irq_mode == 2 && (ud_irq_tries++ % 2000) == 0) {
+ 			ud_irq_start();
+ 		}
++		ud_run_do();                            /* tulip (2055) */
+ 		uint32_t count = dwc_rd(GEVNTCOUNT) & 0xffff;
+ 		if (count) {
+ 			ud_sync(UD_EVT, UD_EVT_SIZE);
+@@ -1970,40 +2026,12 @@ ud_irq_after(uint32_t count, bool by_irq)
+ 	}
+ }
+ 
+-static void
+-ud_gadget_start(void)
++/* the device controller from its reset to "connected"; at the start and, tulip (2055), after lv_usb_run(0) */
++static bool
++ud_hw_start(void)
+ {
+-	thread_t thread;
+ 	int i;
+ 
+-	if (kmem_alloc_contig(kernel_map, &ud.dma, UD_SIZE, PAGE_MASK, 0, 0,
+-	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+-		printf("LV USB: no DMA memory\n");
+-		return;
+-	}
+-	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)ud.dma);
+-	if (!pn) {
+-		return;
+-	}
+-	ud.dma_pa = ptoa_64(pn);
+-	/* lavender (mk_usbmux.py): the multiplexer's interface only when asked for */
+-	(void)PE_parse_boot_argn("lv_usb_mux", &ud_mux_on, sizeof(ud_mux_on));
+-	if (ud_mux_on) {
+-		ppnum_t mpn = 0;
+-		if (kmem_alloc_contig(kernel_map, &um_va, UM_SIZE, PAGE_MASK, 0, 0,
+-		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
+-			mpn = pmap_find_phys(kernel_pmap, (addr64_t)um_va);
+-		}
+-		if (mpn == 0) {
+-			printf("LV USB: no memory for the multiplexer: only the log interface\n");
+-			ud_mux_on = 0;
+-		} else {
+-			um_pa = ptoa_64(mpn);
+-			lv_mux_start();
+-			printf("LV USB: two interfaces: the log and Apple's multiplexer (lv_usb_mux)\n");
+-		}
+-	}
+-
+ 	/* Device controller soft reset (PHY and global setup stay as ABL left them). */
+ 	dwc_wr(DCTL, DCTL_CSFTRST);
+ 	for (i = 0; i < 500 && (dwc_rd(DCTL) & DCTL_CSFTRST); i++) {
+@@ -2011,7 +2039,7 @@ ud_gadget_start(void)
+ 	}
+ 	if (dwc_rd(DCTL) & DCTL_CSFTRST) {
+ 		printf("LV USB: soft reset stuck, GCTL 0x%08x\n", dwc_rd(GCTL));
+-		return;
++		return false;
+ 	}
+ 
+ 	dwc_wr(GEVNTADRLO, (uint32_t)(ud.dma_pa + UD_EVT));
+@@ -2028,7 +2056,10 @@ ud_gadget_start(void)
+ 	uint32_t p2 = dwc_rd(0xc200), p3 = dwc_rd(0xc2c0);
+ 	dwc_wr(0xc200, p2 & ~((1u << 6) | (1u << 8)));
+ 	dwc_wr(0xc2c0, p3 & ~(1u << 17));
+-	vm_offset_t qs0 = ml_io_map(QSCRATCH_PA, 0x100);
++	static vm_offset_t qs0;
++	if (qs0 == 0) {
++		qs0 = ml_io_map(QSCRATCH_PA, 0x100);
++	}
+ 	if (qs0 != 0) {
+ 		uint32_t gen = usb_rd(qs0, 0x08);
+ 		printf("LV USB: GCTL 0x%08x P2 0x%08x P3 0x%08x HS 0x%08x SS 0x%08x GEN 0x%08x\n", dwc_rd(GCTL), p2, p3, usb_rd(qs0, QSCRATCH_HS_PHY_CTRL), usb_rd(qs0, QSCRATCH_SS_PHY_CTRL), gen);
+@@ -2048,13 +2079,13 @@ ud_gadget_start(void)
+ 	    ud_epcmd(1, DEPCMD_SETEPCONFIG, (0u << 1) | (512u << 3), (1u << 8) | (1u << 10) | (1u << 25), 0) ||
+ 	    ud_epcmd(1, DEPCMD_SETTRANSFRESOURCE, 1, 0, 0)) {
+ 		printf("LV USB: endpoint 0 setup failed\n");
+-		return;
++		return false;
+ 	}
+ 	dwc_wr(DALEPENA, 0x3);
+ 	ud_start_setup();
+ 
+ 	/* The controller only connects while it sees a VBUS session: force it, as Linux dwc3-qcom does. */
+-	vm_offset_t qs = ml_io_map(QSCRATCH_PA, 0x100);
++	vm_offset_t qs = qs0;
+ 	if (qs != 0) {
+ 		uint32_t hs = usb_rd(qs, QSCRATCH_HS_PHY_CTRL), ss = usb_rd(qs, QSCRATCH_SS_PHY_CTRL);
+ 		*(volatile uint32_t *)(qs + QSCRATCH_HS_PHY_CTRL) = hs | UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL;
+@@ -2066,7 +2097,101 @@ ud_gadget_start(void)
+ 	for (i = 0; i < 500 && (dwc_rd(DSTS) & DSTS_DEVCTRLHLT); i++) {
+ 		delay(1000);
+ 	}
+-	printf("LV USB: running (DSTS 0x%08x after %d ms), DMA at 0x%llx\n", dwc_rd(DSTS), i, ud.dma_pa);
++	return true;
++}
++
++/*
++ * tulip (2055): the data lines let go (as if the cable carried none), and taken again. The charger's port
++ * detection (BC1.2, Quick Charge) needs them free, and with no cable in there is nobody to talk to.
++ * Only ud_thread touches the controller; the others say what they want.
++ */
++static volatile int ud_run_want = 1;
++static int ud_run = 1;
++
++void lv_usb_run(int on);
++void
++lv_usb_run(int on)
++{
++	ud_run_want = on != 0;
++	thread_wakeup((event_t)&ud.sleep_chan);
++}
++
++/* 1: the lines are ours and a host talks to us */
++int lv_usb_host(void);
++int
++lv_usb_host(void)
++{
++	return ud_run != 0 && ud.configured;
++}
++
++static void
++ud_run_do(void)
++{
++	if (ud_run_want == ud_run || ud.dwc == 0) {
++		return;
++	}
++	if (ud_run_want != 0) {
++		bool ok = ud_hw_start();
++		if (ud_irq_mode == 1) {
++			dwc_wr(GEVNTSIZ, UD_EVT_SIZE);
++		}
++		ud_run = 1;
++		printf("LV USB: the data lines taken again: %s (DSTS 0x%08x)\n", ok ? "running" : "FAILED", dwc_rd(DSTS));
++		return;
++	}
++	ud_unconfigure();
++	dwc_wr(GEVNTSIZ, (1u << 31) | UD_EVT_SIZE);
++	dwc_wr(DCTL, dwc_rd(DCTL) & ~DCTL_RUN_STOP);
++	int i;
++	for (i = 0; i < 100 && !(dwc_rd(DSTS) & DSTS_DEVCTRLHLT); i++) {
++		uint32_t left = dwc_rd(GEVNTCOUNT) & 0xffff;    /* (it halts only when its events are taken) */
++		if (left != 0) {
++			dwc_wr(GEVNTCOUNT, left);
++			ud.evt_pos = (ud.evt_pos + left) % UD_EVT_SIZE;
++		}
++		ud_sleep_ms(1);
++	}
++	ud_run = 0;
++	printf("LV USB: the data lines let go after %d ms (DSTS 0x%08x)\n", i, dwc_rd(DSTS));
++}
++
++static void
++ud_gadget_start(void)
++{
++	thread_t thread;
++
++	if (kmem_alloc_contig(kernel_map, &ud.dma, UD_SIZE, PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("LV USB: no DMA memory\n");
++		return;
++	}
++	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)ud.dma);
++	if (!pn) {
++		return;
++	}
++	ud.dma_pa = ptoa_64(pn);
++	/* lavender (mk_usbmux.py): the multiplexer's interface only when asked for */
++	(void)PE_parse_boot_argn("lv_usb_mux", &ud_mux_on, sizeof(ud_mux_on));
++	if (ud_mux_on) {
++		ppnum_t mpn = 0;
++		if (kmem_alloc_contig(kernel_map, &um_va, UM_SIZE, PAGE_MASK, 0, 0,
++		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
++			mpn = pmap_find_phys(kernel_pmap, (addr64_t)um_va);
++		}
++		if (mpn == 0) {
++			printf("LV USB: no memory for the multiplexer: only the log interface\n");
++			ud_mux_on = 0;
++		} else {
++			um_pa = ptoa_64(mpn);
++			lv_mux_start();
++			printf("LV USB: two interfaces: the log and Apple's multiplexer (lv_usb_mux)\n");
++		}
++	}
++
++	if (!ud_hw_start()) {
++		return;
++	}
++	printf("LV USB: running (DSTS 0x%08x), DMA at 0x%llx\n", dwc_rd(DSTS), ud.dma_pa);
+ 	lv_stall_prepare();     /* lavender (mk_stall.py) */
+ 	ud_guard_start();       /* lavender (mk_rebootguard.py) */
+ 	if (kernel_thread_start(ud_thread, NULL, &thread) == KERN_SUCCESS) {
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index f5faee7..4feba5c 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -10,6 +10,8 @@
+ #include <kern/clock.h>              /* lavender (mk_battlog.py) */
+ #include <IOKit/IOWorkLoop.h>
+ #include <IOKit/IOTimerEventSource.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOBSD.h>
+ #include <IOKit/pwr_mgt/IOPMPowerSource.h>
+ #include <libkern/c++/OSCollectionIterator.h>
+ #include <pexpert/pexpert.h>
+@@ -40,6 +42,8 @@ public:
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++	void look(void);                /* tulip (2055): the charger's settings changed: soon, not at the next round */
+ private:
+ 	IOWorkLoop *fLoop;
+ 	IOTimerEventSource *fTimer;
+@@ -54,6 +58,7 @@ private:
+ 	bool pollLavender(void);
+ 	unsigned fDesign;
+ 	int fTenths;                    /* battery temperature, 0.1 C (lavender) */
++	uint64_t fPolled;               /* when the gauge was last read, ms (tulip, 2055) */
+ 	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
+ 	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
+ 	static bool readWord(unsigned address, uint16_t *value);
+@@ -61,6 +66,376 @@ private:
+ };
+ OSDefineMetaClassAndStructors(SweetBattery, IOPMPowerSource);
+ 
++/*
++ * tulip (2055): the PM660's charger (SMB2). Until now it ran as the bootloader left it: 500 mA from a computer,
++ * 1.5 A from a wall charger, and after one sag of the USB voltage (a hub that gives too little) the input shut itself
++ * and stayed so over restarts: the phone ran down with the cable in. Now:
++ *  - a weak source lowers the input current and does not shut the input (as Linux's qcom_smbx.c sets it);
++ *  - the port is told apart with the USB data lines let go; a wall charger gives up to 2 A, one with
++ *    Quick Charge 2.0/3.0 up to 9 V: the stock device tree's limits (input 2 A, charge 2.5 A);
++ *  - the charge can stop at a level (limit), at once (bypass) or when iOS's Optimized Battery Charging says so:
++ *    the input stays on and feeds the phone, the battery rests.
++ * Never touched: the float voltage (4.395 V) and the hardware's temperature limits (nothing at or below 0 C, less above 45 C,
++ * nothing above 55 C). lv_chg_drv=0: hands off.
++ */
++extern "C" void lv_usb_run(int on);             /* sweet_usb.c: the data lines taken, or let go */
++extern "C" int lv_usb_host(void);
++extern "C" int lv_charger_set(const char *what, int value);
++extern "C" void lv_charger_show(int history);
++
++#define CR_STATUS       0x1006u         /* bits 2:0: 0 trickle .. 4 taper, 5 full, 6 inhibited, 7 disabled */
++#define CR_ENABLE       0x1042u         /* bit 0: charge, once CR_CFG2 gives the say to software */
++#define CR_CFG2         0x1051u         /* bit 7: a pin has the say, bit 6: its polarity */
++#define CR_FCC          0x1061u         /* charge current, 25 mA */
++#define CR_APSD         0x1307u         /* bit 0 done, 1 Quick Charge, 2 its version known, 6 none after a while */
++#define CR_PORT         0x1308u         /* what it is: the bits below */
++#define CR_USB_RT       0x1310u         /* bit 4: a cable with a voltage on it */
++#define CR_USB_CMD      0x1340u         /* bit 0: input off */
++#define CR_APSD_CMD     0x1341u         /* bit 0: look again */
++#define CR_VOLTS        0x1360u         /* which voltages the input asks for: 8: 5 to 9 V */
++#define CR_OPT1         0x1362u         /* bits 6, 5: talk Quick Charge, the hardware by itself */
++#define CR_ICL          0x1370u         /* input current from anything but a computer, 25 mA */
++#define CR_AICL         0x1380u         /* bit 7: shut on a sag, 4: try again now and then, 2: on, 1:0: lower on a sag */
++#define CR_ICL_NOW      0x1607u         /* in force, 25 mA */
++#define CR_PATH         0x160bu         /* bit 6: input shut, 2:1: 1 the battery feeds the phone, 2 the input */
++
++#define PORT_SDP        0x01u
++#define PORT_OCP        0x02u
++#define PORT_CDP        0x04u
++#define PORT_DCP        0x08u
++#define PORT_FLOAT      0x10u
++#define PORT_QC2        0x20u
++#define PORT_QC3        0x40u
++
++enum { CP_OUT, CP_LOOK, CP_IN };
++
++static struct {
++	int drive;                      /* -1: not asked yet; lv_chg_drv */
++	volatile int limit, bypass, fast, inhibit;      /* asked for: percent (100: none), 0/1, 0/1, iOS's own 0/1 */
++	volatile bool detect;
++	int phase, away, again, shut;
++	bool full, charge;              /* the limit was reached and holds; charging is allowed now */
++	uint64_t since;                 /* the phase's start, ms */
++	uint8_t port;
++	int percent, tenths, ma, mv;    /* from the last good look at the gauge */
++	bool hot;
++} tc = { -1, 100, 0, 1, 0, false, CP_OUT, 0, 0, 0, false, true, 0, 0, -1, 250, 0, 0, false };
++
++static SweetBattery *tc_battery;
++
++struct tc_note { uint32_t s; int16_t ma, mv; uint8_t percent, celsius, status, port, icl, path, fcc, flags; };
++#define TC_NOTES 512u
++static struct tc_note tc_notes[TC_NOTES];
++static uint32_t tc_noted;
++
++static uint64_t
++tc_ms(void)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / 1000000ull;
++}
++
++static int
++cr(unsigned addr)
++{
++	uint8_t v = 0;
++	return lv_pmic_byte(0, addr, &v) == 0 ? v : -1;
++}
++
++/* the bits of mask set so; written only when they differ. true: they read so afterwards */
++static bool
++cw(unsigned addr, uint8_t mask, uint8_t bits)
++{
++	int v = cr(addr);
++	if (v < 0) {
++		return false;
++	}
++	if ((v & mask) == bits) {
++		return true;
++	}
++	uint8_t w = (uint8_t)((v & ~mask) | bits);
++	int r = lv_pmic_byte(1, addr, &w), n = cr(addr);
++	IOLog("LV CHG: %#x: %#x -> %#x%s\n", addr, v, w, r != 0 ? " FAILED" : n != w ? " (reads otherwise)" : "");
++	return r == 0 && n >= 0 && (n & mask) == bits;
++}
++
++static const char *
++tc_port(uint8_t p)
++{
++	return p & PORT_QC3 ? "Quick Charge 3.0" : p & PORT_QC2 ? "Quick Charge 2.0" : p & PORT_DCP ? "wall charger" :
++	       p & PORT_CDP ? "computer, charging port" : p & PORT_SDP ? "computer" : p & PORT_OCP ? "other charger" :
++	       p & PORT_FLOAT ? "unknown (data lines open)" : "nothing";
++}
++
++/* Quick Charge only while the input is set to take 5 to 9 V and nothing else */
++static void
++tc_fast(void)
++{
++	(void)cw(CR_OPT1, 0x60, tc.fast && cr(CR_VOLTS) == 0x08 ? 0x60 : 0x00);
++}
++
++static void
++tc_setup(void)
++{
++	(void)cw(CR_AICL, 0xb7, 0x17);          /* a sag lowers the current, the input stays; tried again every 45 s */
++	(void)cw(CR_CFG2, 0xc0, 0x00);
++	(void)cw(CR_ENABLE, 0x01, tc.charge ? 0x01 : 0x00);
++	tc_fast();
++}
++
++/* what the settings and the battery say about charging now */
++static void
++tc_policy(void)
++{
++	const int soc = tc.percent;
++
++	if (soc < 0) {
++		return;
++	}
++	if (tc.limit >= 100) {
++		tc.full = false;
++	} else if (soc >= tc.limit) {
++		tc.full = true;
++	} else if (soc <= tc.limit - 3) {
++		tc.full = false;
++	}
++	/* (an empty battery is always charged, whatever was asked for) */
++	const bool charge = !(tc.full || (tc.bypass && soc > 15) || (tc.inhibit && soc >= 50));
++	if (charge != tc.charge) {
++		IOLog("LV CHG: charging %s at %d%% (limit %d%s%s)\n", charge ? "on" : "off, the input feeds the phone", soc, tc.limit,
++		    tc.bypass ? ", bypass" : "", tc.inhibit ? ", iOS holds it" : "");
++		tc.charge = charge;
++	}
++	(void)cw(CR_ENABLE, 0x01, charge ? 0x01 : 0x00);
++	/* the stock limit only with Quick Charge; less from 42 C on (from 45 C the hardware takes 1.2 A more off) */
++	if (tc.tenths >= 420) {
++		tc.hot = true;
++	} else if (tc.tenths <= 405) {
++		tc.hot = false;
++	}
++	const unsigned fcc = tc.hot ? 1800 : tc.fast && (tc.port & (PORT_QC2 | PORT_QC3)) ? 2500 : 2000;
++	(void)cw(CR_FCC, 0xff, (uint8_t)(fcc / 25));
++}
++
++/* one look at the cable; ms until the next */
++static unsigned
++tc_step(void)
++{
++	const uint64_t now = tc_ms();
++	const int rt = cr(CR_USB_RT);
++
++	if (rt < 0) {
++		return 2000;
++	}
++	const bool in = (rt & 0x10) != 0;
++	if (!in) {
++		tc.detect = false;
++		if (tc.phase == CP_OUT) {
++			return 2000;
++		}
++		if (++tc.away < 3) {
++			return 300;
++		}
++		IOLog("LV CHG: the cable is out\n");
++		tc.phase = CP_OUT;
++		tc.port = 0;
++		tc.away = tc.again = tc.shut = 0;
++		(void)cw(CR_ICL, 0xff, 1500 / 25);
++		lv_usb_run(0);
++		return 2000;
++	}
++	tc.away = 0;
++	if (tc.phase == CP_OUT) {
++		IOLog("LV CHG: a cable is in\n");
++		tc.phase = CP_LOOK;
++		tc.since = now;
++		tc_setup();
++		return 300;
++	}
++	if (tc.detect) {                        /* asked for by hand, or after the input stayed shut */
++		tc.detect = false;
++		tc.phase = CP_LOOK;
++		tc.since = now;
++		lv_usb_run(0);
++		IOSleep(200);
++		(void)cw(CR_APSD_CMD, 0x01, 0x01);
++		return 500;
++	}
++	if (tc.phase == CP_LOOK) {
++		const int st = cr(CR_APSD), port = cr(CR_PORT);
++		const uint64_t took = now - tc.since;
++		if (st < 0 || port < 0 || (!(st & 1) && took < 4000)) {
++			return 250;
++		}
++		if ((port & 0x7f) == PORT_DCP && tc.fast && !(st & 0x46) && took < 6000) {
++			return 250;             /* it is still being asked whether it knows Quick Charge */
++		}
++		if (((port & 0x7f) == 0 || (port & PORT_FLOAT)) && tc.again++ < 1) {
++			tc.since = now;         /* (a plug pushed in slowly looks like that) */
++			(void)cw(CR_APSD_CMD, 0x01, 0x01);
++			return 500;
++		}
++		tc.port = (uint8_t)(port & 0x7f);
++		tc.phase = CP_IN;
++		if (!(tc.port & (PORT_DCP | PORT_QC2 | PORT_QC3 | PORT_OCP))) {
++			lv_usb_run(1);          /* a host may be there */
++		}
++		const unsigned icl = tc.port & (PORT_DCP | PORT_QC2 | PORT_QC3) ? 2000 : tc.port & PORT_CDP ? 1500 : 1000;
++		if (!(tc.port & PORT_SDP)) {
++			(void)cw(CR_ICL, 0xff, (uint8_t)(icl / 25));
++		}
++		IOLog("LV CHG: it is: %s (%#x, status %#x) after %llu ms\n", tc_port(tc.port), port, st, took);
++	}
++	/* the input shut by itself: once by its switch, then by looking at the port again, then every 5 minutes */
++	const int path = cr(CR_PATH), cmd = cr(CR_USB_CMD);
++	if (path >= 0 && (path & 0x40) && cmd == 0) {
++		tc.shut++;
++		if (tc.shut == 2) {
++			IOLog("LV CHG: the input is shut by itself (path %#x): switched off and on\n", path);
++			(void)cw(CR_USB_CMD, 0x01, 0x01);
++			IOSleep(100);
++			(void)cw(CR_USB_CMD, 0x01, 0x00);
++		} else if (tc.shut == 5) {
++			IOLog("LV CHG: still shut: the port is looked at again\n");
++			tc.again = 1;
++			tc.detect = true;
++		} else if (tc.shut >= 150) {
++			tc.shut = 0;
++		}
++	} else {
++		tc.shut = 0;
++	}
++	return 2000;
++}
++
++static void
++tc_note_now(void)
++{
++	struct tc_note *n = &tc_notes[tc_noted++ % TC_NOTES];
++	n->s = (uint32_t)(tc_ms() / 1000);
++	n->ma = (int16_t)tc.ma;
++	n->mv = (int16_t)tc.mv;
++	n->percent = (uint8_t)tc.percent;
++	n->celsius = (uint8_t)(tc.tenths > 0 ? tc.tenths / 10 : 0);
++	n->status = (uint8_t)cr(CR_STATUS);
++	n->port = tc.port;
++	n->icl = (uint8_t)cr(CR_ICL_NOW);
++	n->path = (uint8_t)cr(CR_PATH);
++	n->fcc = (uint8_t)cr(CR_FCC);
++	n->flags = (uint8_t)((tc.phase == CP_IN ? 1 : 0) | (tc.charge ? 2 : 0) | (tc.bypass ? 4 : 0) | (tc.inhibit ? 8 : 0) |
++	    (tc.fast ? 0x10 : 0));
++}
++
++static void
++tc_print(const struct tc_note *n)
++{
++	static const char *const st[8] = { "trickle", "pre", "fast", "fast+", "taper", "full", "held", "off" };
++	IOLog("LV CHG: t %u s %u%% %d mV %+d mA %u C | %s, charger %s, input %u mA%s, charge up to %u mA, flags %#x\n", n->s, n->percent,
++	    n->mv, n->ma, n->celsius, tc_port(n->port), st[n->status & 7], n->icl * 25u, n->path & 0x40 ? " SHUT" : "", n->fcc * 25u,
++	    n->flags);
++}
++
++void
++lv_charger_show(int history)
++{
++	if (history) {
++		uint32_t n = tc_noted, first = n > TC_NOTES ? n - TC_NOTES : 0;
++		for (uint32_t i = first; i < n; i++) {
++			tc_print(&tc_notes[i % TC_NOTES]);
++			if (i % 16 == 15) {
++				IOSleep(30);
++			}
++		}
++		IOLog("LV CHG: %u notes, one every 10 s\n", n - first);
++		return;
++	}
++	struct tc_note *n = &tc_notes[tc_noted % TC_NOTES];
++	tc_note_now();
++	tc_print(n);
++	IOLog("LV CHG: driver %d, limit %d%%%s, bypass %d, fast %d, iOS holds %d, phase %d, shut %d; 1307 %02x %02x 1310 %02x 1340 %02x "
++	    "1042 %02x 1051 %02x 1362 %02x 1370 %02x 1380 %02x 160a %02x %02x 1006 %02x %02x\n", tc.drive, tc.limit,
++	    tc.full ? " (reached)" : "", tc.bypass, tc.fast, tc.inhibit, tc.phase, tc.shut, cr(CR_APSD), cr(CR_PORT), cr(CR_USB_RT),
++	    cr(CR_USB_CMD), cr(CR_ENABLE), cr(CR_CFG2), cr(CR_OPT1), cr(CR_ICL), cr(CR_AICL), cr(0x160a), cr(CR_PATH), cr(CR_STATUS),
++	    cr(CR_STATUS + 1));
++}
++
++int
++lv_charger_set(const char *what, int value)
++{
++	if (strcmp(what, "limit") == 0 && value >= 50 && value <= 100) {
++		tc.limit = value;
++		tc.full = false;                /* (decided again) */
++	} else if (strcmp(what, "bypass") == 0 && (value == 0 || value == 1)) {
++		tc.bypass = value;
++	} else if (strcmp(what, "fast") == 0 && (value == 0 || value == 1)) {
++		tc.fast = value;
++		if (tc.drive == 1) {
++			tc_fast();
++		}
++	} else if (strcmp(what, "inhibit") == 0 && (value == 0 || value == 1)) {
++		tc.inhibit = value;
++	} else if (strcmp(what, "detect") == 0 && value == 1) {
++		tc.again = 0;
++		tc.detect = true;
++	} else {
++		return -1;
++	}
++	if (tc_battery != NULL) {
++		tc_battery->look();
++	}
++	return 0;
++}
++
++void
++SweetBattery::look(void)
++{
++	if (fRunning && fTimer != NULL) {
++		fPolled = 0;
++		fTimer->setTimeoutMS(20);
++	}
++}
++
++/*
++ * From user space, on this service: PredictiveChargingInhibit is what iOS's PowerUIAgent sets for
++ * Optimized Battery Charging; the others are ours (the phone's settings page).
++ */
++IOReturn
++SweetBattery::setProperties(OSObject *properties)
++{
++	static const struct { const char *key, *what; } keys[] = {
++		{ "PredictiveChargingInhibit", "inhibit" }, { "TulipChargeLimit", "limit" },
++		{ "TulipChargeBypass", "bypass" }, { "TulipFastCharge", "fast" },
++	};
++	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
++	bool any = false;
++
++	if (d == NULL) {
++		return kIOReturnBadArgument;
++	}
++	if (!IOCurrentTaskHasEntitlement("com.apple.private.iokit.powersource-control") &&
++	    IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess) {
++		IOLog("LV CHG: settings from a program that may not: refused\n");
++		return kIOReturnNotPrivileged;
++	}
++	for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
++		OSObject *o = d->getObject(keys[i].key);
++		OSBoolean *b = OSDynamicCast(OSBoolean, o);
++		OSNumber *n = OSDynamicCast(OSNumber, o);
++		if (b == NULL && n == NULL) {
++			continue;
++		}
++		int v = b != NULL ? b->isTrue() : (int)n->unsigned32BitValue();
++		int r = lv_charger_set(keys[i].what, v);
++		IOLog("LV CHG: %s = %d from user space: %s\n", keys[i].key, v, r == 0 ? "ok" : "REFUSED");
++		if (r != 0) {
++			return kIOReturnBadArgument;
++		}
++		any = true;
++	}
++	return any ? kIOReturnSuccess : kIOReturnUnsupported;
++}
++
+ bool
+ SweetBattery::init(OSDictionary *dictionary)
+ {
+@@ -95,6 +470,7 @@ SweetBattery::init(OSDictionary *dictionary)
+ 		}
+ 	}
+ 	fLastMode = -1;
++	fPolled = 0;
+ 	return true;
+ }
+ 
+@@ -472,6 +848,22 @@ SweetBattery::pollLavender(void)
+ 	sweet_batt_tenths_now = fTenths;
+ 	fDesign = 4000;
+ 	/* IOPMPowerSource: positive = into the battery */
++	if (tc.drive == 1) {                    /* tulip (2055) */
++		tc.percent = (int)percent;
++		tc.tenths = fTenths;
++		tc.ma = -ma;
++		tc.mv = mv;
++		tc_policy();
++		if (external) {
++			tc_note_now();
++		}
++		putNumber("TulipChargeLimit", (UInt32)tc.limit);
++		putBool("TulipChargeBypass", tc.bypass != 0);
++		putBool("TulipFastCharge", tc.fast != 0);
++		putBool("TulipChargeHeld", external && !tc.charge);
++		putNumber("TulipPort", tc.port);
++		putNumber("TulipInputLimit", (UInt32)(cr(CR_ICL_NOW) * 25));
++	}
+ 	publish(full ? 100 : percent, (unsigned)mv, -ma, external, external, charging, full, true, true);
+ 	if (logs++ % 30 == 0) {
+ 		IOLog("SWEET BATTERY: PM660 %u%% (msoc %u) %d mV %d mA %d.%d C charger %u usb %d\n", full ? 100 : percent, msoc, mv, -ma,
+@@ -549,8 +941,21 @@ SweetBattery::timerFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+ 	SweetBattery *self = OSDynamicCast(SweetBattery, owner);
+ 	if (self && self->fRunning) {
+-		self->poll();
+-		sender->setTimeoutMS(10000);
++		/* tulip (2055): the cable is looked at every 2 s (oftener while it is being told what it is), the gauge every 10 s */
++		unsigned next = 10000;
++		if (self->fLavender && tc.drive == 1) {
++			const int was = tc.phase;
++			next = tc_step();
++			if (tc.phase != was) {
++				self->fPolled = 0;
++			}
++		}
++		const uint64_t now = tc_ms();
++		if (self->fPolled == 0 || now - self->fPolled >= 9900) {
++			self->fPolled = now;
++			self->poll();
++		}
++		sender->setTimeoutMS(next);
+ 	}
+ }
+ 
+@@ -567,6 +972,23 @@ SweetBattery::start(IOService *provider)
+ 	(void)PE_parse_boot_argn("lv_battery", &lavender, sizeof(lavender));
+ 	fLavender = lavender != 0;
+ 	fReal = !fLavender && real == 1 && sweet_i2c1_init() == 0;
++	if (fLavender) {                        /* tulip (2055) */
++		uint32_t v = 1;
++		(void)PE_parse_boot_argn("lv_chg_drv", &v, sizeof(v));
++		tc.drive = v != 0;
++		if (tc.drive == 1) {
++			v = 100;
++			if (PE_parse_boot_argn("lv_chg_limit", &v, sizeof(v)) && v >= 50 && v <= 100) {
++				tc.limit = (int)v;
++			}
++			tc_setup();
++			if (cr(CR_USB_RT) > 0 && (cr(CR_USB_RT) & 0x10)) {
++				tc.phase = CP_LOOK;     /* in since before the start: the bootloader's finding stands */
++				tc.since = tc_ms();
++			}
++		}
++		tc_battery = this;
++	}
+ 	/* Publish a complete source BEFORE registerService wakes powerd. */
+ 	poll();
+ 	if (fReal || fLavender) {
