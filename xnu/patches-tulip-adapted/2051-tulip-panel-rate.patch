@@ -1,0 +1,428 @@
+tulip 2051: the panel at another refresh rate than 60 Hz
+
+The panel (1328 x 2301 clocks a frame, blanking at its least) runs in video mode: its rate is the pixel clock's, which comes from
+the DSI PLL. Boot-arg lv_panel_hz=N (50..90) or DIAG lv:hz N [SECONDS] (USB; back after that time) lets the panel sleep, sets
+PLL and lane timings for the new bit rate, waits for the lock (none: the old values go back) and wakes it. CoreAnimation is
+told the rate (as sweetfb_vhz does); the running backboardd takes it at its next start. The bootloader's rate stays the default.
+
+The tick's place (2050) works at every rate up to 90 Hz, "late" and "gaps" in the SWEET FPS line go by the rate, and the count of
+empty refreshes, which was wrong, is gone from it.
+
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 0843215..99653ab 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -1516,6 +1516,14 @@ ud_rx_done(void)
+ 		} else {
+ 			printf("LV USB: lv:bllog LINES\n");
+ 		}
++	} else if (strncmp(cmd, "lv:hz ", 6) == 0) {
++		extern void sweet_fb_rate_diag(int hz, int secs);       /* tulip (2051): SweetFramebuffer.cpp */
++		int v[2] = { -1, 0 };
++		if (ud_numbers(cmd + 6, v, 2) >= 1 && (v[0] == 0 || (v[0] >= 50 && v[0] <= 90)) && v[1] >= 0 && v[1] <= 3600) {
++			sweet_fb_rate_diag(v[0], v[1]);
++		} else {
++			printf("LV USB: lv:hz HZ [SECONDS] (50..90, 0: the bootloader's)\n");
++		}
+ 	} else if (strncmp(cmd, "lv:chg ", 7) == 0) {
+ 		ud_chg(cmd + 7);                /* (mk_lvchg.py) */
+ 	} else if (strncmp(cmd, "lv:rpm ", 7) == 0) {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 8ea67af..776213c 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -77,6 +77,7 @@ static int lv_phase_on = -1;
+ static uint32_t lv_phase_us = LV_PHASE_MIN_US;     /* the tick this long after the panel's frame starts */
+ static uint32_t lv_phase_cost_us = 27000;          /* tick to ready: nearly all frames take less */
+ 
++static uint32_t lv_rate_us;                        /* tulip (2051): a panel frame at a rate just set, for the presenter */
+ static uint64_t lv_phase_seen, lv_phase_sample;    /* the last tick whose frame counted, that of the frame in hand */
+ 
+ /* a frame of the tick at that time is ready now */
+@@ -418,16 +419,16 @@ enum {
+ #define SWEET_FB_NOTIFY_TYPES           8
+ #define SWEET_FB_NOTIFY_VSYNC           5
+ /* lavender: boot-arg sweetfb_vhz=N (30..240, default 60): the rate CoreAnimation sees (xnu/src/mk_vhz.py) */
++static uint32_t lv_vhz;                            /* (tulip 2051: the panel's own rate when lv_panel_hz changed it) */
+ static uint32_t
+ sweet_vhz(void)
+ {
+-	static uint32_t vhz = 0;
+-	if (vhz == 0) {
++	if (lv_vhz == 0) {
+ 		uint32_t v = 60;
+ 		PE_parse_boot_argn("sweetfb_vhz", &v, sizeof(v));
+-		vhz = (v >= 30 && v <= 240) ? v : 60;
++		lv_vhz = (v >= 30 && v <= 240) ? v : 60;
+ 	}
+-	return vhz;
++	return lv_vhz;
+ }
+ #define SWEET_FB_VSYNC_US               (1000000u / sweet_vhz())
+ #define SWEET_FB_DOT_PITCH              458     /* ppi, as the iPhone X panel */
+@@ -553,6 +554,7 @@ public:
+ 	bool          dsiDcsLong(const uint8_t *payload, uint32_t len);
+ 	bool          dsiSend(const uint8_t hdr[4], const uint8_t *payload, uint32_t len);
+ 	void          setPanelOn(bool on);
++	bool          panelRate(uint32_t hz);   /* tulip (2051) */
+ 	void          setPanelLevel(uint32_t level);
+ 	bool          fWled;          /* lavender: the backlight is the PM660L's WLED (mk_wled.py) */
+ 	bool          fWledOn;
+@@ -871,6 +873,10 @@ AppleCLCD::start(IOService *provider)
+ 			OSSafeReleaseNULL(fCons);
+ 		}
+ 	}
++	uint32_t rate = 0;                      /* tulip (2051): boot-arg lv_panel_hz=N */
++	if (PE_parse_boot_argn("lv_panel_hz", &rate, sizeof(rate)) && rate != 0) {
++		(void)panelRate(rate);
++	}
+ 	uint32_t hz = 10;
+ 	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
+ 	fFlushTicks = (hz == 0 || hz >= sweet_vhz()) ? 1 : sweet_vhz() / hz;
+@@ -1858,7 +1864,7 @@ AppleCLCD::vsyncNext(void)
+ 		lv_phase_on = 1;
+ 		PE_parse_boot_argn("lv_fb_phase", &lv_phase_on, sizeof(lv_phase_on));
+ 	}
+-	if (lv_phase_on != 0 && fPanelUS > 15000) {
++	if (lv_phase_on != 0 && fPanelUS > 9000) {      /* (2051: 90 Hz and less) */
+ 		const uint32_t need = lv_phase_cost_us + LV_PHASE_SPARE_US, room = 2 * fPanelUS;
+ 		uint32_t to = room > need + LV_PHASE_MIN_US ? room - need : LV_PHASE_MIN_US;
+ 		to = to > LV_PHASE_MAX_US ? LV_PHASE_MAX_US : to;
+@@ -1876,7 +1882,7 @@ AppleCLCD::vsyncNext(void)
+ 		min_read = 1;
+ 		PE_parse_boot_argn("sweetfb_lock_min_us", &min_arg, sizeof(min_arg));
+ 	}
+-	uint32_t least = min_arg != 0 ? min_arg : fPanelUS > 12000 ? fPanelUS / 4 : 12000;
++	uint32_t least = min_arg != 0 ? min_arg : fPanelUS > 9000 ? fPanelUS / 4 : 12000;
+ 	while (next < least) {
+ 		next += fPanelUS;
+ 	}
+@@ -1998,7 +2004,6 @@ static uint64_t lv_fps_gpu_abs;                    /* ... and the time spent wai
+ static uint64_t sweet_fps_wait_ns, sweet_fps_after_ns;  /* this second: latch waits, tick-to-swap */
+ static uint64_t lv_fps_lag_abs;                    /* tulip (2047): ... from the tick a frame was drawn at to the panel */
+ static uint32_t lv_fps_lag_n, lv_fps_passed;       /* ... of so many, and frames whose place the next one took */
+-static uint32_t lv_fps_empty[2];                   /* tulip (2050): the panel got nothing new for 1 refresh, for 2 to 11 */
+ 
+ static void
+ sweet_fps_count(void)
+@@ -2026,9 +2031,10 @@ sweet_fps_count(void)
+ 		return;
+ 	}
+ 	frames++;
+-	late += gap > 20000000ull;
++	const uint64_t per = 100000000ull / sweet_vhz();        /* (2051: a tenth of a refresh) */
++	late += gap > 12 * per;
+ 	static uint32_t lv_gaps[4];             /* lavender: gaps of 1, 2, 3, more panel periods (mk_gaps.py) */
+-	lv_gaps[gap <= 20000000ull ? 0 : gap <= 37000000ull ? 1 : gap <= 54000000ull ? 2 : 3]++;
++	lv_gaps[gap <= 12 * per ? 0 : gap <= 22 * per ? 1 : gap <= 32 * per ? 2 : 3]++;
+ 	if (sweet_fps_tick != 0 && now > sweet_fps_tick) {
+ 		uint64_t after = 0;
+ 		absolutetime_to_nanoseconds(now - sweet_fps_tick, &after);
+@@ -2043,13 +2049,12 @@ sweet_fps_count(void)
+ 		absolutetime_to_nanoseconds(lv_fps_lag_abs, &lag_ns);
+ 		IOLog("SWEET FPS: %u frames in %llu ms, longest gap %llu ms, %u late; a frame: %llu us in present + latch, "
+ 		    "came %llu us after the tick; direct %u copied %u, GPU waited %llu us a frame; gaps %u/%u/%u/%u; on the panel "
+-		    "%llu us after the tick, %u passed, %u/%u empty; ready in %u us, tick at %u\n", frames, ns / 1000000,
++		    "%llu us after the tick, %u passed; ready %u tick %u\n", frames, ns / 1000000,
+ 		    gap_max / 1000000, late,
+ 		    frames ? sweet_fps_wait_ns / 1000 / frames : 0, frames ? sweet_fps_after_ns / 1000 / frames : 0,
+ 		    lv_fps_direct, lv_fps_copied, lv_fps_direct ? gpu_ns / 1000 / lv_fps_direct : 0,
+ 		    lv_gaps[0], lv_gaps[1], lv_gaps[2], lv_gaps[3], lv_fps_lag_n != 0 ? lag_ns / 1000 / lv_fps_lag_n : 0, lv_fps_passed,
+-		    lv_fps_empty[0], lv_fps_empty[1], lv_phase_cost_us, lv_phase_us);
+-		lv_fps_empty[0] = lv_fps_empty[1] = 0;
++		    lv_phase_cost_us, lv_phase_us);
+ 		lv_fps_lag_abs = 0;
+ 		lv_fps_lag_n = lv_fps_passed = 0;
+ 		lv_gaps[0] = lv_gaps[1] = lv_gaps[2] = lv_gaps[3] = 0;
+@@ -2724,6 +2729,11 @@ AppleCLCD::showDirect(const uint8_t *rec, SweetSurface **heldIn, bool mayPass)
+ 		/* the panel's frame time, measured with INTF_1's frame counter (~6.8 ms: 148 Hz, not fPanelUS) */
+ 		static uint64_t cal_at;
+ 		static uint32_t cal_frames, frame_us;
++		if (lv_rate_us != 0) {                  /* tulip (2051) */
++			frame_us = lv_rate_us;
++			lv_rate_us = 0;
++			cal_at = 0;
++		}
+ 		if (latch_sleep && fIntf1 != NULL) {
+ 			uint64_t now = mach_absolute_time(), ns;
+ 			uint32_t frames = fIntf1[(0x800 + 0x0ac) / 4];
+@@ -2792,14 +2802,6 @@ AppleCLCD::showDirect(const uint8_t *rec, SweetSurface **heldIn, bool mayPass)
+ 		for (int t = 0; fCtl0 != NULL && t < 250 && (fCtl0[0x18 / 4] & 0x20001) != 0; t++) {
+ 			IODelay(100);                           /* until the MDP has latched it */
+ 		}
+-		if (fIntf1 != NULL) {                           /* tulip (2050): refreshes in which the panel got nothing new */
+-			static uint32_t at;
+-			const uint32_t frames = fIntf1[(0x800 + 0x0ac) / 4], gone = frames - at;
+-			at = frames;
+-			if (gone >= 2 && gone <= 12) {
+-				lv_fps_empty[gone == 2 ? 0 : 1]++;
+-			}
+-		}
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - waited, &wns);
+ 		sweet_fps_wait_ns += wns;
+ 		IOLockLock(fLock);
+@@ -3116,6 +3118,225 @@ AppleCLCD::setPanelOn(bool on)
+ 	    done ? "done" : "NO DONE", fScanStopped ? ", scanout stopped" : "");
+ }
+ 
++/*
++ * tulip (2051): the panel at another refresh rate than the bootloader's 60 Hz. It is a video mode panel: it shows a line
++ * whenever one comes, so its rate is the pixel clock's, and that is the DSI PLL's (14 nm PHY at 0xc994400; formulas and
++ * order of Linux's mdss-dsi-pll-14nm-util.c and dsi_phy.c). The blanking is at its least already (21 lines). Everything is
++ * reckoned from what the bootloader left; the panel sleeps meanwhile, the PLL's lock is waited for, and without one
++ * the old values go back. The clocks stay in the voltage level of 60 Hz up to 91 Hz (pclk0 280 MHz at SVS).
++ * Boot-arg lv_panel_hz=N, DIAG lv:hz N [SECONDS] (back to what it was after that time); 0 = the bootloader's.
++ */
++static const uint16_t lv_rate_regs[] = {
++	0x0c0, 0x17c,                                                   /* the clock lane before and after data */
++	0x410,                                                          /* CMN_CLK_CFG0: the dividers */
++	0x848, 0x84c, 0x874, 0x878, 0x87c, 0x880, 0x884,                /* KVCO_COUNT, VCO_COUNT, PLLLOCK_CMP */
++	0x890, 0x8a8, 0x8ac, 0x8b4, 0x8b8, 0x8bc,                       /* DEC_START, SSC_STEP_SIZE, DIV_FRAC_START */
++	0x518, 0x51c, 0x520, 0x524, 0x528, 0x598, 0x59c, 0x5a0, 0x5a4, 0x5a8,   /* TIMING_CTRL_4..8 of the lanes, */
++	0x618, 0x61c, 0x620, 0x624, 0x628, 0x698, 0x69c, 0x6a0, 0x6a4, 0x6a8,
++	0x718, 0x71c, 0x720, 0x724, 0x728,                              /* the clock's last */
++};
++#define LV_RATE_REGS    (sizeof(lv_rate_regs) / sizeof(lv_rate_regs[0]))
++static uint32_t lv_rate_boot[LV_RATE_REGS], lv_rate_new[LV_RATE_REGS];
++static uint32_t lv_rate_now;                       /* 0: the bootloader's */
++
++static uint32_t *
++lv_rate_at(uint32_t *set, uint32_t reg)
++{
++	for (unsigned i = 0; i < LV_RATE_REGS; i++) {
++		if (lv_rate_regs[i] == reg) {
++			return &set[i];
++		}
++	}
++	panic("lv_rate_at %#x", reg);
++}
++
++static int64_t
++lv_up(int64_t n, int64_t d)
++{
++	return n >= 0 ? (n + d - 1) / d : (n - d + 1) / d;
++}
++
++/* PERCENT of the way from the least to the most that D-PHY allows */
++static uint32_t
++lv_between(int64_t most, int64_t least, int percent)
++{
++	int64_t v = lv_up((most - least) * percent, 100) + least;
++	return v < 0 ? 0 : v > 0xff ? 0xff : (uint32_t)v;
++}
++
++/* msm_dsi_dphy_timing_calc_v2(), times in ps */
++static void
++lv_rate_lanes(uint32_t *set, uint64_t bit)
++{
++	const int64_t ui = (int64_t)(1000000000000ull / bit), by = 8 * ui;
++	const uint32_t cprep = lv_between(95000 / by, lv_up(38000, by), 50);
++	const uint32_t czero = lv_between(255, lv_up(300000 - (int64_t)cprep * by - 11 * ui, by) - 3, 2);
++	const uint32_t ctrail = lv_between((85000 + 15 * ui) / by, lv_up(60000 + 3 * ui, by), 30);
++	const uint32_t prep = lv_between((85000 + 6 * ui) / by, lv_up(40000 + 4 * ui, by), 50);
++	const uint32_t zero = lv_between(255, lv_up(145000 - ui - (int64_t)prep * by, by) - 3, 10);
++	const uint32_t trail = lv_between((85000 + 15 * ui) / by, lv_up(60000 + 7 * ui, by), 30);
++	const uint32_t rqst = (uint32_t)lv_up(50000 - by, by);
++	const uint32_t leave = lv_between(255, lv_up(100000, by) - 1, 10);
++	const uint32_t post = lv_between(63, lv_up(60000 + 9 * ui, by) - 1, 10);
++	const int64_t least = lv_up(19 * ui + (int64_t)(cprep + czero + 3 + rqst + 1) * by, by) - 1;
++	const bool twice = least > 63;
++	const uint32_t pre = twice ? lv_between(126, least, 10) >> 1 : lv_between(63, least, 10);
++
++	for (uint32_t lane = 0; lane < 5; lane++) {
++		const uint32_t at = 0x500 + 0x80 * lane;
++		*lv_rate_at(set, at + 0x18) = leave;
++		*lv_rate_at(set, at + 0x1c) = lane == 4 ? czero : zero;
++		*lv_rate_at(set, at + 0x20) = lane == 4 ? cprep : prep;
++		*lv_rate_at(set, at + 0x24) = lane == 4 ? ctrail : trail;
++		*lv_rate_at(set, at + 0x28) = rqst;
++	}
++	*lv_rate_at(set, 0x0c0) = (*lv_rate_at(set, 0x0c0) & ~0x3f3fu) | pre | (post << 8);
++	*lv_rate_at(set, 0x17c) = (*lv_rate_at(set, 0x17c) & ~1u) | (twice ? 1 : 0);
++}
++
++/* the PLL off, all that in, the PLL on; returns the us until it was locked, 0: it did not lock */
++static uint32_t
++lv_rate_write(volatile uint8_t *dsi, const uint32_t *set)
++{
++	dsi_wr(dsi, 0x448, 0);                          /* CMN_PLL_CNTRL: stop */
++	dsi_wr(dsi, 0x420, 0x20);                       /* CMN_CTRL_1: the PLL's reset */
++	IODelay(10);
++	dsi_wr(dsi, 0x420, 0);
++	for (unsigned i = 0; i < LV_RATE_REGS; i++) {
++		dsi_wr(dsi, lv_rate_regs[i], set[i]);
++	}
++	dsi_wr(dsi, 0x420, 0x80);                       /* the lanes' digital part: reset with the new timings in */
++	IODelay(100);
++	dsi_wr(dsi, 0x420, 0);
++	dsi_wr(dsi, 0x41c, 0xff);
++	dsi_wr(dsi, 0x85c, 0x10);                       /* PLL_VREF_CFG1 */
++	dsi_wr(dsi, 0x448, 1);
++	for (uint32_t us = 10; us <= 5000; us += 10) {
++		IODelay(10);
++		if ((dsi_rd(dsi, 0x8cc) & 0x21) == 0x21) {      /* locked, ready */
++			return us;
++		}
++	}
++	return 0;
++}
++
++bool
++AppleCLCD::panelRate(uint32_t hz)
++{
++	static bool known;
++	static uint64_t bit0;                   /* bits a second in a lane, and the rate in 1/100 Hz, of the bootloader */
++	static uint32_t hz0;
++	uint32_t *b = lv_rate_boot, *n = lv_rate_new;
++
++	if (fDsi == NULL || fIntf1 == NULL || fVTotal < 100 || (fPanelSleep & 3) != 3) {
++		IOLog("LV RATE: no DSI, no timing engine or no panel sleep (lv_panel_sleep=3)\n");
++		return false;
++	}
++	const uint32_t htotal = fIntf1[(0x800 + 0x008) / 4] >> 16;
++	if (!known) {
++		for (unsigned i = 0; i < LV_RATE_REGS; i++) {
++			b[i] = dsi_rd(fDsi, lv_rate_regs[i]);
++		}
++		const uint64_t m = ((uint64_t)*lv_rate_at(b, 0x890) << 20) | ((*lv_rate_at(b, 0x8bc) & 0xf) << 16) |
++		    ((*lv_rate_at(b, 0x8b8) & 0xff) << 8) | (*lv_rate_at(b, 0x8b4) & 0xff);
++		const uint32_t n1 = *lv_rate_at(b, 0x410) & 0xf;
++		bit0 = n1 != 0 ? ((m * 19200000ull) >> 20) / n1 : 0;
++		hz0 = (uint32_t)(bit0 / 6 * 100 / ((uint64_t)htotal * fVTotal));
++		known = true;
++		IOLog("LV RATE: the bootloader's: %u.%02u Hz, %u x %u, %llu Mbit/s a lane, dividers %#x, PLL %#x+%#x/2^20, SSC %#x, lock count %#x, "
++		    "lane %#x %#x %#x %#x %#x, clock %#x %#x %#x, around %#x\n", hz0 / 100, hz0 % 100, htotal, fVTotal, bit0 / 1000000,
++		    *lv_rate_at(b, 0x410), (uint32_t)(m >> 20), (uint32_t)(m & 0xfffff), dsi_rd(fDsi, 0x894), dsi_rd(fDsi, 0x888),
++		    b[16], b[17], b[18], b[19], b[20], *lv_rate_at(b, 0x71c), *lv_rate_at(b, 0x720), *lv_rate_at(b, 0x724), b[0]);
++	}
++	if (hz0 < 5500 || hz0 > 6500 || (*lv_rate_at(b, 0x410) >> 4) != 3) {
++		IOLog("LV RATE: not the clocks this was written for, left alone\n");
++		return false;
++	}
++	if (hz != 0 && (hz < 50 || hz > 90)) {
++		IOLog("LV RATE: 50 to 90 Hz\n");
++		return false;
++	}
++	memcpy(n, b, sizeof(lv_rate_new));
++	if (hz != 0) {
++		const uint64_t bit = bit0 * hz * 100 / hz0;
++		const uint32_t n1 = bit >= 1300000000ull ? 1 : 2;       /* the VCO runs at 1300 to 2600 MHz */
++		const uint64_t vco = bit * n1, vco0 = bit0 * (*lv_rate_at(b, 0x410) & 0xf);
++		const uint64_t m = (vco << 20) / 19200000ull;
++		const uint32_t cnt = (dsi_rd(fDsi, 0x888) >> 1) & 3, span = cnt == 0 ? 1024 : cnt == 1 ? 256 : cnt == 2 ? 128 : 32;
++		const uint32_t cmp = (uint32_t)(((m * span) >> 20) / 10), count = (uint32_t)(vco / 1000000 * 5 / 10);
++		const uint32_t kvco = (vco <= 1800000000ull ? 12 : vco < 2300000000ull ? 8 : 5) * 5;
++		const uint32_t step = (*lv_rate_at(b, 0x8a8) & 0xff) | ((*lv_rate_at(b, 0x8ac) & 0xff) << 8);
++		const uint32_t ssc = (uint32_t)(step * (vco / 1000) / (vco0 / 1000));
++
++		*lv_rate_at(n, 0x410) = 0x30 | n1;
++		*lv_rate_at(n, 0x890) = (uint32_t)(m >> 20) & 0xff;
++		*lv_rate_at(n, 0x8b4) = (uint32_t)m & 0xff;
++		*lv_rate_at(n, 0x8b8) = (uint32_t)(m >> 8) & 0xff;
++		*lv_rate_at(n, 0x8bc) = (uint32_t)(m >> 16) & 0xf;
++		*lv_rate_at(n, 0x87c) = cmp & 0xff;
++		*lv_rate_at(n, 0x880) = (cmp >> 8) & 0xff;
++		*lv_rate_at(n, 0x884) = (cmp >> 16) & 3;
++		*lv_rate_at(n, 0x874) = count & 0xff;
++		*lv_rate_at(n, 0x878) = (count >> 8) & 0xff;
++		*lv_rate_at(n, 0x848) = kvco & 0xff;
++		*lv_rate_at(n, 0x84c) = 0;
++		*lv_rate_at(n, 0x8a8) = ssc & 0xff;
++		*lv_rate_at(n, 0x8ac) = (ssc >> 8) & 0xff;
++		lv_rate_lanes(n, bit);
++	}
++	const bool lit = !fScanStopped;
++	if (lit) {
++		setPanelOn(false);
++		if (!fScanStopped) {
++			IOLog("LV RATE: the panel did not go to sleep, nothing changed\n");
++			setPanelOn(true);
++			setPanelLevel(fBlLevel);
++			return false;
++		}
++	}
++	IOSleep(20);                            /* (the last frame out) */
++	uint32_t lock = lv_rate_write(fDsi, n);
++	const bool good = lock != 0;
++	if (!good) {
++		lock = lv_rate_write(fDsi, b);
++		hz = 0;
++	}
++	lv_rate_now = hz;
++	lv_vhz = hz != 0 ? hz : (hz0 + 50) / 100;
++	fPanelUS = 1000000 / lv_vhz;
++	fVLockAt = 0;
++	lv_rate_us = fPanelUS;
++	lv_phase_us = LV_PHASE_MIN_US;
++	publishModes();
++	/* how fast it runs, and whether the MDP keeps up: INTF_1's underrun bit (MDP INTR_STATUS, bit 26) */
++	static volatile uint32_t *mdp;
++	if (mdp == NULL) {
++		mdp = (volatile uint32_t *)ml_io_map(0x0c901000, 0x1000);
++	}
++	if (lit) {
++		setPanelOn(true);
++		fBlSent = fBlLevel;
++		setPanelLevel(fBlLevel);
++		if (mdp != NULL) {
++			mdp[0x18 / 4] = 1u << 26;
++		}
++		const uint32_t f0 = fIntf1[(0x800 + 0x0ac) / 4], l0 = fIntf1[(0x800 + 0x0b0) / 4] & 0xffff;
++		uint64_t t0 = mach_absolute_time(), ns = 0;
++		IOSleep(200);
++		const uint32_t f1 = fIntf1[(0x800 + 0x0ac) / 4], l1 = fIntf1[(0x800 + 0x0b0) / 4] & 0xffff;
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		const int64_t lines = (int64_t)(f1 - f0) * fVTotal + (int64_t)l1 - (int64_t)l0;
++		const uint32_t is = ns != 0 ? (uint32_t)(lines * 100000000000ll / fVTotal / (int64_t)ns) : 0;
++		IOLog("LV RATE: runs at %u.%02u Hz, underrun %s, DSI status %#x fifo %#x err %#x ack %#x lanes %#x\n", is / 100, is % 100,
++		    mdp == NULL ? "?" : (mdp[0x14 / 4] & (1u << 26)) != 0 ? "YES" : "no", dsi_rd(fDsi, 0x004), dsi_rd(fDsi, 0x008),
++		    dsi_rd(fDsi, 0x0b0), dsi_rd(fDsi, 0x064), dsi_rd(fDsi, 0x0a4));
++	}
++	IOLog("LV RATE: %u Hz%s: PLL %#x+%#x/2^20, dividers %#x, %s in %u us\n", lv_vhz, good ? "" : " again, NO LOCK at the new rate",
++	    dsi_rd(fDsi, 0x890), dsi_rd(fDsi, 0x8b4) | (dsi_rd(fDsi, 0x8b8) << 8) | (dsi_rd(fDsi, 0x8bc) << 16), dsi_rd(fDsi, 0x410),
++	    lock != 0 ? "locked" : "NOT LOCKED", lock);
++	return good;
++}
++
+ void
+ AppleCLCD::setPanelLevel(uint32_t level)
+ {
+@@ -4578,6 +4799,38 @@ sweet_fb_bllog_diag(int lines)
+ {
+ 	lv_bllog_more = lines;
+ }
++
++/* tulip (2051): DIAG lv:hz N [SECONDS] (bsd/dev/sweet_usb.c), on a thread of its own; then back to the rate before */
++extern "C" void sweet_fb_rate_diag(int hz, int secs);
++static thread_call_t lv_rate_call, lv_rate_back;
++
++static void
++lv_rate_work(thread_call_param_t p0, thread_call_param_t p1)
++{
++	AppleCLCD *fb = sweet_cons_fb;
++	if (fb != NULL) {
++		(void)fb->panelRate((uint32_t)(uintptr_t)p1);
++	}
++}
++
++void
++sweet_fb_rate_diag(int hz, int secs)
++{
++	static uint32_t before;
++	if (lv_rate_call == NULL) {
++		lv_rate_call = thread_call_allocate(lv_rate_work, NULL);
++		lv_rate_back = thread_call_allocate(lv_rate_work, NULL);
++	}
++	if (!thread_call_cancel(lv_rate_back)) {
++		before = lv_rate_now;           /* (not while a rate is on trial) */
++	}
++	thread_call_enter1(lv_rate_call, (thread_call_param_t)(uintptr_t)(uint32_t)hz);
++	if (secs > 0) {
++		uint64_t when;
++		clock_interval_to_deadline((uint32_t)secs, NSEC_PER_SEC, &when);
++		thread_call_enter1_delayed(lv_rate_back, (thread_call_param_t)(uintptr_t)before, when);
++	}
++}
+ #endif /* SWEET */
+ 
+ /* lavender (mk_m2sshown.py): is the surface on the panel? 1 pending, 2 shown, 4 replaced at the last vsync */
