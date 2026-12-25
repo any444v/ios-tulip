@@ -23,6 +23,9 @@ extern const mach_port_t kIOMasterPortDefault, kIOMainPortDefault;
 kern_return_t IOObjectRelease(io_object_t);
 typedef io_object_t io_registry_entry_t;
 const void *IORegistryEntryCreateCFProperty(io_registry_entry_t, const struct __CFString *key, const struct __CFAllocator *, IOOptionBits);
+kern_return_t IORegistryEntryCreateCFProperties(io_registry_entry_t, CFMutableDictionaryRef *, const struct __CFAllocator *, IOOptionBits);
+kern_return_t IORegistryEntrySetCFProperties(io_registry_entry_t, const void *);
+#define IO_OBJECT_NULL ((io_object_t)0)
 CFMutableDictionaryRef IOServiceMatching(const char *);
 io_service_t IOServiceGetMatchingService(mach_port_t, CFDictionaryRef);
 kern_return_t IOServiceOpen(io_service_t, task_port_t, uint32_t, io_connect_t *);

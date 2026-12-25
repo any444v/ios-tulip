@@ -293,7 +293,7 @@ index cbd82bd..c394ed7 100644
  	ud_guard_start();       /* lavender (mk_rebootguard.py) */
  	if (kernel_thread_start(ud_thread, NULL, &thread) == KERN_SUCCESS) {
 diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
-index f5faee7..4feba5c 100644
+index f5faee7..41f083c 100644
 --- a/iokit/Kernel/arm/SweetBattery.cpp
 +++ b/iokit/Kernel/arm/SweetBattery.cpp
 @@ -10,6 +10,8 @@
@@ -322,7 +322,7 @@ index f5faee7..4feba5c 100644
  	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
  	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
  	static bool readWord(unsigned address, uint16_t *value);
-@@ -61,6 +66,376 @@ private:
+@@ -61,6 +66,378 @@ private:
  };
  OSDefineMetaClassAndStructors(SweetBattery, IOPMPowerSource);
  
@@ -673,7 +673,9 @@ index f5faee7..4feba5c 100644
 +	if (d == NULL) {
 +		return kIOReturnBadArgument;
 +	}
++	/* (PowerUIAgent has the first, the Settings app the second) */
 +	if (!IOCurrentTaskHasEntitlement("com.apple.private.iokit.powersource-control") &&
++	    !IOCurrentTaskHasEntitlement("com.apple.powerui.smartcharging") &&
 +	    IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess) {
 +		IOLog("LV CHG: settings from a program that may not: refused\n");
 +		return kIOReturnNotPrivileged;
@@ -699,7 +701,7 @@ index f5faee7..4feba5c 100644
  bool
  SweetBattery::init(OSDictionary *dictionary)
  {
-@@ -95,6 +470,7 @@ SweetBattery::init(OSDictionary *dictionary)
+@@ -95,6 +472,7 @@ SweetBattery::init(OSDictionary *dictionary)
  		}
  	}
  	fLastMode = -1;
@@ -707,7 +709,7 @@ index f5faee7..4feba5c 100644
  	return true;
  }
  
-@@ -472,6 +848,22 @@ SweetBattery::pollLavender(void)
+@@ -472,6 +850,22 @@ SweetBattery::pollLavender(void)
  	sweet_batt_tenths_now = fTenths;
  	fDesign = 4000;
  	/* IOPMPowerSource: positive = into the battery */
@@ -730,7 +732,7 @@ index f5faee7..4feba5c 100644
  	publish(full ? 100 : percent, (unsigned)mv, -ma, external, external, charging, full, true, true);
  	if (logs++ % 30 == 0) {
  		IOLog("SWEET BATTERY: PM660 %u%% (msoc %u) %d mV %d mA %d.%d C charger %u usb %d\n", full ? 100 : percent, msoc, mv, -ma,
-@@ -549,8 +941,21 @@ SweetBattery::timerFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -549,8 +943,21 @@ SweetBattery::timerFired(OSObject *owner, IOTimerEventSource *sender)
  {
  	SweetBattery *self = OSDynamicCast(SweetBattery, owner);
  	if (self && self->fRunning) {
@@ -754,7 +756,7 @@ index f5faee7..4feba5c 100644
  	}
  }
  
-@@ -567,6 +972,23 @@ SweetBattery::start(IOService *provider)
+@@ -567,6 +974,23 @@ SweetBattery::start(IOService *provider)
  	(void)PE_parse_boot_argn("lv_battery", &lavender, sizeof(lavender));
  	fLavender = lavender != 0;
  	fReal = !fLavender && real == 1 && sweet_i2c1_init() == 0;

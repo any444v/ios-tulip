@@ -5,6 +5,8 @@ mkdir -p /var/jb/var/log 2>/dev/null
 exec >>/var/jb/var/log/tulip-jbinit.log 2>&1
 export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin
 echo "== $(date) tulip-jbinit, uid $(id -u)"
+# the charge limit, bypass and fast charging as set on the phone (userland/charging), before anything slow
+[ -x /var/jb/usr/libexec/lvcharge ] && /var/jb/usr/libexec/lvcharge
 if [ -f /var/jb/prep_bootstrap.sh ]; then
 	NO_PASSWORD_PROMPT=1 /var/jb/bin/sh /var/jb/prep_bootstrap.sh
 	echo "prep_bootstrap: $?"
