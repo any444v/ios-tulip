@@ -1,0 +1,45 @@
+#!/usr/bin/python3
+"""Stand-in for Apple's iig (it is part of Xcode only) when the kernel is built with the Command Line Tools.
+
+    iig --def NAME.iig --header NAME.h --impl NAME.iig.cpp ...     (as iokit/DriverKit/Makefile calls it)
+
+The header: the text of NAME.iig with each class replaced by what Apple's iig made of it, taken from the installed
+macOS SDK, the kernel's variant in Kernel.framework ($IIG_SDK). (It declares one method our
+xnu does not have yet, IOService::SetPowerOverride: not virtual, and nothing calls it.)
+NAME.iig.cpp only names the file: tools/vmbuild/cc puts the object of a build with the real iig in its place.
+"""
+import os
+import re
+import sys
+
+args = dict(zip(sys.argv[1:sys.argv.index("--")][::2], sys.argv[2:sys.argv.index("--")][::2]))
+source, name = open(args["--def"]).read(), os.path.basename(args["--def"])[:-4]
+sdk = open(f"{os.environ['IIG_SDK']}/System/Library/Frameworks/Kernel.framework/Headers/DriverKit/{name}.h").read()
+
+
+def generated(cls):
+    m = re.search(r"/\* generated class %s [^\n]*\*/\n(.*?)\n#endif /\* !__DOCUMENTATION__ \*/" % cls, sdk, re.S)
+    if not m:
+        sys.exit(f"iig: {name}: the SDK's header has no class {cls}")
+    return m[1]
+
+
+def one_class(m):
+    # an extension's methods are among the class's own; OSMetaClassBase is only told to iig (#if __IIG)
+    return "" if m["ext"] or m["name"] == "OSMetaClassBase" else "\n/* generated class %s */\n%s\n" % (m["name"], generated(m["name"]))
+
+
+plain = re.sub(r"/\*.*?\*/", lambda m: re.sub(r"[^\n]", " ", m[0]), source, flags=re.S)
+out, at = [], 0
+for m in re.finditer(r"^class (?:(?:NATIVE|KERNEL|LOCAL|IIG_\w+) )*(?P<ext>EXTENDS \(\w+\) )?(?P<name>\w+)[^;{]*\{.*?^\};",
+                     plain, re.S | re.M):
+    out += [source[at:m.start()], one_class(m)]
+    at = m.end()
+out.append(source[at:])
+text = re.sub(r"(#include <DriverKit/\w+)\.iig>", r"\1.h>  /* .iig include */", "".join(out))
+left = re.findall(r"/\* source class (\w+) ", sdk)
+missing = [c for c in left if f"/* generated class {c} */" not in text]
+if missing:
+    sys.exit(f"iig: {name}: classes not placed: {missing}")
+open(args["--header"], "w").write(f"/* {name}.iig, its classes as in {os.path.basename(os.environ['IIG_SDK'])} */\n" + text)
+open(args["--impl"], "w").write(f'#error "{name}.iig.cpp: tools/vmbuild/cc has the object"\n')

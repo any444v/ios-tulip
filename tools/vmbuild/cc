@@ -1,0 +1,13 @@
+#!/bin/bash
+# cc COMPILER ARGS...: xnu's makefiles call this as $CCACHE. ccache, but for the *.iig.cpp files: their objects come from
+# $IIG_OBJECTS (a build with the real iig; the .iig files are Apple's, no patch of ours touches them).
+out=; in=; prev=
+for a; do
+	case $a in *.iig.cpp) in=${a##*/};; esac
+	[ "$prev" = -o ] && out=$a
+	prev=$a
+done
+if [ -n "$in" ] && [ -n "$out" ]; then
+	exec cp "$IIG_OBJECTS/${in%.cpp}.cpo" "$out"
+fi
+exec "$CCACHE_BIN" "$@"

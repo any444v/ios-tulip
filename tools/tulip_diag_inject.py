@@ -166,4 +166,5 @@ assert "sw_in != jk_plugged" in Path("iokit/Kernel/arm/TopazAudio.cpp").read_tex
 assert "ud_map(uint64_t addr)" in Path("bsd/dev/sweet_usb.c").read_text(), "2054 peek mappings missing!"
 assert "scan_send_start(api_scan_freqs, api_scan_n, api_scan_dwell)" in Path("iokit/Kernel/arm/TopazModem.cpp").read_text(), "2055 scan channels missing!"
 assert "tc_policy();" in Path("iokit/Kernel/arm/SweetBattery.cpp").read_text(), "2056 charger missing!"
-print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2056 (dual boot)")
+assert "tc_kind(st, port)" in Path("iokit/Kernel/arm/SweetBattery.cpp").read_text(), "2057 Quick Charge missing!"
+print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2057 (dual boot)")

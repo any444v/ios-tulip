@@ -1,0 +1,61 @@
+#!/bin/bash
+# Stand-in for the four xcodebuild calls of darwin-xnu-build's build.sh, for a Mac with the Command Line Tools only.
+# The files and flags are those Xcode 16.0 used in CI (its log, and the projects' xcconfig files).
+set -euo pipefail
+for a; do case $a in *=*) export "${a%%=*}=${a#*=}";; esac; done
+O=$OBJROOT/vm; mkdir -p "$O" "$DSTROOT"
+J=$(sysctl -n hw.ncpu)
+export SDKROOT=${IIG_SDK:-$(xcrun --sdk macosx --show-sdk-path)}
+# compile DIR FLAGS... < sources: each to DIR/NAME.o
+compile() {
+	export D=$1; shift; mkdir -p "$D"; printf '%s\n' "$@" > "$D/flags"
+	xargs -P "$J" -n 1 sh -c 'case $1 in *.cpp) c="clang++ -std=gnu++11";; *) c="clang -std=gnu11";; esac
+		exec $c @"$D/flags" -w -c "$1" -o "$D/$(basename "${1%.*}").o"' _
+}
+case $PWD in
+*/bootstrap_cmds)
+	T=migcom.tproj
+	bison -y -d -o "$O/y.tab.c" $T/parser.y
+	lex -o "$O/lexxer.yy.c" $T/lexxer.l
+	{ ls $T/*.c | grep -v /handler.c; ls "$O"/*.c; } | compile "$O/o" -Os -I$T -I"$O" "-DMIG_VERSION=\\\"$RC_ProjectNameAndSourceVersion\\\""
+	mkdir -p "$DSTROOT/usr/bin" "$DSTROOT/usr/libexec"
+	clang -o "$DSTROOT/usr/libexec/migcom" "$O"/o/*.o
+	install -m 755 $T/mig.sh "$DSTROOT/usr/bin/mig";;
+*/dtrace)
+	inc=(-Iinclude); while read -r d; do inc+=(-isystem "$d"); done < <(find compat/opensolaris -type d; echo include)
+	inc+=(-Ilib/libelf -Ilib/libdwarf -Ilib/libdwarf/cmplrs -Ilib/libctf/common -Itools/ctfconvert)
+	fl=(-Os -DDWARF_SIMPLE_MALLOC -DNDEBUG=1 -fno-exceptions "${inc[@]}")
+	ls lib/libelf/*.c | compile "$O/elf" "${fl[@]}"
+	ls lib/libdwarf/*.c | grep -v malloc_check.c | compile "$O/dwarf" "${fl[@]}"
+	ls lib/libctf/common/*.c | compile "$O/ctf" "${fl[@]}"
+	{ ls tools/ctfconvert/*.c tools/ctfconvert/*.cpp | grep -v compare.c; echo compat/opensolaris/darwin_shim.c; } |
+		compile "$O/tools" "${fl[@]}"
+	mkdir -p "$DSTROOT/usr/local/bin"
+	for t in ctfconvert ctfmerge ctfdump; do
+		m=$t; [ $t = ctfdump ] && m=dump
+		o=$(ls "$O"/tools/*.o | grep -vE "/(ctfconvert|ctfmerge|dump)\.o$")
+		clang++ -dead_strip -o "$DSTROOT/usr/local/bin/$t" "$O/tools/$m.o" $o "$O"/ctf/*.o "$O"/dwarf/*.o "$O"/elf/*.o -lz
+	done;;
+*/libsyscall)
+	# the kernel needs none of these but os/proc.h (build.sh looks for it); mig's user headers are left out
+	U=$DSTROOT/usr/include L=$DSTROOT/usr/local/include
+	mkdir -p "$U/os" "$L/os"
+	cp wrappers/spawn/spawn.h wrappers/libproc/libproc.h wrappers/gethostuuid.h "$U"
+	cp wrappers/spawn/spawn_private.h wrappers/libproc/libproc_private.h wrappers/libproc/libproc_internal.h \
+		wrappers/gethostuuid_private.h wrappers/_libkernel_init.h "$L"
+	cp os/tsd.h os/thread_self_restrict.h "$L/os"
+	cp os/proc.h "$U/os";;
+*/libdispatch)
+	K=$FAKEROOT_DIR/System/Library/Frameworks/Kernel.framework
+	x=$(grep '^GCC_PREPROCESSOR_DEFINITIONS' xcodeconfig/libfirehose_kernel.xcconfig | tr ' ' '\n' | grep '=[0-9]' | sed 's/^/-D/')
+	mkdir -p "$DSTROOT/usr/local/lib/kernel" "$DSTROOT/usr/local/include/kernel/os"
+	unifdef -DKERNEL=1 -DOS_FIREHOSE_SPI=1 -DOS_VOUCHER_ACTIVITY_SPI_TYPES=1 -UOS_VOUCHER_ACTIVITY_SPI \
+		os/firehose_buffer_private.h > "$DSTROOT/usr/local/include/kernel/os/firehose_buffer_private.h" || [ $? = 1 ]
+	clang -arch arm64 -std=gnu11 -Os $x $OTHER_CFLAGS -w -I. -Isrc -I"$K/PrivateHeaders" \
+		-I"$SDKROOT/System/Library/Frameworks/Kernel.framework/Headers" \
+		-I"$FAKEROOT_DIR/usr/local/include/os" -I"$FAKEROOT_DIR/usr/local/include/firehose" -I"$FAKEROOT_DIR/usr/local/include" \
+		-mmacosx-version-min=13.0 -g -c src/firehose/firehose_buffer.c -o "$O/firehose_buffer.o"
+	libtool -static -D -o "$DSTROOT/usr/local/lib/kernel/liblibfirehose_kernel.a" "$O/firehose_buffer.o";;
+*)
+	echo "tools/vmbuild/xcodebuild: not known here: $PWD $*" >&2; exit 1;;
+esac
