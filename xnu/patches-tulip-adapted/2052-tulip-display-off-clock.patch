@@ -1,0 +1,427 @@
+tulip 2052: 300 MHz with the CPU PLLs off while the display is off
+
+With the display off both clusters stood at their lowest step, 1113 MHz, with their PLLs running, and every short piece of work took the
+Gold cores to 2208 MHz for a third of a second. Now a cluster with nothing to do goes to GPLL0 / 2 = 300 MHz and its own PLL is stopped
+(the idea and the divider: EminT01's 2018-tulip-300mhz-uv-gradual). The rails keep the voltage of 1113 MHz: the lower voltages of that
+patch are a matter of the single chip and are not taken. By hand, over lv:poke, on an idle phone: 515 -> 470 mW from the battery.
+
+It is not a fixed clock. A core busy for a second takes its cluster to 1113 MHz, a second more hands it to the governor as with the
+display on, up to 1747 MHz. The side button, a touch and the display coming on go to the top at once, so waking up is not slower. Not
+while the camera streams nor under a range pinned with lv:gold.
+
+Bluetooth's quiet line is looked at every 100 ms in place of 10 with the display off (EminT01's 2021); flow control holds the chip.
+
+Boot-args: lv_cpu_off=0 as before, lv_cpu_off_max (L, 91), lv_cpu_off_hold (rounds of 100 ms, 10). LVF and LVS lines begin with the time at
+300 MHz.
+
+diff --git a/iokit/Kernel/arm/LavenderBT.cpp b/iokit/Kernel/arm/LavenderBT.cpp
+index eeb8cd7..b63d2f5 100644
+--- a/iokit/Kernel/arm/LavenderBT.cpp
++++ b/iokit/Kernel/arm/LavenderBT.cpp
+@@ -145,6 +145,7 @@ bt_uart_baud(uint32_t code)
+ static int bt_rx_wake;
+ static volatile bool bt_tx_kick;
+ static uint32_t bt_idle_ms = 10;
++extern "C" volatile uint32_t lv_gpu_scr_off;    /* TopazRpm.cpp: the display is off */
+ 
+ static void
+ bt_put(const uint8_t *p, uint32_t n)
+@@ -947,7 +948,9 @@ bt_serve(void)
+ 			}
+ 			if (bt_idle_ms > 1 && have == 0 && idle_ms >= 200) {
+ 				/* mk_btidle.py: quiet for 200 passes - flow control holds the chip, wait longer */
+-				assert_wait_timeout((event_t)&bt_rx_wake, THREAD_UNINT, bt_idle_ms, 1000 * NSEC_PER_USEC);
++				/* tulip (2052): ten times a second is enough with the display off (EminT01's 2021) */
++				assert_wait_timeout((event_t)&bt_rx_wake, THREAD_UNINT, lv_gpu_scr_off != 0 ? 100u : bt_idle_ms,
++				    1000 * NSEC_PER_USEC);
+ 				thread_block(THREAD_CONTINUE_NULL);
+ 			} else {
+ 				IOSleep(1);
+diff --git a/iokit/Kernel/arm/LavenderMetrics.cpp b/iokit/Kernel/arm/LavenderMetrics.cpp
+index 8f99181..3a1338a 100644
+--- a/iokit/Kernel/arm/LavenderMetrics.cpp
++++ b/iokit/Kernel/arm/LavenderMetrics.cpp
+@@ -259,6 +259,36 @@ gold_source(uint32_t src)
+ 	}
+ }
+ 
++/*
++ * tulip (2052): a cluster on GPLL0 / 2 (300 MHz) with its own PLL stopped: the display-off clock (the idea and the divider are
++ * EminT01's 2018; the rails keep the voltage of 1113 MHz here). Both clusters' blocks have the same layout. The PLL's L register
++ * then says 16, so that whoever reads it sees about the right clock. false = the source did not switch, the PLL is left running.
++ */
++#define LV_L_HALF           16u
++
++static bool
++lv_half_clock(volatile uint32_t *rcg, volatile uint32_t *pll)
++{
++	const uint32_t was = rcg[0x54 / 4];
++
++	rcg[0x54 / 4] = (was & ~0x71fu) | (GOLD_SRC_GPLL0 << 8) | 3u;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	rcg[0x50 / 4] = 3;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	for (int n = 0; (rcg[0x50 / 4] & 1) && n < 100000; n++) {
++	}
++	if (rcg[0x50 / 4] & 1) {
++		rcg[0x54 / 4] = was;
++		__asm__ volatile ("dsb sy" ::: "memory");
++		return false;
++	}
++	pll[0] = 0;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	pll[1] = LV_L_HALF;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	return true;
++}
++
+ #if defined(TOPAZ_4K) || defined(TOPAZ_MIXED)   /* lavender (mk_mixsilver.py) */
+ /*
+  * lavender (mk_silverclock.py): the Silver cluster's clock, as gold_set_how() does it for Gold. RCG at
+@@ -292,7 +322,7 @@ silver_load(unsigned pct[4])
+ 	}
+ }
+ #endif
+-static void silver_set(uint32_t l);
++static bool silver_set(uint32_t l);
+ static bool sv_quiet;                           /* (mk_silverdvfs.py: the governor's steps are not logged one by one) */
+ static void sv_manual(void);
+ /*
+@@ -336,7 +366,8 @@ lv_silver_set_l(uint32_t l)
+ 	return 0;
+ }
+ 
+-static void
++/* false = the clock is where it was (or, when the PLL did not lock, on XO) */
++static bool
+ silver_set(uint32_t l)
+ {
+ 	/* mapped once: a mapping is permanent, and the governor (mk_silverdvfs.py) comes here many times a minute */
+@@ -344,16 +375,24 @@ silver_set(uint32_t l)
+ 	if (rcg == NULL) {
+ 		rcg = (volatile uint32_t *)ml_io_map(SILVER_RCG_PA, 0x1000);
+ 	}
+-	if (rcg == NULL || pll_silver == NULL || l < 58 || l > 105) {
++	if (rcg == NULL || pll_silver == NULL || (l < 58 && l != LV_L_HALF) || l > 105) {
+ 		IOLog("LV SILVER: L %u not set (no mapping or out of 58..96)\n", l);
+-		return;
++		return false;
+ 	}
+ 	l = silver_clamp(l);                    /* tulip: SDM636 limit */
+ 	uint32_t cfg = rcg[0x54 / 4], was = pll_silver[1] & 0xffff, src = (cfg >> 8) & 7;
+ 	/* Gold's RCG takes its PLL as source 3, Silver's as 5 (run k8d: cfg 0x501 at 1382 MHz) */
++	static uint32_t pll_src;                                /* tulip (2052): what to go back to from GPLL0 / 2 */
++	if (pll_src != 0 && was == LV_L_HALF && src == GOLD_SRC_GPLL0) {
++		src = pll_src;
++	}
+ 	if (src != 3 && src != 5) {
+ 		IOLog("LV SILVER: rcg cfg %#x is not on the PLL: left alone (L %u)\n", cfg, was);
+-		return;
++		return false;
++	}
++	if (l == LV_L_HALF) {
++		pll_src = src;
++		return lv_half_clock(rcg, pll_silver);
+ 	}
+ 	rcg[0x54 / 4] = (cfg & ~0x71fu) | 1u;                    /* XO (source 0) while the PLL relocks */
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+@@ -388,6 +427,7 @@ silver_set(uint32_t l)
+ 		IOLog("LV SILVER: L %u -> %u (%u MHz): %s, rcg cfg %#x\n", was, l, l * 192 / 10,
+ 		    locked ? "set" : "PLL DID NOT LOCK, Silver left on XO (19.2 MHz)", rcg[0x54 / 4]);
+ 	}
++	return locked;
+ }
+ #endif
+ 
+@@ -421,6 +461,10 @@ gold_set_how(uint32_t l, bool fast)
+ 	}
+ 	IOLockLock(lock);
+ 	was = pll_gold[1] & 0xffff;
++	if (l == LV_L_HALF) {                           /* tulip (2052) */
++		r = lv_half_clock(gold_rcg, pll_gold) ? 0 : -3;
++		goto done;
++	}
+ 	gold_source(GOLD_SRC_GPLL0);
+ 	pll_gold[0] = 0;
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+@@ -441,13 +485,14 @@ gold_set_how(uint32_t l, bool fast)
+ 	} else {
+ 		r = -2;
+ 	}
++done:
+ 	IOLockUnlock(lock);
+ 	if (fast && r == 0) {
+ 		return 0;
+ 	}
+ 	core_measure();
+ 	IOLog("LV GOLD: L %u -> %u (%u MHz): %s, measured %u %u %u %u kHz\n", was, l, l * 192 / 10,
+-	    r == 0 ? "set" : "PLL DID NOT LOCK, cores on GPLL0", core[0].khz, core[1].khz, core[2].khz, core[3].khz);
++	    r == 0 ? "set" : r == -3 ? "GPLL0 / 2 NOT TAKEN" : "PLL DID NOT LOCK, cores on GPLL0", core[0].khz, core[1].khz, core[2].khz, core[3].khz);
+ 	return r;
+ }
+ 
+@@ -497,6 +542,52 @@ lv_gold_l_now(void)
+ }
+ static IOLock *cd_lock;
+ static int cd_event;
++
++/*
++ * tulip (2052): the display off: 300 MHz (LV_L_HALF) for both clusters. Measured by hand with nothing going on: 515 -> 470 mW from
++ * the battery, at the same voltage. It is not a hard limit: a core busy for a second takes its cluster to 1113 MHz, one more second
++ * hands it to the governor as with the display on, up to lv_cpu_off_max (1747 MHz: more costs twice the energy for the same work,
++ * and nobody looks). A touch, the side button and the display coming on go to the top at once. lv_cpu_off=0: as before.
++ */
++extern "C" volatile uint32_t lv_gpu_scr_off;    /* TopazRpm.cpp (lavender_ddr_screen) */
++static uint32_t cd_off = 1, cd_off_max = 91, cd_off_hold = 10;
++static bool cd_off_now;                         /* this round */
++
++/* the step for a cluster at cur; want = the governor's own choice; streak: > 0 busy rounds, < 0 calm ones */
++static uint32_t
++cd_off_step(uint32_t cur, uint32_t want, uint32_t top, bool sampled, int32_t *streak)
++{
++	if (cur > cd_step[0]) {                         /* the governor brings it down to 1113 MHz first */
++		*streak = 0;
++		return want;
++	}
++	if (!sampled) {
++		return cur;
++	}
++	const bool half = cur < cd_step[0];
++	if (top >= cd_up) {
++		*streak = *streak > 0 ? *streak + 1 : 1;
++		if (*streak < (int32_t)cd_off_hold) {
++			return cur;
++		}
++		*streak = 0;
++		return half ? cd_step[0] : want;
++	}
++	if (half) {
++		*streak = 0;
++		return cur;
++	}
++	if (cur * top / cd_up > LV_L_HALF * 3 / 4) {    /* 300 MHz would be busy again: stay */
++		*streak = 0;
++		return cur;
++	}
++	*streak = *streak < 0 ? *streak - 1 : -1;
++	if (*streak > -(int32_t)cd_hold) {
++		return cur;
++	}
++	*streak = 0;
++	return LV_L_HALF;
++}
+ static bool quiet;                              /* lv_metrics=0: no lines, the guard still runs */
+ 
+ /* ---- the Gold rail, PM660 S2 + S3 (xnu/src/mk_cpuvolt.py) ---- */
+@@ -768,6 +859,8 @@ sv_rd(unsigned reg)
+ 	return ((uint32_t)hi << 8) | lo;
+ }
+ 
++static uint64_t sv_at_half;                     /* tulip (2052): time at 300 MHz */
++
+ static uint32_t
+ sv_mv_for(uint32_t l)
+ {
+@@ -848,7 +941,10 @@ sv_go(uint32_t l)
+ 		}
+ 		IODelay(500);
+ 	}
+-	silver_set(l);
++	if (!silver_set(l) && l == LV_L_HALF) {         /* tulip (2052): not taken: never again, the clock is as it was */
++		cd_off = 0;
++		return;
++	}
+ 	lv_silver_l_now = l;
+ 	sv_ups += l > sv_cur;
+ 	sv_downs += l < sv_cur;
+@@ -933,6 +1029,10 @@ sv_turn(bool sampled, bool touch, uint64_t now, uint64_t second_abs)
+ 		return;
+ 	}
+ 	for (unsigned i = 0; i < SV_STEPS; i++) {
++		if (sv_cur < sv_step[0]) {
++			sv_at_half += now - sv_last;
++			break;
++		}
+ 		if (sv_step[i] >= sv_cur || i == SV_STEPS - 1) {
+ 			sv_at[i] += now - sv_last;
+ 			break;
+@@ -941,18 +1041,20 @@ sv_turn(bool sampled, bool touch, uint64_t now, uint64_t second_abs)
+ 	sv_last = now;
+ 
+ 	uint32_t want = sv_cur;
++	const uint32_t most = cd_off_now && cd_off_max < sv_max ? cd_off_max : sv_max;  /* tulip (2052) */
++	static int32_t streak;
+ 	if (touch) {
+ 		want = sv_max;
+ 		sv_below = 0;
+ 	} else if (sampled) {
+ 		if (sv_top >= cd_up) {
+-			want = sv_max;
++			want = most;
+ 			sv_below = 0;
+ 		} else {
+-			uint32_t need = sv_cur * sv_top / cd_up, to = sv_max;
++			uint32_t need = sv_cur * sv_top / cd_up, to = most;
+ 			for (unsigned i = 0; i < SV_STEPS; i++) {
+ 				if (sv_step[i] >= need && sv_step[i] >= sv_min) {
+-					to = sv_step[i] < sv_max ? sv_step[i] : sv_max;
++					to = sv_step[i] < most ? sv_step[i] : most;
+ 					break;
+ 				}
+ 			}
+@@ -966,18 +1068,27 @@ sv_turn(bool sampled, bool touch, uint64_t now, uint64_t second_abs)
+ 			}
+ 		}
+ 	}
++	if (cd_off_now) {
++		want = cd_off_step(sv_cur, want, sv_top, sampled, &streak);
++	} else {
++		streak = 0;
++		if (want < sv_step[0]) {
++			want = sv_min;                  /* (the display is on again) */
++		}
++	}
+ 	if (want != sv_cur) {
+ 		sv_go(want);
+ 	}
+ 	if (now - sv_said >= second_abs) {
+-		uint64_t all = sv_at[0] + sv_at[1] + sv_at[2] + sv_at[3] + sv_at[4], ns = 0;
++		uint64_t all = sv_at_half + sv_at[0] + sv_at[1] + sv_at[2] + sv_at[3] + sv_at[4], ns = 0;
+ 		absolutetime_to_nanoseconds(now - sv_said, &ns);
+ 		if (!quiet && all != 0) {
+-			IOLog("LVS %llu ms: 1113 %llu%% 1401 %llu%% 1747 %llu%% 1843 %llu%% 2016 %llu%% | %u ups %u downs | top %u%% | %u mV %s acc %u\n", ns / 1000000,
+-			    sv_at[0] * 100 / all, sv_at[1] * 100 / all, sv_at[2] * 100 / all, sv_at[3] * 100 / all, sv_at[4] * 100 / all, sv_ups, sv_downs, sv_top,
++			IOLog("LVS %llu ms: 300 %llu%% 1113 %llu%% 1401 %llu%% 1747 %llu%% 1843 %llu%% 2016 %llu%% | %u ups %u downs | top %u%% | %u mV %s acc %u\n", ns / 1000000,
++			    sv_at_half * 100 / all, sv_at[0] * 100 / all, sv_at[1] * 100 / all, sv_at[2] * 100 / all, sv_at[3] * 100 / all, sv_at[4] * 100 / all, sv_ups, sv_downs, sv_top,
+ 			    sv_volt ? sv_now_mv : sv_boot_mv, sv_apc ? "apc" : "mx", sv_lvl);
+ 		}
+ 		bzero(sv_at, sizeof(sv_at));
++		sv_at_half = 0;
+ 		sv_ups = sv_downs = 0;
+ 		sv_said = now;
+ 	}
+@@ -1059,7 +1170,7 @@ cd_budget(uint32_t gold, uint64_t ns)
+ #if defined(TOPAZ_4K) || defined(TOPAZ_MIXED)
+ 	silver = sv_sum;
+ #endif
+-	pkg_now_mw = 100 + (gold > 20 ? 150 : 0) + gold * core[at] / 100 + silver * 160 / 100 + lv_gpu_mw_now();
++	pkg_now_mw = 100 + (gold > 20 ? 150 : 0) + gold * (cd_cur < cd_step[0] ? 65u : core[at]) / 100 + silver * 160 / 100 + lv_gpu_mw_now();
+ 	if (allowed >= 20000) {
+ 		pkg_left_mj = (int32_t)pkg_burst_mj;
+ 		gold_cap_ios = pkg_hi;
+@@ -1092,7 +1203,8 @@ static void
+ cpu_dvfs_thread(__unused void *arg, __unused wait_result_t w)
+ {
+ 	uint32_t lb[LVM_CPUS] = {}, la[LVM_CPUS] = {}, below = 0, top = 0, ups = 0, downs = 0, boosts = 0;
+-	uint64_t at[CD_STEPS] = {}, period_abs, touch_abs, second_abs;
++	uint64_t at[CD_STEPS] = {}, at_half = 0, period_abs, touch_abs, second_abs;
++	int32_t streak = 0;                     /* tulip (2052) */
+ 	uint64_t last = mach_absolute_time(), said = last, load_at = 0;
+ 	bool failed_said = false;
+ 
+@@ -1113,6 +1225,10 @@ cpu_dvfs_thread(__unused void *arg, __unused wait_result_t w)
+ 
+ 		uint64_t now = mach_absolute_time();
+ 		for (unsigned i = 0; i < CD_STEPS; i++) {
++			if (cd_cur < cd_step[0]) {
++				at_half += now - last;
++				break;
++			}
+ 			if (cd_step[i] >= cd_cur || i == CD_STEPS - 1) {
+ 				at[i] += now - last;
+ 				break;
+@@ -1161,6 +1277,11 @@ cpu_dvfs_thread(__unused void *arg, __unused wait_result_t w)
+ 			limit = gold_cap_bat;                   /* (mk_vbatguard.py) */
+ 		}
+ 		bool touch = cd_touch_abs != 0 && now - cd_touch_abs < touch_abs;
++		/* tulip (2052): not under a range pinned from outside, not while the camera works */
++		cd_off_now = cd_off != 0 && lv_gpu_scr_off != 0 && !touch && cd_min < cd_max && !lv_cam_streaming();
++		if (cd_off_now && limit > cd_off_max) {
++			limit = cd_off_max;
++		}
+ #if defined(TOPAZ_4K) || defined(TOPAZ_MIXED)
+ 		lavender_ddr_load(!touch && top < 40 && sv_top < 40);   /* tulip: the DRAM clock, before the cores' */
+ #endif
+@@ -1198,6 +1319,11 @@ cpu_dvfs_thread(__unused void *arg, __unused wait_result_t w)
+ 		if (want > limit) {
+ 			want = limit;
+ 		}
++		if (cd_off_now) {
++			want = cd_off_step(cd_cur, want, top, sampled, &streak);
++		} else {
++			streak = 0;
++		}
+ 		if (want != cd_cur) {
+ 			if (cv_gold_step(cd_cur, want) == 0) {
+ 				ups += want > cd_cur;
+@@ -1209,24 +1335,28 @@ cpu_dvfs_thread(__unused void *arg, __unused wait_result_t w)
+ 				IOLog("LVF: a step to L %u failed (see LV GOLD)\n", want);
+ 				cd_cur = pll_gold[1] & 0xffff;
+ 			}
++			if (want == LV_L_HALF && cd_cur != LV_L_HALF) {
++				cd_off = 0;                     /* tulip (2052): not taken: never again */
++			}
+ 		}
+ #if defined(TOPAZ_4K) || defined(TOPAZ_MIXED)
+ 		sv_turn(sampled, touch, now, second_abs);       /* lavender: mk_silverdvfs.py */
+ #endif
+ 		if (now - said >= second_abs) {
+-			uint64_t all = 0, ns = 0;
++			uint64_t all = at_half, ns = 0;
+ 			for (unsigned i = 0; i < CD_STEPS; i++) {
+ 				all += at[i];
+ 			}
+ 			absolutetime_to_nanoseconds(now - said, &ns);
+ 			if (!quiet && all != 0) {
+-				IOLog("LVF %llu ms: 1113 %llu%% 1401 %llu%% 1747 %llu%% 1958 %llu%% 2150 %llu%% 2208 %llu%% 2457 %llu%% | %u ups %u downs "
+-				    "%u touch | top %u%% cap %u | %u mV %s acc %u | %u mW of %u, %d mJ left, cap %u\n", ns / 1000000, at[0] * 100 / all, at[1] * 100 / all, at[2] * 100 / all,
++				IOLog("LVF %llu ms: 300 %llu%% 1113 %llu%% 1401 %llu%% 1747 %llu%% 1958 %llu%% 2150 %llu%% 2208 %llu%% 2457 %llu%% | %u ups %u downs "
++				    "%u touch | top %u%% cap %u | %u mV %s acc %u | %u mW of %u, %d mJ left, cap %u\n", ns / 1000000, at_half * 100 / all, at[0] * 100 / all, at[1] * 100 / all, at[2] * 100 / all,
+ 				    at[3] * 100 / all, at[4] * 100 / all, at[5] * 100 / all, at[6] * 100 / all, ups, downs, boosts, top, (uint32_t)gold_cap,
+ 				    cv_on ? cv_now : cv_read(0, 0x40), cv_apc ? "apc" : "mx", cv_lvl, pkg_now_mw,
+ 				    pkg_mw > 99999 ? 99999 : (uint32_t)pkg_mw, pkg_left_mj, (uint32_t)gold_cap_ios);
+ 			}
+ 			bzero(at, sizeof(at));
++			at_half = 0;
+ 			ups = downs = boosts = 0;
+ 			said = now;
+ 		}
+@@ -1247,6 +1377,10 @@ cpu_dvfs_start(void)
+ 	(void)PE_parse_boot_argn("lv_cpu_dvfs_up", &cd_up, sizeof(cd_up));
+ 	(void)PE_parse_boot_argn("lv_cpu_dvfs_hold", &cd_hold, sizeof(cd_hold));
+ 	(void)PE_parse_boot_argn("lv_cpu_touch_ms", &cd_touch_ms, sizeof(cd_touch_ms));
++	(void)PE_parse_boot_argn("lv_cpu_off", &cd_off, sizeof(cd_off));                /* tulip (2052) */
++	(void)PE_parse_boot_argn("lv_cpu_off_max", &cd_off_max, sizeof(cd_off_max));
++	(void)PE_parse_boot_argn("lv_cpu_off_hold", &cd_off_hold, sizeof(cd_off_hold));
++	cd_off_max = cd_off_max < cd_step[0] ? cd_step[0] : cd_off_max;
+ 	(void)PE_parse_boot_argn("lv_cpu_min_l", &cd_min, sizeof(cd_min));
+ 	(void)PE_parse_boot_argn("lv_cpu_max_l", &cd_max, sizeof(cd_max));
+ 	(void)PE_parse_boot_argn("lv_cpu_cam_l", &cd_cam, sizeof(cd_cam));     /* (mk_cpucam.py) */
+diff --git a/iokit/Kernel/arm/TopazRpm.cpp b/iokit/Kernel/arm/TopazRpm.cpp
+index b1ba9aa..83fa1f2 100644
+--- a/iokit/Kernel/arm/TopazRpm.cpp
++++ b/iokit/Kernel/arm/TopazRpm.cpp
+@@ -406,7 +406,8 @@ extern "C" volatile uint32_t lv_gpu_now_mhz;    /* the gfx3d clock now (Lavender
+ volatile uint32_t lv_gpu_now_mhz = 300;
+ static uint32_t lv_gpu_hi_mhz = 647;            /* lv_gpu_hi: the governor's top clock (mk_gpu647default.py, after 1187) */
+ /* lavender (mk_gpurail.py): the display is off (lavender_ddr_screen) -> the governor takes the CX votes down */
+-static volatile uint32_t lv_gpu_scr_off;
++extern "C" volatile uint32_t lv_gpu_scr_off;    /* tulip (2052): the processors' governor and Bluetooth look at it too */
++volatile uint32_t lv_gpu_scr_off;
+ static uint32_t lv_gpu_off = 3, lv_gpu_off_lvl = 0x100, lv_gpu_boot_lvl, lv_gpu_cx_min = 780;
+ static bool lv_gpu_rail_low, lv_gpu_pll_stopped;
+ static bool lv_gpu_pll_ok;                      /* GPU PLL0 runs at 2 x lv_gpu_hi_mhz */
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index c6365fe..0fc5f89 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -1153,6 +1153,9 @@ sweet_hid_key(int key, int down)
+ 		kHIDUsage_Csmr_VolumeDecrement, kHIDUsage_Csmr_Menu,
+ 	};
+ 
++	if (down != 0 && (key == 0 || key == 3)) {
++		lv_cpu_touch();                         /* tulip (2052): the display may be off, the clocks at 300 MHz */
++	}
+ 	if (gSweetButtons && key >= 0 && key < (int)(sizeof(usages) / sizeof(usages[0]))) {
+ 		gSweetButtons->key(usages[key], down != 0);
+ 	}

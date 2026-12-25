@@ -1,0 +1,72 @@
+tulip 2053: the 3.5 mm jack: the switch's level as well as its interrupt
+
+A plug was seen only by the interrupt status of the mechanical switch (F010 bit 7). When that edge was missed, the headphones stayed unseen.
+EminT01's change to 1277 (5647bb4) reads the switch's level too (F159 bit 4, SWCH_LEVEL_REMOVE in Linux's wcd-mbhc). Here with two guards: the
+level counts only in two reads running and with the detector enabled, because a codec reset clears the block and the bit then reads as a plug;
+and it may tell the removal only after it has followed the insertion. F010 bit 6, the electrical detection, is not used as an edge.
+
+diff --git a/iokit/Kernel/arm/TopazAudio.cpp b/iokit/Kernel/arm/TopazAudio.cpp
+index 39ae649..7084bfd 100644
+--- a/iokit/Kernel/arm/TopazAudio.cpp
++++ b/iokit/Kernel/arm/TopazAudio.cpp
+@@ -3418,6 +3418,8 @@ static bool jk_armed, jk_plugged, jk_dead, jk_tone_done;
+ static int jk_kind;                                     /* 0 none, 1 headphones, 2 headset, 3 high-impedance */
+ static int jk_btn = -1;
+ static uint8_t jk_rt;
++static uint8_t jk_el = 0x10;                            /* tulip (2053): F159, bit 4 = the switch says no plug */
++static bool jk_level_ok;                                /* that bit has followed a plug in: it may tell the removal */
+ static uint32_t jk_raw_lines;
+ static uint64_t jk_next, jk_check, jk_decide, jk_events_t0, jk_hold;
+ static uint32_t jk_events;
+@@ -3534,23 +3536,34 @@ jk_poll(void)
+ 			LOG("LVJACK: re-armed after a codec reset (%s)", jk_plugged ? "plug in" : "no plug");
+ 		}
+ 	}
+-	int r = mic_pr(0xF010);
+-	if (r < 0) {
++	int r = mic_pr(0xF010), el = mic_pr(0xF159);
++	if (r < 0 || el < 0) {
+ 		return;
+ 	}
+-	uint8_t rt = (uint8_t)r, was = jk_rt;
++	uint8_t rt = (uint8_t)r, was = jk_rt, el_was = jk_el;
+ 	jk_rt = rt;
+-	if (rt != was && jk_raw_lines < 40) {
++	jk_el = (uint8_t)el;
++	if ((rt != was || jk_el != el_was) && jk_raw_lines < 40) {
+ 		jk_raw_lines++;
+-		LOG("LVJACK: rt %02x -> %02x, elect %02x, btn %02x", was, rt, mic_pr(0xF159) & 0xFF, mic_pr(0xF158) & 0xFF);
+-	}
+-	if ((rt & 0x80) && ms() >= jk_hold) {
++		LOG("LVJACK: rt %02x -> %02x, elect %02x -> %02x, btn %02x", was, rt, el_was, jk_el, mic_pr(0xF158) & 0xFF);
++	}
++	/*
++	 * tulip (2053): the switch's own level (F159 bit 4, WCD_MBHC_SWCH_LEVEL_REMOVE in Linux) as well as the interrupt's: a plug
++	 * whose edge was missed is found by it (EminT01's change to 1277). It counts only in two reads running and with the detector
++	 * on: a codec reset clears the block, and the bit reads as a plug until it is armed again.
++	 */
++	const bool sw_in = (el & 0x10) == 0, steady = ((jk_el ^ el_was) & 0x10) == 0;
++	const bool level = steady && sw_in != jk_plugged && (sw_in || jk_level_ok);
++	if (steady && sw_in && jk_plugged) {
++		jk_level_ok = true;
++	}
++	if (((rt & 0x80) || level) && ms() >= jk_hold) {
+ 		/* the switch matches the detection type: flip it (wcd_mbhc_swch_irq_handler) */
+ 		int t = mic_pr(0xF147);
+-		if (t < 0) {
++		if (t < 0 || (t & 0x80) == 0) {
+ 			return;
+ 		}
+-		bool insertion = (t & 0x20) != 0;
++		bool insertion = (rt & 0x80) ? (t & 0x20) != 0 : sw_in;
+ 		(void)mic_pm(0xF147, 0x20, insertion ? 0x00 : 0x20);
+ 		jk_hold = ms() + 300;                   /* the comparator follows after the debounce */
+ 		if (ms() - jk_events_t0 > 2000) {
+@@ -3573,6 +3586,7 @@ jk_poll(void)
+ 			LOG("LVJACK: plug in, micbias on, type in 300 ms");
+ 		} else if (!insertion && jk_plugged) {
+ 			jk_plugged = false;
++			jk_level_ok = false;
+ 			jk_bias(false);
+ 			LOG("LVJACK: removed (%s)", jk_kinds[jk_kind]);
+ 			lv_ioa2_jack(0);

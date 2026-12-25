@@ -161,4 +161,7 @@ assert "cd_budget(gold, ns);" in Path("iokit/Kernel/arm/LavenderMetrics.cpp").re
 assert " mach_assert" not in next(l for l in Path("config/MASTER.arm64.sweet").read_text().splitlines() if l.startswith("#  KERNEL_DEV =")), "2049 lean kernel missing!"
 assert "lv_phase_ready(uint64_t tick)" in Path("iokit/Kernel/arm/SweetFramebuffer.cpp").read_text(), "2050 tick place missing!"
 assert "AppleCLCD::panelRate(uint32_t hz)" in Path("iokit/Kernel/arm/SweetFramebuffer.cpp").read_text(), "2051 panel rate missing!"
-print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2051 (dual boot)")
+assert "cd_off_step(cd_cur, want, top, sampled, &streak)" in Path("iokit/Kernel/arm/LavenderMetrics.cpp").read_text(), "2052 display-off clock missing!"
+assert "sw_in != jk_plugged" in Path("iokit/Kernel/arm/TopazAudio.cpp").read_text(), "2053 jack level missing!"
+assert "ud_map(uint64_t addr)" in Path("bsd/dev/sweet_usb.c").read_text(), "2054 peek mappings missing!"
+print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2054 (dual boot)")

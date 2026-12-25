@@ -1,0 +1,95 @@
+tulip 2054: lv:peek and lv:poke reuse their mappings
+
+Each kept one page mapped and mapped the next with ml_io_map(), which is for ever. Twelve thousand commands going back and forth between two
+pages used up the kernel's room for such mappings, and it panicked. Now eight pages are kept and the oldest is unmapped for a new one.
+
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 99653ab..e8db569 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -1262,11 +1262,35 @@ ud_hex(const char *s, uint64_t *v)
+ 	return n != 0 ? s : NULL;
+ }
+ 
++/*
++ * tulip (2054): where lv:peek and lv:poke see the word at addr. The last pages stay mapped, the oldest is unmapped for a new one:
++ * a mapping made by ml_io_map() is for ever, and twelve thousand commands between two pages used up the kernel's room for them.
++ */
++static vm_offset_t
++ud_map(uint64_t addr)
++{
++	static struct { uint64_t pa; vm_offset_t va; } page[8];
++	static unsigned next;
++	const uint64_t pa = addr & ~(uint64_t)PAGE_MASK;
++
++	for (unsigned i = 0; i < 8; i++) {
++		if (page[i].va != 0 && page[i].pa == pa) {
++			return page[i].va + (vm_offset_t)(addr & PAGE_MASK);
++		}
++	}
++	if (page[next].va != 0) {
++		ml_io_unmap(page[next].va, PAGE_SIZE);
++	}
++	page[next].pa = pa;
++	page[next].va = ml_io_map_unmappable((vm_offset_t)pa, PAGE_SIZE, VM_WIMG_IO);
++	const vm_offset_t va = page[next].va;
++	next = (next + 1) % 8;
++	return va != 0 ? va + (vm_offset_t)(addr & PAGE_MASK) : 0;
++}
++
+ static void
+ ud_peek(const char *arg, bool pmic)
+ {
+-	static uint64_t page_pa;
+-	static vm_offset_t page_va;
+ 	uint64_t addr = 0;
+ 	int count = 1, n = 0;
+ 	char line[200];
+@@ -1293,16 +1317,13 @@ ud_peek(const char *arg, bool pmic)
+ 		return;
+ 	}
+ 	addr &= ~3ull;
+-	if (page_va == 0 || page_pa != (addr & ~0xfffull)) {
+-		page_pa = addr & ~0xfffull;
+-		page_va = ml_io_map((vm_offset_t)page_pa, 0x1000);
+-	}
+-	if (page_va == 0) {
++	const vm_offset_t at = ud_map(addr);
++	if (at == 0) {
+ 		printf("LV PEEK %#llx: map failed\n", addr);
+ 		return;
+ 	}
+ 	for (int i = 0; i < count && (addr & 0xfff) + 4 * (uint64_t)i < 0x1000; i++) {
+-		n += snprintf(line + n, sizeof(line) - n, " %08x", *(volatile uint32_t *)(page_va + (addr & 0xfff) + 4 * (unsigned)i));
++		n += snprintf(line + n, sizeof(line) - n, " %08x", *(volatile uint32_t *)(at + 4 * (unsigned)i));
+ 	}
+ 	printf("LV PEEK %#llx:%s\n", addr, line);
+ }
+@@ -1412,8 +1433,6 @@ ud_raw(const char *arg, uint32_t kind)
+ static void
+ ud_poke(const char *arg)
+ {
+-	static uint64_t page_pa;
+-	static vm_offset_t page_va;
+ 	uint64_t addr = 0, value = 0;
+ 	const char *rest = ud_hex(arg, &addr);
+ 
+@@ -1422,15 +1441,12 @@ ud_poke(const char *arg)
+ 		return;
+ 	}
+ 	addr &= ~3ull;
+-	if (page_va == 0 || page_pa != (addr & ~0xfffull)) {
+-		page_pa = addr & ~0xfffull;
+-		page_va = ml_io_map((vm_offset_t)page_pa, 0x1000);
+-	}
+-	if (page_va == 0) {
++	const vm_offset_t at = ud_map(addr);
++	if (at == 0) {
+ 		printf("LV POKE %#llx: map failed\n", addr);
+ 		return;
+ 	}
+-	volatile uint32_t *reg = (volatile uint32_t *)(page_va + (addr & 0xfff));
++	volatile uint32_t *reg = (volatile uint32_t *)at;
+ 	uint32_t old = *reg;
+ 	*reg = (uint32_t)value;
+ 	__asm__ volatile ("dsb sy" ::: "memory");
