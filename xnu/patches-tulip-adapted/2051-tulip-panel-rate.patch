@@ -1,12 +1,14 @@
 tulip 2051: the panel at another refresh rate than 60 Hz
 
-The panel (1328 x 2301 clocks a frame, blanking at its least) runs in video mode: its rate is the pixel clock's, which comes from
+The panel (BOE FT8719, 1268 x 2411 clocks a frame) runs in video mode: its rate is the pixel clock's, which comes from
 the DSI PLL. Boot-arg lv_panel_hz=N (50..90) or DIAG lv:hz N [SECONDS] (USB; back after that time) lets the panel sleep, sets
 PLL and lane timings for the new bit rate, waits for the lock (none: the old values go back) and wakes it. CoreAnimation is
 told the rate (as sweetfb_vhz does); the running backboardd takes it at its next start. The bootloader's rate stays the default.
 
 The tick's place (2050) works at every rate up to 90 Hz, "late" and "gaps" in the SWEET FPS line go by the rate, and the count of
 empty refreshes, which was wrong, is gone from it.
+
+The panic for an SError tells its syndrome, address and pc.
 
 diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
 index 0843215..99653ab 100644
@@ -28,7 +30,7 @@ index 0843215..99653ab 100644
  		ud_chg(cmd + 7);                /* (mk_lvchg.py) */
  	} else if (strncmp(cmd, "lv:rpm ", 7) == 0) {
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index 8ea67af..776213c 100644
+index 8ea67af..a553e8a 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
 @@ -77,6 +77,7 @@ static int lv_phase_on = -1;
@@ -161,20 +163,21 @@ index 8ea67af..776213c 100644
  		absolutetime_to_nanoseconds(mach_absolute_time() - waited, &wns);
  		sweet_fps_wait_ns += wns;
  		IOLockLock(fLock);
-@@ -3116,6 +3118,225 @@ AppleCLCD::setPanelOn(bool on)
+@@ -3116,6 +3118,226 @@ AppleCLCD::setPanelOn(bool on)
  	    done ? "done" : "NO DONE", fScanStopped ? ", scanout stopped" : "");
  }
  
 +/*
 + * tulip (2051): the panel at another refresh rate than the bootloader's 60 Hz. It is a video mode panel: it shows a line
 + * whenever one comes, so its rate is the pixel clock's, and that is the DSI PLL's (14 nm PHY at 0xc994400; formulas and
-+ * order of Linux's mdss-dsi-pll-14nm-util.c and dsi_phy.c). The blanking is at its least already (21 lines). Everything is
++ * order of Linux's mdss-dsi-pll-14nm-util.c and dsi_phy.c; the DSI controller's registers are 4 above dsi.xml's). BOE's
++ * FT8719: 1268 x 2411, 131 lines of it blank, which the touch part of the same chip may need, so they stay. Everything is
 + * reckoned from what the bootloader left; the panel sleeps meanwhile, the PLL's lock is waited for, and without one
 + * the old values go back. The clocks stay in the voltage level of 60 Hz up to 91 Hz (pclk0 280 MHz at SVS).
 + * Boot-arg lv_panel_hz=N, DIAG lv:hz N [SECONDS] (back to what it was after that time); 0 = the bootloader's.
 + */
 +static const uint16_t lv_rate_regs[] = {
-+	0x0c0, 0x17c,                                                   /* the clock lane before and after data */
++	0x0c4, 0x180,                                                   /* the clock lane before and after data */
 +	0x410,                                                          /* CMN_CLK_CFG0: the dividers */
 +	0x848, 0x84c, 0x874, 0x878, 0x87c, 0x880, 0x884,                /* KVCO_COUNT, VCO_COUNT, PLLLOCK_CMP */
 +	0x890, 0x8a8, 0x8ac, 0x8b4, 0x8b8, 0x8bc,                       /* DEC_START, SSC_STEP_SIZE, DIV_FRAC_START */
@@ -237,8 +240,8 @@ index 8ea67af..776213c 100644
 +		*lv_rate_at(set, at + 0x24) = lane == 4 ? ctrail : trail;
 +		*lv_rate_at(set, at + 0x28) = rqst;
 +	}
-+	*lv_rate_at(set, 0x0c0) = (*lv_rate_at(set, 0x0c0) & ~0x3f3fu) | pre | (post << 8);
-+	*lv_rate_at(set, 0x17c) = (*lv_rate_at(set, 0x17c) & ~1u) | (twice ? 1 : 0);
++	*lv_rate_at(set, 0x0c4) = (*lv_rate_at(set, 0x0c4) & ~0x3f3fu) | pre | (post << 8);
++	*lv_rate_at(set, 0x180) = (*lv_rate_at(set, 0x180) & ~1u) | (twice ? 1 : 0);
 +}
 +
 +/* the PLL off, all that in, the PLL on; returns the us until it was locked, 0: it did not lock */
@@ -375,8 +378,8 @@ index 8ea67af..776213c 100644
 +		const int64_t lines = (int64_t)(f1 - f0) * fVTotal + (int64_t)l1 - (int64_t)l0;
 +		const uint32_t is = ns != 0 ? (uint32_t)(lines * 100000000000ll / fVTotal / (int64_t)ns) : 0;
 +		IOLog("LV RATE: runs at %u.%02u Hz, underrun %s, DSI status %#x fifo %#x err %#x ack %#x lanes %#x\n", is / 100, is % 100,
-+		    mdp == NULL ? "?" : (mdp[0x14 / 4] & (1u << 26)) != 0 ? "YES" : "no", dsi_rd(fDsi, 0x004), dsi_rd(fDsi, 0x008),
-+		    dsi_rd(fDsi, 0x0b0), dsi_rd(fDsi, 0x064), dsi_rd(fDsi, 0x0a4));
++		    mdp == NULL ? "?" : (mdp[0x14 / 4] & (1u << 26)) != 0 ? "YES" : "no", dsi_rd(fDsi, 0x008), dsi_rd(fDsi, 0x00c),
++		    dsi_rd(fDsi, 0x0b4), dsi_rd(fDsi, 0x068), dsi_rd(fDsi, 0x0a8));
 +	}
 +	IOLog("LV RATE: %u Hz%s: PLL %#x+%#x/2^20, dividers %#x, %s in %u us\n", lv_vhz, good ? "" : " again, NO LOCK at the new rate",
 +	    dsi_rd(fDsi, 0x890), dsi_rd(fDsi, 0x8b4) | (dsi_rd(fDsi, 0x8b8) << 8) | (dsi_rd(fDsi, 0x8bc) << 16), dsi_rd(fDsi, 0x410),
@@ -387,7 +390,7 @@ index 8ea67af..776213c 100644
  void
  AppleCLCD::setPanelLevel(uint32_t level)
  {
-@@ -4578,6 +4799,38 @@ sweet_fb_bllog_diag(int lines)
+@@ -4578,6 +4800,38 @@ sweet_fb_bllog_diag(int lines)
  {
  	lv_bllog_more = lines;
  }
@@ -426,3 +429,19 @@ index 8ea67af..776213c 100644
  #endif /* SWEET */
  
  /* lavender (mk_m2sshown.py): is the surface on the panel? 1 pending, 2 shown, 4 replaced at the last vsync */
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 8e71f57..ade9eb3 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -398,8 +398,9 @@ __dead2 __unused
+ static void
+ arm64_implementation_specific_error(arm_saved_state_t *state, uint32_t esr, vm_offset_t far)
+ {
+-#pragma unused (state, esr, far)
+-	panic_plain("Unhandled implementation specific error\n");
++	/* tulip (2051): with the syndrome: which kind of error, and where the CPU was when it came */
++	panic_plain("Unhandled implementation specific error (esr %#x far %#llx pc %#llx lr %#llx)\n", esr, (uint64_t)far,
++	    is_saved_state64(state) ? saved_state64(state)->pc : 0, is_saved_state64(state) ? saved_state64(state)->lr : 0);
+ }
+ 
+ #if CONFIG_KERNEL_INTEGRITY
