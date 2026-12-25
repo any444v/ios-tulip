@@ -4,10 +4,19 @@ Each kept one page mapped and mapped the next with ml_io_map(), which is for eve
 pages used up the kernel's room for such mappings, and it panicked. Now eight pages are kept and the oldest is unmapped for a new one.
 
 diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
-index 99653ab..e8db569 100644
+index 99653ab..cbd82bd 100644
 --- a/bsd/dev/sweet_usb.c
 +++ b/bsd/dev/sweet_usb.c
-@@ -1262,11 +1262,35 @@ ud_hex(const char *s, uint64_t *v)
+@@ -114,6 +114,8 @@ lv_vmmap_one(proc_t p, void *arg)
+ }
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);        /* tulip (2054) */
++extern void ml_io_unmap(vm_offset_t, vm_size_t);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ extern uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
+ extern int sync_internal(void);                 /* bsd/vfs/vfs_syscalls.c (mk_cleanreboot.py) */
+@@ -1262,11 +1264,35 @@ ud_hex(const char *s, uint64_t *v)
  	return n != 0 ? s : NULL;
  }
  
@@ -45,7 +54,7 @@ index 99653ab..e8db569 100644
  	uint64_t addr = 0;
  	int count = 1, n = 0;
  	char line[200];
-@@ -1293,16 +1317,13 @@ ud_peek(const char *arg, bool pmic)
+@@ -1293,16 +1319,13 @@ ud_peek(const char *arg, bool pmic)
  		return;
  	}
  	addr &= ~3ull;
@@ -65,7 +74,7 @@ index 99653ab..e8db569 100644
  	}
  	printf("LV PEEK %#llx:%s\n", addr, line);
  }
-@@ -1412,8 +1433,6 @@ ud_raw(const char *arg, uint32_t kind)
+@@ -1412,8 +1435,6 @@ ud_raw(const char *arg, uint32_t kind)
  static void
  ud_poke(const char *arg)
  {
@@ -74,7 +83,7 @@ index 99653ab..e8db569 100644
  	uint64_t addr = 0, value = 0;
  	const char *rest = ud_hex(arg, &addr);
  
-@@ -1422,15 +1441,12 @@ ud_poke(const char *arg)
+@@ -1422,15 +1443,12 @@ ud_poke(const char *arg)
  		return;
  	}
  	addr &= ~3ull;
