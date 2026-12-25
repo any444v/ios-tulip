@@ -1,0 +1,323 @@
+tulip 2058: Quick Charge 3.0 above 5 V
+
+Quick Charge 3.0 was recognised (2057), but the source stayed at 5 V: in this version the phone asks for the voltage, in steps of
+0.2 V. The PMIC can do that by itself, by its own temperature, but on this phone the ADC it uses reads about 10 % low (its die 10 C
+where the PMIC's good ADC has 41, the USB voltage below that of the battery being charged), and with it the charger seems to be at its
+hot limit all the time. The stock system does it from user space (hvdcp_opti), at most 15 steps on tulip; so the driver does it now:
+three steps at a time while the input holds the charge current back, down again when nothing is to be charged, on a warm battery, a hot
+PMIC or the hardware's own limit. A source that does not follow stays at 5 V, one that falls over is asked anew and given fewer steps.
+
+The USB voltage and current in the notes are put right by that ADC's own error. The charge current goes down in more stages from
+42 C on. The logic is tried on the PC against a model of source, cable and PMIC; on a real source only by whoever has one.
+
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index ebc2d73..6f29c7f 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -82,6 +82,7 @@ extern "C" void lv_usb_run(int on);             /* sweet_usb.c: the data lines t
+ extern "C" int lv_usb_host(void);
+ extern "C" int lv_charger_set(const char *what, int value);
+ extern "C" void lv_charger_show(int history);
++extern "C" int lv_board_tenths(unsigned which, int *tenths);    /* LavenderThermal.cpp; 6: the PMIC */
+ 
+ #define CR_STATUS       0x1006u         /* bits 2:0: 0 trickle .. 4 taper, 5 full, 6 inhibited, 7 disabled */
+ #define CR_ENABLE       0x1042u         /* bit 0: charge, once CR_CFG2 gives the say to software */
+@@ -90,17 +91,20 @@ extern "C" void lv_charger_show(int history);
+ #define CR_APSD         0x1307u         /* bit 0 done, 1 Quick Charge, 2 its version known, 6 the time to say so is over */
+ #define CR_PORT         0x1308u         /* what it is: the bits below */
+ #define CR_QC_VOLTS     0x1309u         /* Quick Charge 2.0: bits 2, 1, 0: at 12, 9, 5 V */
+-#define CR_QC_PULSES    0x130au         /* Quick Charge 3.0: bits 5:0: steps of 0.2 V above 5 V */
++#define CR_QC_PULSES    0x1330u         /* Quick Charge 3.0: steps of 0.2 V above 5 V, while the hardware counts them */
+ #define CR_USB_RT       0x1310u         /* bit 4: a cable with a voltage on it */
+ #define CR_USB_CMD      0x1340u         /* bit 0: input off */
+ #define CR_APSD_CMD     0x1341u         /* bit 0: look again */
++#define CR_QC_CMD       0x1343u         /* bits 1, 0: one step down, up */
+ #define CR_VOLTS        0x1360u         /* which voltages the input asks for: 8: 5 to 9 V */
+ #define CR_OPT1         0x1362u         /* bits 6, 5: talk Quick Charge, the hardware by itself */
+ #define CR_ICL          0x1370u         /* input current from anything but a computer, 25 mA */
+ #define CR_AICL         0x1380u         /* bit 7: shut on a sag, 4: try again now and then, 2: on, 1:0: lower on a sag */
+ #define CR_ICL_NOW      0x1607u         /* in force, 25 mA */
+ #define CR_PATH         0x160bu         /* bit 6: input shut, 2:1: 1 the battery feeds the phone, 2 the input */
+-#define CR_USB_V        0x4594u         /* the PMIC measures by itself: 10 bits, 20 V full scale */
++#define CR_RANGE        0x1606u         /* the charger's temperature: bits 1..4 below, within, above its range, alert; 5: at the limit */
++#define CR_DIE          0x45b4u         /* the PMIC measures by itself, 10 bits: its own temperature, */
++#define CR_USB_V        0x4594u         /* the USB voltage, 20 V full scale, */
+ #define CR_USB_I        0x459cu         /* the same, about 4.6 A full scale (0x459a, 0x4592 bits 1:0: a value is there) */
+ 
+ #define PORT_SDP        0x01u
+@@ -122,8 +126,22 @@ static struct {
+ 	uint64_t since;                 /* the phase's start, ms */
+ 	uint8_t port;
+ 	int percent, tenths, ma, mv;    /* from the last good look at the gauge */
+-	bool hot;
+-} tc = { -1, 100, 0, 1, 0, false, CP_OUT, 0, 0, 0, false, true, 0, 0, -1, 250, 0, 0, false };
++	int heat;                       /* 0..3: the battery is warm, less current */
++	unsigned fcc;                   /* the charge current asked for */
++} tc = { -1, 100, 0, 1, 0, false, CP_OUT, 0, 0, 0, false, true, 0, 0, -1, 250, 0, 0, 0, 2000 };
++
++/*
++ * tulip (2058): Quick Charge 3.0's voltage, in steps of 0.2 V. The hardware would choose it by its own temperature, but its ADC reads
++ * about 11 % low on this phone (its die 9 C where the good ADC has 41, USB below the battery it charges): the charger seems at its hot
++ * limit from 42 C on and the source stays at 5 V. The stock system has a program for it (hvdcp_opti) and at most 15 steps; so here.
++ */
++#define QC_MOST         15
++static struct {
++	bool own, known;                /* the steps are ours, the hardware's choice is off; how many there are is known */
++	int count, most, burst;
++	unsigned before, first, ma;     /* mV before the burst; mV and mA before the first one */
++	uint64_t stepped, asked, rest;  /* the last step; since when the hardware is waited for; no step up before */
++} qc = { false, false, 0, QC_MOST, 0, 0, 0, 0, 0, 0, 0 };
+ 
+ static SweetBattery *tc_battery;
+ 
+@@ -131,7 +149,7 @@ struct tc_note {
+ 	uint32_t s;
+ 	int16_t ma, mv;
+ 	uint16_t usb_mv, usb_ma;
+-	uint8_t percent, celsius, status, port, icl, path, fcc, flags, apsd, qc_volts, qc_pulses;
++	uint8_t percent, celsius, status, port, icl, path, fcc, flags, apsd, qc_volts, qc_pulses, steps, range, pmic;
+ };
+ #define TC_NOTES 512u
+ static struct tc_note tc_notes[TC_NOTES];
+@@ -177,13 +195,28 @@ cr_adc(unsigned reg)
+ 	return st >= 0 && (st & 3) == 3 && lo >= 0 && hi >= 0 && hi == again ? (unsigned)(hi << 8 | lo) & 0x3ff : 0;
+ }
+ 
++/* how much that ADC reads of what is there, in thousandths: its die temperature (601.4 mV at 25 C, 2 mV a degree) against the good ADC's */
++static unsigned
++tc_gain(int *pmic)
++{
++	int t = 0;
++	const unsigned uv = (unsigned)((uint64_t)cr_adc(CR_DIE) * 5000000u / 3u / 1024u);
++	*pmic = 0;
++	if (lv_board_tenths(6, &t) != 0 || t < 0) {
++		return 1000;
++	}
++	*pmic = t;
++	const unsigned g = (unsigned)((uint64_t)uv * 1000u / (unsigned)(601400 + 2 * (t * 100 - 25000)));
++	return g >= 800 && g <= 1100 ? g : 1000;
++}
++
+ /* voltage and current of the USB input (qcom-rradc.c: 8:1 divider, 2.5 V full scale; the current's scale follows the voltage) */
+ static void
+-tc_usb(uint16_t *mv, uint16_t *ma)
++tc_usb(uint16_t *mv, uint16_t *ma, int *pmic)
+ {
+-	const unsigned v = cr_adc(CR_USB_V) * 20000u / 1023u;
++	const unsigned g = tc_gain(pmic), v = cr_adc(CR_USB_V) * 20000u / 1024u * 1000u / g;
+ 	*mv = (uint16_t)v;
+-	*ma = (uint16_t)((uint64_t)cr_adc(CR_USB_I) * (1000000000u / (579500u - v * 9u)) * 2500u / 1023u / 1000u);
++	*ma = (uint16_t)((uint64_t)cr_adc(CR_USB_I) * (1000000000u / (579500u - (v < 20000u ? v : 20000u) * 9u)) * 2500u / 1024u / g);
+ }
+ 
+ /* the port's kind; a charger that talks Quick Charge counts as 2.0 until its version is known (as smb-lib.c has it) */
+@@ -205,7 +238,120 @@ tc_port(uint8_t p)
+ static void
+ tc_fast(void)
+ {
+-	(void)cw(CR_OPT1, 0x60, tc.fast && cr(CR_VOLTS) == 0x08 ? 0x60 : 0x00);
++	(void)cw(CR_OPT1, 0x60, !tc.fast || cr(CR_VOLTS) != 0x08 ? 0x00 : qc.own ? 0x40 : 0x60);
++}
++
++/* the source is at 5 V again: another one, or asked anew */
++static void
++tc_volts_over(void)
++{
++	qc.own = qc.known = false;
++	qc.count = qc.burst = 0;
++	qc.asked = qc.rest = 0;
++	tc_fast();
++}
++
++static void
++tc_pulse(bool up)
++{
++	uint8_t w = up ? 0x01 : 0x02;
++	if (lv_pmic_byte(1, CR_QC_CMD, &w) == 0) {
++		qc.count += up ? 1 : -1;
++	}
++	qc.stepped = tc_ms();
++}
++
++/* Quick Charge 3.0: up while the input holds the charge current back, down when nothing is to be charged or it gets hot. ms until the next look */
++static unsigned
++tc_volts(void)
++{
++	uint16_t mv, ma;
++	int pmic;
++
++	if (!(tc.port & PORT_QC3) || (!qc.own && !tc.fast)) {
++		return 2000;
++	}
++	if (qc.burst > 0) {
++		tc_pulse(true);
++		if (--qc.burst > 0) {
++			return 150;
++		}
++		IOSleep(300);
++		tc_usb(&mv, &ma, &pmic);
++		IOLog("LV CHG: Quick Charge: %d steps, USB %u -> %u mV at %u mA, range %#x\n", qc.count, qc.before, mv, ma, cr(CR_RANGE));
++		if (qc.count >= 9 && qc.count < 12 && mv < qc.first + 300 && ma < qc.ma + 300) {
++			IOLog("LV CHG: Quick Charge: the source does not follow, left at 5 V\n");
++			qc.most = 0;
++		}
++		/* the input current is tried anew (as smblib_rerun_aicl) */
++		const int now = cr(CR_ICL_NOW);
++		if (now > 21) {
++			(void)cw(CR_ICL, 0xff, (uint8_t)((now < 80 ? now : 80) - 1));
++			(void)cw(CR_ICL, 0xff, 2000 / 25);
++		}
++		return 2500;
++	}
++	tc_usb(&mv, &ma, &pmic);
++	if (!qc.own) {
++		/* while it asks, the hardware goes up to 9 V and then back to 5: from there the steps are counted */
++		if (qc.asked == 0) {
++			qc.asked = tc_ms();
++		}
++		if (mv > 5300 && tc_ms() - qc.asked < 12000) {
++			return 1000;
++		}
++		/* little current for a moment, so that the cable takes nothing */
++		qc.own = true;
++		tc_fast();
++		(void)cw(CR_ICL, 0xff, 500 / 25);
++		return 1500;
++	}
++	if (!qc.known) {
++		/* (when in doubt one too many: never above the limit) */
++		const int hw = cr(CR_QC_PULSES), seen = mv > 5300 ? (mv - 5000) / 200 + 2 : 0;
++		qc.known = true;
++		qc.count = hw > seen && hw < 64 ? hw : seen;
++		qc.stepped = 0;
++		(void)cw(CR_ICL, 0xff, 2000 / 25);
++		IOLog("LV CHG: Quick Charge 3.0: USB %u mV %u mA, %d steps (the hardware says %d), range %#x, PMIC %d.%d C\n", mv, ma, qc.count, hw,
++		    cr(CR_RANGE), pmic / 10, pmic % 10);
++		return 2500;
++	}
++	if (qc.count >= 7 && qc.count <= qc.most && mv + 700 + ma * 9 / 10 < 5000 + 200 * qc.count) {
++		/* the source gave up and is at 5 V again (a cable of 0.9 ohm does not take that much) */
++		qc.most = qc.count - 4;
++		IOLog("LV CHG: Quick Charge: USB %u mV %u mA after %d steps: asked anew, %d at most\n", mv, ma, qc.count, qc.most);
++		tc.again = 1;
++		tc.detect = true;
++		return 20;
++	}
++	const int range = cr(CR_RANGE), state = cr(CR_STATUS) & 7;
++	const bool hot = pmic >= 700 || pmic == 0 || tc.tenths >= 480, limited = range > 0 && (range & 0x20);
++	if (qc.count > 0 && (qc.count > qc.most || !tc.charge || !tc.fast || hot || limited || state >= 5 || (state == 4 && tc.ma < 700))) {
++		if (mv < 4900 && ma < 300) {
++			qc.count = 0;           /* (there already) */
++		} else {
++			tc_pulse(false);
++		}
++		if (hot || limited) {
++			qc.rest = tc_ms() + 60000;
++		}
++		if (qc.count == 0) {
++			IOLog("LV CHG: Quick Charge: back at 5 V (PMIC %d.%d C, range %#x, state %d)\n", pmic / 10, pmic % 10, range, state);
++		}
++		return limited && !hot ? 2000 : 300;
++	}
++	if (qc.count < qc.most && tc.charge && tc.fast && !hot && !limited && tc_ms() >= qc.rest && pmic < 620 && tc.tenths < 465 &&
++	    (state == 2 || state == 3) && tc.ma < (int)tc.fcc - 150 && mv < 8000) {
++		qc.burst = qc.most - qc.count < 3 ? qc.most - qc.count : 3;
++		qc.before = mv;
++		if (qc.count == 0) {
++			qc.first = mv;
++			qc.ma = ma;
++		}
++		return 20;
++	}
++	return 2000;
+ }
+ 
+ static void
+@@ -241,14 +387,18 @@ tc_policy(void)
+ 		tc.charge = charge;
+ 	}
+ 	(void)cw(CR_ENABLE, 0x01, charge ? 0x01 : 0x00);
+-	/* the stock limit only with Quick Charge; less from 42 C on (from 45 C the hardware takes 1.2 A more off) */
+-	if (tc.tenths >= 420) {
+-		tc.hot = true;
+-	} else if (tc.tenths <= 405) {
+-		tc.hot = false;
+-	}
+-	const unsigned fcc = tc.hot ? 1800 : tc.fast && (tc.port & (PORT_QC2 | PORT_QC3)) ? 2500 : 2000;
+-	(void)cw(CR_FCC, 0xff, (uint8_t)(fcc / 25));
++	/* the stock limit only with Quick Charge; less as the battery gets warm, so that it stays below the 45 C from which the hardware
++	 * takes 1.2 A off */
++	static const struct { int from; unsigned most; } heat[4] = { { -1000, 2500 }, { 420, 1800 }, { 435, 1500 }, { 445, 1200 } };
++	while (tc.heat < 3 && tc.tenths >= heat[tc.heat + 1].from) {
++		tc.heat++;
++	}
++	while (tc.heat > 0 && tc.tenths < heat[tc.heat].from - 15) {
++		tc.heat--;
++	}
++	const unsigned most = tc.fast && (tc.port & (PORT_QC2 | PORT_QC3)) ? 2500 : 2000;
++	tc.fcc = most < heat[tc.heat].most ? most : heat[tc.heat].most;
++	(void)cw(CR_FCC, 0xff, (uint8_t)(tc.fcc / 25));
+ }
+ 
+ /* one look at the cable; ms until the next */
+@@ -271,10 +421,17 @@ tc_step(void)
+ 			return 300;
+ 		}
+ 		IOLog("LV CHG: the cable is out\n");
++		if (qc.count > 0 && now - qc.stepped < 8000) {
++			qc.most = qc.count > 4 ? qc.count - 4 : 0;
++			IOLog("LV CHG: Quick Charge: right after step %d: %d at most from now on\n", qc.count, qc.most);
++		} else {
++			qc.most = QC_MOST;
++		}
+ 		tc.phase = CP_OUT;
+ 		tc.port = 0;
+ 		tc.away = tc.again = tc.shut = 0;
+ 		(void)cw(CR_ICL, 0xff, 1500 / 25);
++		tc_volts_over();
+ 		lv_usb_run(0);
+ 		return 2000;
+ 	}
+@@ -290,6 +447,7 @@ tc_step(void)
+ 		tc.detect = false;
+ 		tc.phase = CP_LOOK;
+ 		tc.since = now;
++		tc_volts_over();
+ 		lv_usb_run(0);
+ 		IOSleep(200);
+ 		(void)cw(CR_APSD_CMD, 0x01, 0x01);
+@@ -346,7 +504,7 @@ tc_step(void)
+ 	} else {
+ 		tc.shut = 0;
+ 	}
+-	return 2000;
++	return tc.phase == CP_IN && tc.shut == 0 ? tc_volts() : 2000;
+ }
+ 
+ static void
+@@ -368,7 +526,11 @@ tc_note_now(void)
+ 	n->apsd = (uint8_t)cr(CR_APSD);
+ 	n->qc_volts = (uint8_t)cr(CR_QC_VOLTS);
+ 	n->qc_pulses = (uint8_t)cr(CR_QC_PULSES);
+-	tc_usb(&n->usb_mv, &n->usb_ma);
++	int pmic;
++	tc_usb(&n->usb_mv, &n->usb_ma, &pmic);
++	n->pmic = (uint8_t)(pmic / 10);
++	n->range = (uint8_t)cr(CR_RANGE);
++	n->steps = (uint8_t)qc.count;
+ }
+ 
+ static void
+@@ -376,9 +538,10 @@ tc_print(const struct tc_note *n)
+ {
+ 	static const char *const st[8] = { "trickle", "pre", "fast", "fast+", "taper", "full", "held", "off" };
+ 	IOLog("LV CHG: t %u s %u%% %d mV %+d mA %u C | %s, charger %s, USB %u mV %u mA of %u mA%s, charge up to %u mA, "
+-	    "flags %#x%s%s, qc %02x %02x %02x\n", n->s, n->percent, n->mv, n->ma, n->celsius, tc_port(n->port), st[n->status & 7],
++	    "flags %#x%s%s, qc %02x %02x %02x steps %u, PMIC %u C range %#x\n", n->s, n->percent, n->mv, n->ma, n->celsius, tc_port(n->port), st[n->status & 7],
+ 	    n->usb_mv, n->usb_ma, n->icl * 25u, n->path & 0x40 ? " SHUT" : "", n->fcc * 25u, n->flags,
+-	    n->flags & 4 ? " BYPASS" : "", !(n->flags & 2) && !(n->flags & 4) ? " HELD" : "", n->apsd, n->qc_volts, n->qc_pulses);
++	    n->flags & 4 ? " BYPASS" : "", !(n->flags & 2) && !(n->flags & 4) ? " HELD" : "", n->apsd, n->qc_volts, n->qc_pulses,
++	    n->steps, n->pmic, n->range);
+ }
+ 
+ void
