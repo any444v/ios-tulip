@@ -1,0 +1,127 @@
+tulip 2060: hard reset into fastboot, the PMIC's ADC keeps its calibration
+
+After lv:fastboot (and a restart with lv_restart_fastboot=1) the PM660's round-robin ADC read about 10 % low: its factory calibration,
+0x45f1 to 0x45fc, was all zeroes. The charger's thermal regulation goes by that ADC and took 45 C for its limit of 80, so it halved the
+input current of a Quick Charge source within two minutes. Under Android the same phone reads right. The cause is the WARM type of the
+PS_HOLD reset, which was used to get into fastboot: with it the PMIC resets the ADC without loading the calibration again. Now the
+reset is HARD, as Android's; the restart reason is kept over it.
+
+Seen on the phone: right after Android the calibration is there, after a warm reset gone, after a hard one there again (die 395 against
+356 at about 43 C, the charger below its limit). The stall watchdog still resets warm, since its dump has to stay in memory; the charger
+driver says in the log when the calibration is missing, and puts its own readings right as before.
+
+diff --git a/bsd/dev/sweet_halt.c b/bsd/dev/sweet_halt.c
+index db9f967..c0baed9 100644
+--- a/bsd/dev/sweet_halt.c
++++ b/bsd/dev/sweet_halt.c
+@@ -4,7 +4,7 @@
+  * with the phone frozen (SweetPlatformExpert::haltRestart now calls this). The file systems and the card's
+  * write cache are written out first, as for lv:reset (bsd/dev/sweet_usb.c), then:
+  *   restart    PSCI SYSTEM_RESET with the restart reason cleared, as lv:reset: the installed system starts.
+- *              Boot-arg lv_restart_fastboot=1: restart reason BOOTLOADER and a warm PS_HOLD reset instead,
++ *              Boot-arg lv_restart_fastboot=1: restart reason BOOTLOADER and a hard PS_HOLD reset instead,
+  *              as lv:fastboot, so that the iOS image can be booted again with fastboot boot.
+  *   power off  the PM660's PS_HOLD reset type SHUTDOWN, then PS_HOLD low (Linux: qpnp-pon, msm-poweroff).
+  *              With a charger in, the phone's bootloader may start again for its charging screen.
+@@ -25,7 +25,7 @@ int sweet_halt_restart(int restart);
+ #define PON_SOFT_RB_SPARE       0x88f   /* restart reason in bits 7:1 */
+ #define PON_PS_HOLD_RST_CTL     0x85a   /* reset type in bits 3:0 */
+ #define PON_PS_HOLD_RST_CTL2    0x85b   /* bit 7: reset enabled */
+-#define PON_TYPE_WARM_RESET     1
++#define PON_TYPE_HARD_RESET     7       /* (2060: not warm, 1: the PMIC's ADC loses its calibration) */
+ #define PON_TYPE_SHUTDOWN       4
+ #define PON_REASON_BOOTLOADER   2
+ #define PS_HOLD_PA              0x010ac000u     /* DT restart@10ac000 */
+@@ -88,7 +88,7 @@ sweet_halt_restart(int restart)
+ 		if (fastboot) {
+ 			int r = pon_update(PON_SOFT_RB_SPARE, 0xfe, (uint8_t)(PON_REASON_BOOTLOADER << 1));
+ 			printf("SWEET: restart reason bootloader: %s (%d)\n", r == 0 ? "set" : "FAILED", r);
+-			pon_ps_hold(PON_TYPE_WARM_RESET);
++			pon_ps_hold(PON_TYPE_HARD_RESET);
+ 		}
+ 		(void)pon_update(PON_SOFT_RB_SPARE, 0xfe, 0);
+ 		psci_system_reset();
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index c394ed7..86a090c 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -698,7 +698,10 @@ ud_setup(void)
+ 
+ /*
+  * "Reboot to bootloader" the way Linux does it on this phone (msm-poweroff.c, qpnp-power-on.c):
+- * restart reason BOOTLOADER in the PM660's PON block, PS_HOLD reset type WARM, then PS_HOLD low.
++ * restart reason BOOTLOADER in the PM660's PON block, PS_HOLD reset type HARD, then PS_HOLD low.
++ * (tulip 2060: it was WARM. After that the PMIC's round-robin ADC is without its factory calibration, 0x45f1 to 0x45fc,
++ * and reads 10 % low, the charger's thermal regulation with it: 45 C are taken for 80. The stall watchdog still resets
++ * WARM: its dump has to stay in memory.)
+  * ABL reads the reason and stays in fastboot. (PSCI SYSTEM_RESET is a cold reset: the reason is lost.)
+  *
+  * The PMIC is reached through the SPMI arbiter (DT qcom,spmi@800f000, arbiter v3): a table maps
+@@ -714,7 +717,7 @@ ud_setup(void)
+ #define SPMI_WDATA      0x10
+ #define SPMI_RDATA      0x18
+ #define PON_SOFT_RB_SPARE       0x88f   /* restart reason in bits 7:1 */
+-#define PON_PS_HOLD_RST_CTL     0x85a   /* reset type in bits 3:0, 1 = warm */
++#define PON_PS_HOLD_RST_CTL     0x85a   /* reset type in bits 3:0, 1 = warm, 7 = hard */
+ #define PON_PS_HOLD_RST_CTL2    0x85b   /* bit 7: reset enabled */
+ #define PON_REASON_BOOTLOADER   2
+ #define PS_HOLD_PA      0x010ac000u     /* DT restart@10ac000 */
+@@ -924,7 +927,7 @@ ud_reboot_bootloader(void)
+ 		delay(500);
+ 	}
+ 	if (r == 0) {
+-		r = spmi_update(PON_PS_HOLD_RST_CTL, 0x0f, 1);          /* warm reset */
++		r = spmi_update(PON_PS_HOLD_RST_CTL, 0x0f, 7);          /* hard reset */
+ 	}
+ 	if (r == 0) {
+ 		r = spmi_update(PON_PS_HOLD_RST_CTL2, 0x80, 0x80);
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index 180d1eb..899064f 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -103,6 +103,7 @@ extern "C" int lv_board_tenths(unsigned which, int *tenths);    /* LavenderTherm
+ #define CR_ICL_NOW      0x1607u         /* in force, 25 mA */
+ #define CR_PATH         0x160bu         /* bit 6: input shut, 2:1: 1 the battery feeds the phone, 2 the input */
+ #define CR_RANGE        0x1606u         /* the charger's temperature: bits 1..4 below, within, above its range, alert; 5: at the limit */
++#define CR_ADC_TRIM     0x45f1u         /* to 0x45fc: that ADC's factory calibration */
+ #define CR_DIE          0x45b4u         /* the PMIC measures by itself, 10 bits: its own temperature, */
+ #define CR_USB_V        0x4594u         /* the USB voltage, 20 V full scale, */
+ #define CR_USB_I        0x459cu         /* the same, about 4.6 A full scale (0x459a, 0x4592 bits 1:0: a value is there) */
+@@ -131,9 +132,9 @@ static struct {
+ } tc = { -1, 100, 0, 1, 0, false, CP_OUT, 0, 0, 0, false, true, 0, 0, -1, 250, 0, 0, 0, 2000 };
+ 
+ /*
+- * tulip (2058): Quick Charge 3.0's voltage, in steps of 0.2 V. The hardware would choose it by its own temperature, but its ADC reads
+- * about 11 % low on this phone (its die 9 C where the good ADC has 41, USB below the battery it charges): the charger seems at its hot
+- * limit from 42 C on and the source stays at 5 V. The stock system has a program for it (hvdcp_opti) and at most 15 steps; so here.
++ * tulip (2058): Quick Charge 3.0's voltage, in steps of 0.2 V. The stock system has a program for it (hvdcp_opti) and at most 15 steps;
++ * so here. (2060: after a warm reset the PMIC's ADC reads about 10 % low, its factory calibration is gone: tc_gain() puts the readings
++ * right, but the hardware goes by them as they are: its thermal limit of 80 C comes at about 45.)
+  */
+ #define QC_MOST         15
+ #define QC_COOL         5               /* the charger warm: not below 6 V for that */
+@@ -364,9 +365,24 @@ tc_volts(void)
+ 	return 2000;
+ }
+ 
++/* whether the ADC has its factory calibration */
++static bool
++tc_adc_good(void)
++{
++	int any = 0;
++	for (unsigned i = 0; i < 12; i++) {
++		const int v = cr(CR_ADC_TRIM + i);
++		any |= v < 0 ? 0 : v;
++	}
++	return any != 0;
++}
++
+ static void
+ tc_setup(void)
+ {
++	if (!tc_adc_good()) {
++		IOLog("LV CHG: the PMIC's ADC is without its calibration (a warm reset): the charger will take itself for hot; a restart cures it\n");
++	}
+ 	(void)cw(CR_AICL, 0xb7, 0x17);          /* a sag lowers the current, the input stays; tried again every 45 s */
+ 	(void)cw(CR_CFG2, 0xc0, 0x00);
+ 	(void)cw(CR_ENABLE, 0x01, tc.charge ? 0x01 : 0x00);

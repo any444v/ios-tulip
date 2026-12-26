@@ -169,4 +169,5 @@ assert "tc_policy();" in Path("iokit/Kernel/arm/SweetBattery.cpp").read_text(), 
 assert "tc_kind(st, port)" in Path("iokit/Kernel/arm/SweetBattery.cpp").read_text(), "2057 Quick Charge missing!"
 assert "tc_volts(void)" in Path("iokit/Kernel/arm/SweetBattery.cpp").read_text(), "2058 Quick Charge 3.0 voltage missing!"
 assert "QC_COOL" in Path("iokit/Kernel/arm/SweetBattery.cpp").read_text(), "2059 Quick Charge warm charger missing!"
-print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2059 (dual boot)")
+assert "PON_TYPE_HARD_RESET" in Path("bsd/dev/sweet_halt.c").read_text(), "2060 hard reset missing!"
+print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2060 (dual boot)")
