@@ -168,4 +168,5 @@ assert "scan_send_start(api_scan_freqs, api_scan_n, api_scan_dwell)" in Path("io
 assert "tc_policy();" in Path("iokit/Kernel/arm/SweetBattery.cpp").read_text(), "2056 charger missing!"
 assert "tc_kind(st, port)" in Path("iokit/Kernel/arm/SweetBattery.cpp").read_text(), "2057 Quick Charge missing!"
 assert "tc_volts(void)" in Path("iokit/Kernel/arm/SweetBattery.cpp").read_text(), "2058 Quick Charge 3.0 voltage missing!"
-print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2058 (dual boot)")
+assert "QC_COOL" in Path("iokit/Kernel/arm/SweetBattery.cpp").read_text(), "2059 Quick Charge warm charger missing!"
+print("[+] PATCH CHECK OK: 2002-2003, 2006, 2010-2019, 2025-2059 (dual boot)")
