@@ -5,8 +5,9 @@
 #   KERNEL=.../kernel.development.sweet UDIR=.../topaz-userland FWDIR=.../vendor-fw \
 #   STOCK=.../boot.img tools/mkboot-mixed-dualboot.sh OUT.img
 #
-# ROOT    root range, NAME@START+COUNT in 512-byte sectors (default: the pmOS gap, 16 GiB; it was
-#         pmos@999424+29360128, 14 GiB, before pmOS_root moved to 34553856)
+# ROOT    root range, NAME@START+COUNT in 512-byte sectors (default: the pmOS gap, 26 GiB). It was 14 GiB
+#         (+29360128), then 16 GiB (+33554432) until pmos took 10 GiB from Android's userdata; never boot a
+#         range shorter than the HFS volume that has grown into it
 # The HFS root grows to the end of the range once it is read-write (lv_hfs_grow, 1289; on by default).
 # EXTRA   more boot-args
 # TRIM    boot-args to drop from the base set to make room (the line is limited to 484 bytes),
@@ -31,7 +32,7 @@ HERE=$(cd "$(dirname "$0")/.." && pwd)
 : "${UDIR:?set UDIR=topaz-userland folder}"
 : "${FWDIR:?set FWDIR=vendor firmware folder (a512_zap.*, a530_pm4.fw, a530_pfp.fw)}"
 : "${STOCK:?set STOCK=stock boot.img}"
-ROOT=${ROOT:-pmos@999424+33554432}
+ROOT=${ROOT:-pmos@999424+54525952}
 W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT
 
